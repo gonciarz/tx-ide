@@ -10,11 +10,33 @@ use ratatui::text::Line;
 use ratatui::widgets::{List, ListState};
 use tx_core::PluginStatus;
 
+/// One plugin row shown in the prefix+P list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub id: String,
+    pub status: PluginStatus,
+    pub user: bool,
+}
+
+fn format_row(item: &Item, wanted: bool, enabled: bool) -> String {
+    let changed = if wanted == enabled { ' ' } else { '*' };
+    let tick = if wanted { 'x' } else { ' ' };
+    if item.user {
+        format!(
+            "[{tick}]{changed} {:<16} {:<8}  (user)",
+            item.id,
+            item.status.as_str()
+        )
+    } else {
+        format!("[{tick}]{changed} {:<16} {}", item.id, item.status.as_str())
+    }
+}
+
 /// The plugins whose box the user flipped, each with its new state.
-pub fn run(plugins: &[(String, PluginStatus)]) -> io::Result<Vec<(String, bool)>> {
+pub fn run(plugins: &[Item]) -> io::Result<Vec<(String, bool)>> {
     let enabled: Vec<bool> = plugins
         .iter()
-        .map(|(_, status)| *status != PluginStatus::Disabled)
+        .map(|item| item.status != PluginStatus::Disabled)
         .collect();
     let mut wanted = enabled.clone();
     let mut state = ListState::default().with_selected(Some(0));
@@ -31,15 +53,10 @@ pub fn run(plugins: &[(String, PluginStatus)]) -> io::Result<Vec<(String, bool)>
                 Line::styled("plugins", Style::new().add_modifier(Modifier::BOLD)),
                 header,
             );
-            let rows = plugins.iter().enumerate().map(|(index, (id, status))| {
-                let changed = if wanted[index] == enabled[index] {
-                    ' '
-                } else {
-                    '*'
-                };
-                let tick = if wanted[index] { 'x' } else { ' ' };
-                Line::from(format!("[{tick}]{changed} {id:<16} {}", status.as_str()))
-            });
+            let rows = plugins
+                .iter()
+                .enumerate()
+                .map(|(index, item)| Line::from(format_row(item, wanted[index], enabled[index])));
             let rows =
                 List::new(rows).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
             frame.render_stateful_widget(rows, list, &mut state);
@@ -77,6 +94,31 @@ pub fn run(plugins: &[(String, PluginStatus)]) -> io::Result<Vec<(String, bool)>
         .iter()
         .zip(wanted.iter().zip(&enabled))
         .filter(|(_, (wanted, enabled))| wanted != enabled)
-        .map(|((id, _), (wanted, _))| (id.clone(), *wanted))
+        .map(|(item, (wanted, _))| (item.id.clone(), *wanted))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, format_row};
+    use tx_core::PluginStatus;
+
+    #[test]
+    fn user_plugins_carry_a_user_marker() {
+        let shipped = Item {
+            id: "timeline".to_owned(),
+            status: PluginStatus::Active,
+            user: false,
+        };
+        let user = Item {
+            id: "mytool".to_owned(),
+            status: PluginStatus::Active,
+            user: true,
+        };
+        assert_eq!(format_row(&shipped, true, true), "[x]  timeline         active");
+        assert_eq!(
+            format_row(&user, true, true),
+            "[x]  mytool           active    (user)"
+        );
+    }
 }

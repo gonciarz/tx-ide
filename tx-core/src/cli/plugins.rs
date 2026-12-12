@@ -47,12 +47,15 @@ pub struct Row {
 }
 
 impl Row {
-    /// `<id>\t<status>[\t<detail>]`.
+    /// `<id>\t<status>[\t<detail>][\t(user)]`.
     pub fn line(&self) -> String {
         let mut line = format!("{}\t{}", self.id, self.status.as_str());
         if let Some(detail) = &self.detail {
             line.push('\t');
             line.push_str(detail);
+        }
+        if self.origin == Some(USER) {
+            line.push_str("\t(user)");
         }
         line
     }
@@ -99,10 +102,10 @@ pub fn rows(installation: &Installation) -> Vec<Row> {
                 status: state.status.clone(),
                 detail: activation.detail(state),
                 origin: installed.map(|installed| {
-                    if index.roots.first() == Some(&installed.root) {
-                        SHIPPED
-                    } else {
+                    if index.is_user(installed) {
                         USER
+                    } else {
+                        SHIPPED
                     }
                 }),
                 directory: installed.map(|installed| installed.directory.clone()),

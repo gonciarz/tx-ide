@@ -3,7 +3,7 @@
 //! looks the same. [`Activation`] is the index met with the front end's `plugins:` entries: who
 //! is active, and which verb and which engine kind is whose.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -19,8 +19,9 @@ use crate::engine::EngineKind;
 
 /// Under the cache directory: the scan of the plugin roots.
 pub const INDEX_FILE: &str = "plugins-index.json";
-/// The layout of the index file; a file of another format is scanned again.
-const FORMAT: u32 = 2;
+/// The layout of the index file and the rules its manifests were read by; a file of another
+/// format is scanned again. 3: a manifest's key table is checked ([`crate::keys::check_defaults`]).
+const FORMAT: u32 = 3;
 /// In the shipped root: the build its plugins were laid out from, written by `tx update`.
 pub const SHIPPED_STAMP_FILE: &str = ".stamp";
 
@@ -274,6 +275,39 @@ impl Index {
     pub fn contains(&self, id: &str) -> bool {
         self.plugins.iter().any(|installed| installed.id == id)
     }
+
+    /// The plugins whose manifest does not read, each with the reason, in plugin order. A second
+    /// directory of an id is in error too, but it is no plugin: the first one is, and only that
+    /// one is here.
+    pub fn unreadable(&self) -> Vec<(&Installed, &str)> {
+        let mut seen = BTreeSet::new();
+        self.plugins
+            .iter()
+            .filter(|installed| seen.insert(installed.id.as_str()))
+            .filter_map(|installed| Some((installed, installed.manifest.as_ref().err()?.as_str())))
+            .collect()
+    }
+
+    /// Whether `installed` came from a root after the first (the user's own, not shipped).
+    pub fn is_user(&self, installed: &Installed) -> bool {
+        self.roots.first() != Some(&installed.root)
+    }
+
+    /// Ids of plugins that live only in user roots (not shadowed by a shipped plugin of the same
+    /// id).
+    pub fn user_plugin_ids(&self) -> BTreeSet<&str> {
+        let shipped: BTreeSet<&str> = self
+            .plugins
+            .iter()
+            .filter(|installed| !self.is_user(installed))
+            .map(|installed| installed.id.as_str())
+            .collect();
+        self.plugins
+            .iter()
+            .filter(|installed| self.is_user(installed) && !shipped.contains(installed.id.as_str()))
+            .map(|installed| installed.id.as_str())
+            .collect()
+    }
 }
 
 /// One `plugins.<id>` entry of the front end's config.
@@ -282,6 +316,62 @@ pub struct Entry {
     pub enabled: bool,
     /// `Null` when the entry has none.
     pub settings: Value,
+    /// Why the config's settings for this plugin are refused; the plugin is then in error, and
+    /// every other plugin runs ([`entries_with_defaults`]).
+    pub refused: Option<String>,
+}
+
+/// `entries` as the plugins are to be run: the settings of every installed plugin's manifest are
+/// its defaults, and the config's own are laid over them key by key
+/// ([`crate::plugin::merge_settings`]). So a plugin the config does not name still gets its
+/// defaults, and a default the manifest changes reaches every key the config left alone. The
+/// config's settings of an enabled plugin are checked first: where the manifest's are a mapping
+/// they must be one too, and their `keys` are checked against the manifest's
+/// ([`crate::keys::check`]). Settings that fail are the user's mistake about one plugin: its
+/// entry is marked [`Entry::refused`], so that plugin is in error and the rest run. A plugin
+/// whose manifest has no settings takes any value.
+pub fn entries_with_defaults(
+    index: &Index,
+    mut entries: BTreeMap<String, Entry>,
+) -> BTreeMap<String, Entry> {
+    for installed in &index.plugins {
+        let Ok(manifest) = &installed.manifest else {
+            continue;
+        };
+        if let Some(entry) = entries
+            .get_mut(&installed.id)
+            .filter(|entry| entry.enabled && !entry.settings.is_null())
+        {
+            // Anything but a mapping would replace the plugin's own settings whole, its key
+            // table included.
+            let refused = if manifest.settings.is_object() && !entry.settings.is_object() {
+                Some(format!(
+                    "settings must be a mapping, as the plugin's own are, got {}",
+                    entry.settings
+                ))
+            } else {
+                crate::keys::check(&manifest.settings, &entry.settings).err()
+            };
+            if refused.is_some() {
+                entry.refused = refused;
+                continue;
+            }
+        }
+        if manifest.settings.is_null() {
+            continue;
+        }
+        let entry = entries.entry(installed.id.clone()).or_insert(Entry {
+            enabled: true,
+            settings: Value::Null,
+            refused: None,
+        });
+        let mut settings = manifest.settings.clone();
+        if !entry.settings.is_null() {
+            crate::plugin::merge_settings(&mut settings, std::mem::take(&mut entry.settings));
+        }
+        entry.settings = settings;
+    }
+    entries
 }
 
 /// One plugin as this run sees it: an installed one, or an entry of the config that names no
@@ -389,7 +479,8 @@ pub struct Activation {
 }
 
 impl Activation {
-    /// A plugin is active when its manifest loaded and its entry does not say `enabled: false`.
+    /// A plugin is active when its manifest loaded, its entry does not say `enabled: false` and
+    /// its settings were not refused ([`Entry::refused`]: then it is in error, naming why).
     /// A verb of an active plugin that is one of `reserved` (the front end's own verbs), or that
     /// an earlier plugin already has, is dropped with a problem; the earlier plugin keeps it.
     /// So is its engine, when an earlier plugin's engine already has the kind or the `ext` key.
@@ -398,10 +489,14 @@ impl Activation {
         let mut activation = Activation::default();
         for (position, installed) in index.plugins.iter().enumerate() {
             let entry = entries.get(&installed.id);
-            let status = match &installed.manifest {
-                Err(reason) => PluginStatus::Error(reason.clone()),
-                Ok(_) if entry.is_some_and(|entry| !entry.enabled) => PluginStatus::Disabled,
-                Ok(manifest) => {
+            let refused = entry.and_then(|entry| entry.refused.as_ref());
+            let status = match (&installed.manifest, refused) {
+                (Err(reason), _) => PluginStatus::Error(reason.clone()),
+                (Ok(_), _) if entry.is_some_and(|entry| !entry.enabled) => PluginStatus::Disabled,
+                (Ok(_), Some(reason)) => {
+                    PluginStatus::Error(format!("config.yaml: plugins.{}.{reason}", installed.id))
+                }
+                (Ok(manifest), None) => {
                     activation.claim_verbs(installed, manifest, reserved);
                     if let Some(engine) = &manifest.engine {
                         activation.claim_engine(installed, engine);
@@ -605,6 +700,7 @@ mod tests {
                     Entry {
                         enabled: *enabled,
                         settings: settings.clone(),
+                        refused: None,
                     },
                 )
             })
@@ -944,6 +1040,104 @@ mod tests {
             Some("api 2 is not supported (this tx: 1)")
         );
         assert_eq!(activation.detail(&activation.plugins[0]), None);
+    }
+
+    /// A manifest's `settings` are the plugin's defaults: a plugin the config does not name
+    /// gets them, a config entry is laid over them key by key, and a `null` replaces.
+    #[test]
+    fn a_manifests_settings_are_the_defaults_the_configs_are_laid_over() {
+        let sandbox = Sandbox::new();
+        let settings = "settings:\n  model: opus\n  effort: 2\n  keys: { ask: / }\n";
+        for id in ["named", "plain", "off"] {
+            sandbox.manifest(
+                "user",
+                id,
+                &format!("api: 1\nid: {id}\ndescription: The {id} plugin.\n{settings}"),
+            );
+        }
+        sandbox.plugin("user", "bare", &[]);
+        let index = sandbox.load();
+        let given = entries(&[
+            (
+                "named",
+                true,
+                serde_json::json!({"effort": 4, "model": null, "keys": {"ask": "a"}}),
+            ),
+            // A disabled plugin's settings are not checked: its keys are never bound.
+            ("off", false, serde_json::json!({"keys": {"nope": 1}})),
+            ("gone", true, serde_json::json!({"anything": 1})),
+        ]);
+        let merged = entries_with_defaults(&index, given);
+        assert_eq!(
+            merged["named"].settings,
+            serde_json::json!({"model": null, "effort": 4, "keys": {"ask": "a"}})
+        );
+        assert_eq!(
+            merged["plain"],
+            Entry {
+                enabled: true,
+                settings: serde_json::json!({"model": "opus", "effort": 2, "keys": {"ask": "/"}}),
+                refused: None,
+            }
+        );
+        assert!(!merged["off"].enabled);
+        assert!(!merged.contains_key("bare"), "no settings, no entry");
+        assert_eq!(merged["gone"].settings, serde_json::json!({"anything": 1}));
+
+        for (bad, names) in [
+            (serde_json::json!({"keys": {"aks": "a"}}), "keys.aks"),
+            (
+                serde_json::json!({"keys": {"ask": "two words"}}),
+                "keys.ask",
+            ),
+        ] {
+            let refused = |entries: BTreeMap<String, Entry>, id: &str| {
+                entries_with_defaults(&index, entries)[id]
+                    .refused
+                    .clone()
+                    .unwrap_or_default()
+            };
+            let error = refused(entries(&[("named", true, bad)]), "named");
+            assert!(error.contains(names), "{error}");
+        }
+        let refused = |given: BTreeMap<String, Entry>, id: &str| {
+            entries_with_defaults(&index, given)[id].refused.clone()
+        };
+        // Anything but a mapping would wipe the defaults; a plugin without any takes any value.
+        let error = refused(entries(&[("named", true, serde_json::json!([1]))]), "named").unwrap();
+        assert!(error.contains("must be a mapping"), "{error}");
+        let free = entries_with_defaults(
+            &index,
+            entries(&[("bare", true, serde_json::json!([1, 2]))]),
+        );
+        assert_eq!(free["bare"].settings, serde_json::json!([1, 2]));
+        assert_eq!(free["bare"].refused, None);
+        // A plugin without a key table has no action to move.
+        let error = refused(
+            entries(&[("bare", true, serde_json::json!({"keys": {"open": "t"}}))]),
+            "bare",
+        )
+        .unwrap();
+        assert!(error.contains("keys.open"), "{error}");
+        // A refused plugin is in error, naming why; the others are untouched.
+        let given =
+            entries_with_defaults(&index, entries(&[("named", true, serde_json::json!([1]))]));
+        let activation = Activation::new(&index, &given, &[]);
+        let status = |id: &str| {
+            activation
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert!(
+            matches!(status("named"), PluginStatus::Error(reason) if reason.starts_with("config.yaml: plugins.named.settings must be a mapping")),
+            "{:?}",
+            status("named")
+        );
+        assert_eq!(status("plain"), PluginStatus::Active);
     }
 
     #[test]

@@ -70,8 +70,11 @@ nothing else is ever added. The definition's
 `disallowedTools` go as `--disallowedTools`, and its MCP servers as inline `--mcp-config` JSON.
 `tx harness check --engine claude` lists what every launch carries that no flag removes. The plugin's
 own settings (`plugins.engine-claude.settings.claude_settings` in `config.yaml`) are Claude
-settings merged into every launch's `--settings`, under tx's own keys; `~/.claude/settings.json`
-is never read. Reference skills (`metadata.provided-by: claude-bundled|claude-synced`, frontmatter only) are
+settings passed in every launch's `--settings`: yours are laid over the defaults the plugin's
+manifest ships (`tx config --defaults`), a key set to `null` is left out, your `hooks` run
+before tx's for the same event and your `enabledPlugins` are kept; `hooks` or `enabledPlugins`
+of the wrong shape are refused. tx sets `disableBundledSkills` and
+`skipDangerousModePermissionPrompt` itself. `~/.claude/settings.json` is never read. Reference skills (`metadata.provided-by: claude-bundled|claude-synced`, frontmatter only) are
 delivered without their text passing through tx. A synced skill is a link in the per-agent plugin
 to `~/.claude/skills/synced/<account>/<name>/`. Bundled skills stay off (`disableBundledSkills`)
 unless the agent lists one. Claude cannot turn them on one by one, so that turns the whole bundle
@@ -253,7 +256,9 @@ the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to
 `plugins.timeline.settings` in `config.yaml` (only that key is rewritten; comments and the rest
-of the file stay as they are), and a hand edit of that block is picked up while it runs. `--last`
+of the file stay as they are), and a hand edit of that block is picked up while it runs. When
+the file can't be written (a read-only config), the panel shows the error and the YAML to add by
+hand, and the value stays as it was. `--last`
 changes only the running timeline; the panel marks it "this run: …".
 Tier `ide`. Its verbs run as the program `tx-timeline` (`plugins/timeline/plugin.yaml`).
 
@@ -289,7 +294,8 @@ it, and `r` retries. Its verbs run as the program `tx-board`
 **`switch`**: `switch <id> on|off` sets `plugins.<id>.enabled` in `config.yaml`, keeping the
 file's comments and layout, then runs `tx update`, which publishes or retires the plugin.
 `switch` alone lists the plugins: space flips one, Enter applies, q cancels. prefix+P opens it
-in a popup. Tier `ide` (it requires `ide`); its program is `tx-switch`.
+in a popup. When `config.yaml` can't be written (a read-only config), both print the error and
+the lines to add by hand, and the popup stays open until Enter. Tier `ide` (it requires `ide`); its program is `tx-switch`.
 
 **`keymap`**: prefix+? draws a keyboard of the prefix shortcuts in a popup, at the picker's size
 and place. A key is blue when a tx plugin binds it (the owners come from `<data>/keys/.installed`),
@@ -414,8 +420,8 @@ on any terminal size. No model or effort is written; add them by hand.
 **`setup`**: `setup --bundles DIR [--preset NAME | --plugins a,b,c | --upgrade] [--list]` chooses
 which of the shipped plugins an install takes: by preset (`headless`, `ide`, `full`, or one of
 yours in `<config>/presets/`), by id, or on a terminal from a checklist. It records the result in
-`<data>/shipped/.selection`, which `tx update --bundles` lays out, and seeds `config.yaml` when
-there is none (see [Files and directories](files.md)). It is the program `tx-setup`
+`<data>/shipped/.selection`, which `tx update --bundles` lays out (see
+[Files and directories](files.md)); it never writes `config.yaml`. It is the program `tx-setup`
 (`plugins/setup/plugin.yaml`): `tx` itself carries none of its checklist, and it opens no core. No key.
 
 ## Retired ids

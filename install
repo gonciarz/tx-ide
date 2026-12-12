@@ -8,16 +8,17 @@
 #                     IDE), ide, full (the default), or a preset of your own in <config>/presets/
 #   --plugins a,b,c   exactly these plugins, and what they require
 #   --upgrade         after a `git pull`: the selection recorded by the last install, resolved
-#                     again and rebuilt. It asks nothing and never writes config.yaml or a dotfile
-#                     (so it takes no --preset, --plugins or --link-dotfiles)
-#   --link-dotfiles   link ~/.config/nvim and ~/.tmux.conf to this checkout's config/
+#                     again and rebuilt. It asks nothing and never links a dotfile (so it takes
+#                     no --preset, --plugins or --link-dotfiles)
+#   --link-dotfiles   link ~/.config/nvim, ~/.tmux.conf and <config>/tmux.conf to this
+#                     checkout's config/: the maintainer's own editor, tmux and IDE keys
 #   --yes             ask nothing: without --preset or --plugins the selection is full
 #
 #   1. needs cargo, tmux and jq
 #   2. the plugins: builds tx-setup and runs it (`tx setup --bundles <repo>/plugins`). On a
 #      terminal, with no flag that chooses, it shows a checklist of the shipped plugins; it
-#      records the selection in <data>/shipped/.selection and writes <config>/config.yaml when
-#      there is none (an existing file is yours and is never touched)
+#      records the selection in <data>/shipped/.selection. Nothing is written under <config>:
+#      that directory is yours, and tx's defaults come with the binary and the plugins
 #   3. cargo build --release: tx, txi and the program of every selected plugin, into
 #      $CARGO_TARGET_DIR (default <repo>/target)
 #   4. cargo install --path tx-core --locked: tx and txi into $CARGO_INSTALL_ROOT/bin
@@ -25,10 +26,10 @@
 #   5. tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins under
 #      <data>/shipped, the pending update steps, the published resources, each plugin's updater
 #   6. the programs the selected plugins need and PATH does not have: a warning each
-#   7. only with --link-dotfiles (or the checklist's last row): ~/.config/nvim and ~/.tmux.conf
-#      become links to config/{nvim,tmux.conf}; a real directory or file there is moved to
-#      <path>.bak.<stamp>
-#   8. config.yaml: reported only (step 2 wrote it, or it was there and is left as it is)
+#   7. only with --link-dotfiles (or the checklist's last row): ~/.config/nvim, ~/.tmux.conf and
+#      <config>/tmux.conf become links to config/{nvim,tmux.conf,tx-ide/tmux.conf}; a real
+#      directory or file there is moved to <path>.bak.<stamp>
+#   8. config.yaml: reported only (it is yours; a missing one means every default)
 #   9. the switch from the old install (once; a second run finds nothing to do):
 #      - the old install's `tx` (~/.local/bin/tx) becomes `tx-old`, and ~/.tx-ide/tmux.conf sets
 #        @tx-ide-bin tx-old so the old fragment's prefix+t / prefix+T popups keep working;
@@ -37,7 +38,9 @@
 #        <file>.bak.<stamp> first, everything else in them (the Claude statusLine included)
 #        stays as it is;
 #      - tx doctor --fix-hooks removes what older tx versions wired (when chat is selected).
-#   What is left for you to do is printed at the end.
+#   What is left for you to do is printed at the end. It follows the run: what step 5 kept or
+#   left of an install from before tx shipped tmux's own keys (the C-a prefix, the values
+#   `tx config --minimize` drops), and the old install only where there is one.
 #
 # Honoured: $HOME, $CARGO_INSTALL_ROOT, $CARGO_TARGET_DIR, $TX_APPNAME, $TX_CONFIG_DIR,
 # $TX_DATA_DIR, $XDG_CONFIG_HOME, $XDG_DATA_HOME (tx's directories), $TX_IDE_HOME (the old home,
@@ -428,10 +431,11 @@ else
 fi
 
 # === 7: the operator's nvim and tmux config ===
-# config/ holds the editor and default-server tmux config; the links make them live. A link
-# already pointing there is left alone; a link elsewhere is replaced; a real directory or file is
-# moved aside first.
-header "Dotfiles (~/.config/nvim and ~/.tmux.conf)"
+# config/ holds one person's editor, default-server tmux config and keys for the IDE's own tmux
+# server (tx ships tmux's stock keys and sources <config>/tmux.conf last); tx needs none of them.
+# The links make them live. A link already pointing there is left alone; a link elsewhere is
+# replaced; a real directory or file is moved aside first.
+header "Dotfiles (~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf)"
 link_config() {
   local target="$1" link="$2" current
   if [[ -L "$link" ]]; then
@@ -467,22 +471,19 @@ link_config() {
 if ((LINK_DOTFILES)); then
   link_config "$REPO/config/nvim" "$HOME_DIR/.config/nvim"
   link_config "$REPO/config/tmux.conf" "$HOME_DIR/.tmux.conf"
+  link_config "$REPO/config/tx-ide/tmux.conf" "$TX_CONFIG/tmux.conf"
 else
   info "not linked (use --link-dotfiles)"
 fi
 
 # === 8: tx's config file ===
-# tx setup seeds it in step 2, with the selected plugins, when there is none. The values are the
-# operator's to change, and a later install never undoes them.
+# Nothing writes it: the defaults are in the binary and in each plugin's manifest, so a later
+# install can change a default without touching, or being shadowed by, a file of the user's.
 header "tx's config file"
 if ((CONFIG_EXISTED)); then
-  ok "$TX_CONFIG_FILE" "exists: left as it is"
-elif ((UPGRADE)); then
-  warn "$TX_CONFIG_FILE" "absent: --upgrade does not write it"
-elif ((DRY_RUN)); then
-  would "$TX_CONFIG_FILE" "be written by tx setup"
+  ok "$TX_CONFIG_FILE" "yours: left as it is"
 else
-  ok "$TX_CONFIG_FILE" "written by tx setup"
+  info "no $TX_CONFIG_FILE: every setting is tx's default (\`tx config --defaults\` lists them)"
 fi
 
 # === 9a: the old install becomes tx-old ===
@@ -516,6 +517,11 @@ elif [[ -e "$OLD_TX" || -L "$OLD_TX" ]]; then
 else
   info "no $OLD_TX — nothing to rename"
 fi
+# Whether the old install is, or was, on this machine: its home, or its `tx` under either name.
+# Without it the closing text says nothing of an old install.
+OLD_INSTALL=0
+[[ -d "$TX_IDE_DIR" || -e "$NEW_TX" || -L "$NEW_TX" ]] && OLD_INSTALL=1
+[[ -n "$OLD_TX" && (-e "$OLD_TX" || -L "$OLD_TX") ]] && OLD_INSTALL=1
 
 # The old tmux shim runs the repository's fragment; `@tx-ide-bin tx-old` makes its prefix+t / T
 # popups run tx-old. The fragment must be new enough to read the option.
@@ -619,15 +625,58 @@ else
 fi
 
 # === Final ===
+# What step 5 said of an install from before tx shipped tmux's own keys and kept its defaults out
+# of config.yaml: the line of update step 3, which ends in what it did with the old prefix, and
+# the notice that counts the values `tx config --minimize` drops. A dry run ran no update, and a
+# fresh install has neither line.
+UPGRADE_NOTES=()
+# The one file under <config> an update writes unasked, named only when this run wrote it.
+KEPT_PREFIX=""
+OLD_KEYS="The | and - splits and the h j k l resize keys tx shipped before went with the prefix:
+    copy the ones you want from $REPO/config/tx-ide/tmux.conf into that file. A
+    server already running keeps its keys until it restarts."
+case "$(grep -m 1 '^update 3: ' <<<"${UPDATE_OUTPUT:-}")" in
+*"which keeps your C-a prefix")
+  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. This run kept your C-a prefix in
+    $TX_CONFIG/tmux.conf, which it wrote this once: the file is yours, to edit, or
+    to delete for C-b." "$OLD_KEYS")
+  KEPT_PREFIX=", and
+    this upgrade, once: the tmux.conf that keeps your C-a prefix"
+  ;;
+*"it sets no prefix, so the prefix is now C-b")
+  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. Your own $TX_CONFIG/tmux.conf
+    was left as it is and sets no prefix, so the IDE's prefix is now C-b: the three lines
+    that keep C-a are under \`tx update\` above, for you to add to that file." "$OLD_KEYS")
+  ;;
+*"so the prefix is now C-b")
+  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. $TX_CONFIG/tmux.conf could not
+    be written, so the IDE's prefix is now C-b: the three lines that keep C-a are under
+    \`tx update\` above, for you to add to that file." "$OLD_KEYS")
+  ;;
+esac
+repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeat tx.s defaults.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
+if [[ -n "$repeated" ]]; then
+  UPGRADE_NOTES+=("$repeated of the values in $TX_CONFIG_FILE only repeat tx's
+    defaults, as an older install wrote them, and pin them: run \`tx config --minimize\` to
+    drop them. It keeps a backup of the file and names the values that differ from today's.")
+fi
+
 if ((LINK_DOTFILES)); then
-  DOTFILES="~/.config/nvim and ~/.tmux.conf link to $REPO/config; edit them there, they are versioned."
+  DOTFILES="~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf link to $REPO/config; edit them
+    there, they are versioned."
 else
-  DOTFILES="~/.config/nvim and ~/.tmux.conf are yours and were left alone; $REPO/install --link-dotfiles
-    makes them links to $REPO/config."
+  DOTFILES="~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf are yours, and the install linked
+    none of them; $REPO/install --link-dotfiles makes them links to $REPO/config."
 fi
 cat <<EOF
 
 ${B}=== Done ===${X}$( ((DRY_RUN)) && printf ' %s(dry run)%s' "$Y" "$X")
+EOF
+if ((${#UPGRADE_NOTES[@]})); then
+  printf '\n%sThis upgrade:%s\n' "$B" "$X"
+  printf '  - %s\n' "${UPGRADE_NOTES[@]}"
+fi
+cat <<EOF
 
 ${B}Start the IDE:${X}
   ${D}tx ui attach${X}             the home view, nested into the tx-assistant; prefix+/ asks it from any pane
@@ -636,8 +685,11 @@ $( ((NEEDS_RESPAWN)) && selected nuke && printf '\n%sRunning agents need a respa
 ${B}Later:${X}
   ${D}git pull && $REPO/install --upgrade${X}
                            the same selection, resolved again and rebuilt; it asks nothing and
-                           leaves config.yaml and the dotfiles alone
+                           leaves the dotfiles alone
   ${D}$REPO/install --preset NAME${X}   (or --plugins a,b,c) another selection: headless, ide, full
+EOF
+if ((OLD_INSTALL)); then
+  cat <<EOF
 
 ${B}The old install, as tx-old:${X}
   ${D}tmux source-file ~/.tmux.conf${X}   in your old tmux server, so prefix+t / prefix+T there run tx-old
@@ -645,18 +697,37 @@ ${B}The old install, as tx-old:${X}
     (their hooks are gone). Its role texts and the old nvim config call \`tx\`, which is now
     the new binary; its global session-closed hook still runs the old one by its repository path.
   - the settings keys the old install set (disableWorkflows, skillOverrides, …) were left alone.
-
-${B}Your own config:${X}
-  - $DOTFILES
-  - tx's settings are in $TX_CONFIG_FILE (agent defaults for tx create, the plugins);
-    it is written once, by tx setup, and is yours to edit in place.
   - restart your default tmux server once (tmux kill-server on the default socket) so it stops
     sourcing the old fragment; the IDE's server is unaffected.
   - terminal profile: unchanged. The IDE's M-1..9 / Cmd-Opt-digit keys come from the keymap
     the old setup/iterm.sh installed; nothing to redo.
+EOF
+fi
+cat <<EOF
+
+${B}Your own config:${X}
+  - $DOTFILES
+  - $TX_CONFIG is yours, and tx never writes there on its own: only what you run does
+    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`)$KEPT_PREFIX.
+    What you put there wins over tx's defaults:
+      config.yaml     settings, only the keys you change (\`tx config\` shows the result,
+                      \`tx config --defaults\` every key)
+      tmux.conf       loaded last by the IDE's tmux server: prefix, bindings, status bar.
+                      Without it the IDE's keys are tmux's own, and the prefix is C-b.
+      nvim/tx.lua     run last in every nvim view: mappings over tx's own
+      harness/, roles/, layouts/, themes/, presets/, plugins/
+                      your agents, skills, MCP servers, roles, layouts, themes, presets, plugins
 
 ${B}Undo:${X}
+EOF
+if ((OLD_INSTALL)); then
+  cat <<EOF
   ${D}cargo uninstall tx-core; mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx${X};
   remove the @tx-ide-bin line from $OLD_TMUX_CONF;
   restore $CLAUDE_DIR/settings.json and $CODEX_DIR/hooks.json from their .bak.<stamp> copies.
 EOF
+else
+  cat <<EOF
+  ${D}cargo uninstall tx-core${X}
+EOF
+fi

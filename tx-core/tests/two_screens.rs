@@ -127,7 +127,7 @@ fn on_one_screen_only(key: &str, shows_something: bool) {
         let (other, _) = SCREENS[1 - index];
         let pressed_before = (screen(&cli, pressed), status(&cli, pressed));
         let other_before = screen(&cli, other);
-        press(&cli, pressed, &["C-a", key]);
+        press(&cli, pressed, &["C-b", key]);
         settle();
         if shows_something {
             assert_ne!(
@@ -222,9 +222,9 @@ fn attach_to_on_both_screens_keeps_each_pick() {
 /// closes that screen's popup only.
 fn resident_popup_closes_on_one_screen(key: &str, resident: &str) {
     let cli = two_screens();
-    press(&cli, "outer", &["C-a", key]);
+    press(&cli, "outer", &["C-b", key]);
     settle();
-    press(&cli, "outer2", &["C-a", key]);
+    press(&cli, "outer2", &["C-b", key]);
     settle();
     let viewers = || {
         cli.tmux_out(&[

@@ -2,7 +2,8 @@
 //! exit and on panic), keys / mouse / resize multiplexed with the refresh tick.
 //!
 //! `C` opens the settings panel; its changes are saved to `config.yaml` here ([`Store`]), and a
-//! hand edit of the file (the panel's `e`, or any editor) is picked up on the refresh tick.
+//! hand edit of the file (the panel's `e`, or any editor) is picked up on the refresh tick. A
+//! change that can't be saved (a read-only config) is reported with the YAML to add by hand.
 //!
 //! Enter, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
 //! Enter focuses it (the pane already showing it, else opened from the pane the timeline was
@@ -159,15 +160,28 @@ fn event_loop(
             }
         }
         if let Some((key, value)) = app.save.take() {
-            match store.save(key, &value) {
-                Ok(()) => app.saved_setting(key, value),
-                Err(error) => app.notice = Some(error.to_string()),
+            let outcome = match &value {
+                Some(value) => store.save(key, value),
+                None => store.remove(key),
+            };
+            match (outcome, value) {
+                (Ok(()), Some(value)) => app.saved_setting(key, value),
+                (Ok(()), None) => app.reset_setting(key),
+                (Err(error), value) => {
+                    app.report(vec![error.to_string(), store.by_hand(key, value.as_ref())])
+                }
             }
         }
         if app.edit_config {
             app.edit_config = false;
-            edit_config(terminal, store.path())?;
-            reload(app, store);
+            // a fresh install has no config directory, and an editor would fail to save
+            match store.create_directory() {
+                Ok(()) => {
+                    edit_config(terminal, store.path())?;
+                    reload(app, store);
+                }
+                Err(error) => app.report(vec![error.to_string()]),
+            }
         }
         if let Some(pick) = app.goto.take() {
             jump(app, pick, tmux, resident)?;
@@ -199,7 +213,7 @@ fn reload(app: &mut App, store: &mut Store) {
     match store.reload() {
         Ok(changed) if changed.is_empty() => {}
         Ok(changed) => app.reloaded(store.saved().clone(), &changed),
-        Err(error) => app.notice = Some(error.to_string()),
+        Err(error) => app.report(vec![error.to_string()]),
     }
 }
 

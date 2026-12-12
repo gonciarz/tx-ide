@@ -671,6 +671,51 @@ fn create_fills_unflagged_options_from_the_config_file() {
     assert_eq!(level_option["ext"]["claude"]["effort"], "max");
 }
 
+/// An older install wrote `agent.roles: [COMMON, DEVELOPER]`, and `DEVELOPER` is no role any
+/// more: every `tx create` without `--role` fails on it. The error says the role is from the
+/// config file, and `tx config --minimize` names the value as what breaks `tx create`, not as a
+/// matter of taste. A role named on the command line is the caller's own: no such word.
+#[test]
+fn roles_an_older_install_wrote_break_create_and_both_the_error_and_minimize_say_so() {
+    let cli = Cli::new();
+    let path = cli.fake_claude_path();
+    let file = cli.state().join("config.yaml");
+    cli.write_yaml("agent:\n  roles: [COMMON, DEVELOPER]\n  effort: high\n");
+    let create = |extra: &[&str]| {
+        let cwd = cli.repository("stale");
+        let mut args = vec!["create", "stale", "--cwd", cwd.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--prompt", "start"]);
+        let output = cli.run(&args, &[("PATH", path.as_str())], "");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let from_file = format!(": the role is from agent.roles in {}\n", file.display());
+    let stderr = create(&[]);
+    assert!(
+        stderr.starts_with("tx: unknown role \"DEVELOPER\"") && stderr.ends_with(&from_file),
+        "{stderr}"
+    );
+    let stderr = create(&["--role", "NOPE"]);
+    assert!(
+        stderr.starts_with("tx: unknown role \"NOPE\"") && !stderr.contains("agent.roles"),
+        "{stderr}"
+    );
+    let out = cli.ok(&["config", "--minimize"]);
+    // After the line that says nothing was dropped.
+    let lines: Vec<&str> = out.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "agent.roles: [COMMON, DEVELOPER] — breaks tx create: there is no role DEVELOPER; an \
+             older install wrote this; today's default is []; delete the line",
+            "agent.effort: high — an older install wrote this; today's default is 3; delete the \
+             line to follow tx",
+        ],
+        "{out}"
+    );
+}
+
 /// `help` names the config file it would read; a typo in it stops every other verb.
 #[test]
 fn help_names_the_config_file_and_a_bad_key_is_a_usage_error() {
@@ -687,6 +732,7 @@ fn help_names_the_config_file_and_a_bad_key_is_a_usage_error() {
     let stderr = cli.fails(&["engines"], 2);
     assert!(stderr.contains("config.yaml"), "{stderr}");
     assert!(stderr.contains("modle"), "{stderr}");
+    assert!(!stderr.contains("usage:"), "{stderr}");
 }
 
 /// With no plugin installed `tx` is its built-ins and nothing else: no plugin verb, no engine.

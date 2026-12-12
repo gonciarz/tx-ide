@@ -85,9 +85,9 @@ pub struct App {
     pub message_box: Option<(usize, MessageBox)>,
     /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
     pub send_message: Option<(String, String, String)>,
-    /// A change made in the panel: the event loop saves it to `config.yaml`, then calls
-    /// [`App::saved_setting`].
-    pub save: Option<(&'static str, Value)>,
+    /// A change made in the panel: `Some(value)` saves it to `config.yaml` and calls
+    /// [`App::saved_setting`]; `None` removes the key and calls [`App::reset_setting`].
+    pub save: Option<(&'static str, Option<Value>)>,
     /// `e` in the panel: the event loop opens `config.yaml` in the operator's editor.
     pub edit_config: bool,
     drag: Option<(u16, f64)>,
@@ -434,7 +434,11 @@ impl App {
                 Action::Stay => self.panel = Some(panel),
                 Action::Close => {}
                 Action::Set(key, value) => {
-                    self.save = Some((key, value));
+                    self.save = Some((key, Some(value)));
+                    self.panel = Some(panel);
+                }
+                Action::Reset(key) => {
+                    self.save = Some((key, None));
                     self.panel = Some(panel);
                 }
                 Action::Edit => {
@@ -526,6 +530,15 @@ impl App {
         declarations()
     }
 
+    /// A failure to tell the operator about, a line each. The open panel shows all of it, since
+    /// the panel covers the status line; with no panel, the first line is the notice.
+    pub fn report(&mut self, lines: Vec<String>) {
+        match &mut self.panel {
+            Some(panel) => panel.error = lines,
+            None => self.notice = lines.into_iter().next(),
+        }
+    }
+
     /// Change a setting for this run only (a key, not the panel): `config.yaml` keeps its value.
     pub fn set_for_run(&mut self, key: &str, value: Value) {
         let mut values = self.values.clone();
@@ -537,6 +550,14 @@ impl App {
     pub fn saved_setting(&mut self, key: &str, value: Value) {
         self.saved.insert(key.to_owned(), value.clone());
         self.set_for_run(key, value);
+    }
+
+    /// The panel's reset landed in `config.yaml`: the key is gone and its default is in effect.
+    pub fn reset_setting(&mut self, key: &str) {
+        self.saved.remove(key);
+        let mut values = self.values.clone();
+        values.remove(key);
+        self.apply_values(values, &[key.to_owned()]);
     }
 
     /// `config.yaml` changed on disk (a hand edit): the keys that changed there take their new
@@ -562,7 +583,7 @@ impl App {
                 self.settings = settings;
             }
             Err(error) => {
-                self.notice = Some(error);
+                self.report(vec![error]);
                 return;
             }
         }
@@ -1069,12 +1090,43 @@ mod tests {
         // run's 270m flag
         app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
         let (key, value) = app.save.take().unwrap();
+        let value = value.unwrap();
         assert_eq!((key, value.as_str()), ("window", Some("1h")));
         app.saved_setting(key, value);
         assert_eq!(app.window(), 60.0);
         assert!(!app.run_notes().contains_key("window"));
+        // pressing `d` resets the saved override back to default by removing the key
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert_eq!(app.save.take(), Some(("window", None)));
+        app.reset_setting("window");
+        assert_eq!(app.window(), 30.0);
+        assert!(!app.saved.contains_key("window"));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.panel.is_none());
+    }
+
+    #[test]
+    fn a_failed_save_is_reported_in_the_open_panel() {
+        let mut app = app();
+        let lines = vec![
+            "config.yaml: Permission denied (os error 13)".to_owned(),
+            "to set it by hand, add: plugins: { timeline: { settings: { window: \"1h\" } } }"
+                .to_owned(),
+        ];
+        app.handle_key(KeyEvent::from(KeyCode::Char('C')));
+        app.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(app.save.take().is_some());
+        app.report(lines.clone());
+        assert_eq!(app.panel.as_ref().unwrap().error, lines);
+        assert_eq!(app.notice, None);
+        assert!(app.saved.is_empty());
+        // the next key clears it
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(app.panel.as_ref().unwrap().error.is_empty());
+        // with no panel, the status line carries the error
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        app.report(lines.clone());
+        assert_eq!(app.status_line(), lines[0]);
     }
 
     #[test]

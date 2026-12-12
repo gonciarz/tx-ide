@@ -651,7 +651,8 @@ fn of_two_plugins_with_one_kind_or_one_ext_key_the_first_keeps_it() {
     }
     let listed = cli.ok(&["plugins"]);
     assert!(
-        listed.contains("engine-twin\tactive\tengine kind \"fake\" is already \"engine-fake\"'s\n"),
+        listed
+            .contains("engine-twin\tactive\tengine kind \"fake\" is already \"engine-fake\"'s\t(user)\n"),
         "{listed}"
     );
 }

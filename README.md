@@ -131,9 +131,10 @@ plugin needs that is missing from `PATH`:
 
 > **Diff review & dotfiles:** opening a diff artifact runs `:DiffviewOpen`, which requires
 > `diffview.nvim` (and the review comment mappings `Space a Q` / `Space a q`). Pass
-> `--link-dotfiles` — or tick the checklist's last row — to link `~/.config/nvim` and
-> `~/.tmux.conf` to this repo's `config/` (any existing files are backed up as
-> `<path>.bak.<stamp>`). Without it, your own dotfiles are left untouched.
+> `--link-dotfiles` — or tick the checklist's last row — to link `~/.config/nvim`, `~/.tmux.conf`
+> and `~/.config/tx-ide/tmux.conf` to this repo's `config/`, the maintainer's own editor, tmux
+> setup and IDE keys (any existing files are backed up as `<path>.bak.<stamp>`). tx needs none of
+> them; without it, your own dotfiles are left untouched.
 
 > **Small tips:** on Ghostty, set `macos-option-as-alt = true` so `Option+1…9` selects panes; when
 > using `engine-claude`, consider adding `.claude/` to your global gitignore (each Claude worktree
@@ -154,7 +155,7 @@ Three presets ship:
 ./install --preset ide             # headless, ide, full, or a custom preset in ~/.config/tx-ide/presets/
 ./install --plugins mockup,tour    # exactly these plugins and what they require
 ./install --yes                    # non-interactive: full
-./install --link-dotfiles          # also link ~/.config/nvim and ~/.tmux.conf to config/
+./install --link-dotfiles          # also link ~/.config/nvim, ~/.tmux.conf and the IDE keys to config/
 ./install --upgrade                # after git pull: rebuild the recorded selection
 ```
 
@@ -166,8 +167,9 @@ Plugins outside your selection are neither built nor installed; their verbs are 
 - **`~/.local/share/tx-ide/shipped/<id>/`**: selected plugins (manifest, release binary and
   resources), laid out by `tx update --bundles plugins --binaries target/release`. The selection
   lives in `shipped/.selection`.
-- **`~/.config/tx-ide/config.yaml`**: written once by `tx setup` with every default and selected
-  plugin spelled out. An existing file is never overwritten.
+- **Nothing under `~/.config/tx-ide`**: that directory is yours. tx's defaults come with the
+  binary and the plugins, and what you put there is laid over them (see
+  [Configuration](#configuration)).
 
 `install` is idempotent and safe to re-run with a different `--preset` or `--plugins`. To upgrade:
 
@@ -177,13 +179,28 @@ cd ~/tx-ide && git pull && ./install --upgrade
 
 `--upgrade` resolves your recorded preset again (so new plugins in `full` arrive), rebuilds, runs
 any pending update steps (`<data>/update-version`), republishes roles, harness and plugin
-resources, and reloads the IDE's tmux config — without touching `config.yaml` or your dotfiles.
+resources, and reloads the IDE's tmux config — without linking a dotfile.
+**Upgrading from before the config split.** An older install wrote every default into
+`~/.config/tx-ide/config.yaml`, where they pin the values of their day; `tx update` says how many
+of its values only repeat today's defaults, and `tx config --minimize` drops those, keeping a
+backup of the file (`config.yaml.bak.<seconds>`, comments and all). A value the older install
+wrote that is no longer the default stays, and `--minimize` lists each with today's default:
+delete the line to follow tx, or keep it if it is your choice. One marked `breaks tx create`, as
+the old `agent.roles: [COMMON, DEVELOPER]` is, names a role that no longer exists: delete that
+line. tx now ships tmux's own keys (prefix
+`C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
+`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there, and
+says which of the two it did (when your own file sets no prefix, or it can't write the file, it
+prints the three lines for you to add). The
+splits (`|`/`-`) and `hjkl` resize keys tx shipped before are in this repository's
+`config/tx-ide/tmux.conf`: copy the ones you want into that file.
+
 When developing locally, `tx update --bundles plugins --binaries target/debug --link` symlinks
 shipped plugins directly to your checkout and debug build.
 
 ## First steps
 
-The tmux prefix is `C-a`.
+The prefix is tmux's own, `C-b`, unless your `~/.config/tx-ide/tmux.conf` sets another.
 
 ```sh
 tx ui attach
@@ -194,9 +211,9 @@ lands on the home screen and warms `tx-assistant` in the background.
 - **Start an agent**: press `n` in the home (or `prefix+n` anywhere) for the new-agent form, or run
   `tx create NAME --cwd DIR --prompt TEXT`. The agent runs in its own git worktree of `DIR` at
   `HEAD`, using the `developer` definition by default.
-- **Go in and out**: `Enter` on an agent nests its terminal into the home pane. `C-a C-a d`
-  detaches the nested agent and returns to the home while the agent keeps working. `C-a d` detaches
-  your terminal; `tx ui attach` restores everything as you left it.
+- **Go in and out**: `Enter` on an agent nests its terminal into the home pane. prefix, prefix,
+  `d` detaches the nested agent and returns to the home while the agent keeps working. prefix, `d`
+  detaches your terminal; `tx ui attach` restores everything as you left it.
 - **Talk**: type directly into the agent, run `tx send NAME -- TEXT` from anywhere, or press
   `prefix+/` to ask the assistant one line from any pane.
 - **Review & monitor**: `prefix+a` opens an agent's artifacts (diffs, documents, tours); `prefix+g`
@@ -208,7 +225,11 @@ lands on the home screen and warms `tx-assistant` in the background.
 
 ## Keys
 
-The prefix is `C-a`. Every key belongs to a plugin and disappears if that plugin is disabled.
+The prefix is tmux's own (`C-b` unless your `~/.config/tx-ide/tmux.conf` sets another). Every key
+in this table except the last belongs to a plugin, is a setting of it (`tx config` lists them) and
+disappears if that plugin is disabled. tmux's own keys (splits, layouts, copy mode) are tmux's
+defaults; see [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop a key or
+add your own.
 
 | keys | does |
 |---|---|
@@ -229,10 +250,10 @@ The prefix is `C-a`. Every key belongs to a plugin and disappears if that plugin
 | `prefix+P` | switch plugins on and off (`switch`) |
 | `prefix+?` | interactive keyboard of every prefix binding (`keymap`) |
 | `prefix+s` | refresh pane labels, then `choose-tree` (`labels`) |
-| `prefix+\|` / `prefix+-` | split right / below (`ide`) |
 | `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ide`) |
 | `C-u` / `C-d` | page an agent's scrollback (`ide`) |
-| `C-a C-a d` | leave a nested agent or view; it keeps running |
+| `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ide`) |
+| prefix prefix `d` | leave a nested agent or view; it keeps running |
 
 In the home: `j`/`k` move, `Enter` attaches (or resumes an ended agent), `→`/`←` unfold history,
 `Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `a` artifacts, `t`/`T`
@@ -252,6 +273,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 | `tx show TARGET`, `tx where TARGET`, `tx attach TARGET` | agent record JSON; tmux socket/session/pane; attach terminal |
 | `tx rename TARGET NEW`, `tx tag TARGET [TAG]…` | rename an agent; replace its tags |
 | `tx gc [--older-than 1d] [--dry-run]` | remove configured build outputs from ended agents' worktrees |
+| `tx config [--defaults \| --path \| --minimize]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file; `--minimize`: drop from your file the values equal to tx's defaults, keeping a backup, and list the ones an older install wrote that differ from them |
 | `tx engines`, `tx plugins [--json]` | list enabled engines; list plugins and their status |
 | `tx harness ls`, `tx harness check [--engine E \| --plugins]` | inspect and validate agent definitions, skills, MCP servers and installed plugins |
 | `tx update [--bundles DIR --binaries DIR [--link]]` | install shipped plugins, run pending update steps, publish resources, reload server |
@@ -284,8 +306,34 @@ Pick a definition with `tx create NAME --agent qa …`, and add extras with `--s
 
 ## Configuration
 
-One file, `~/.config/tx-ide/config.yaml` (`tx help` prints the active path), written once by
-`tx setup` and never overwritten. Every key is optional:
+tx's defaults come with the binary and the installed plugins; yours live in `~/.config/tx-ide`,
+where tx never writes on its own. What you put there is laid over the defaults, so it survives
+every update, and a default tx changes later still reaches you for every key you left alone. tx
+writes there only when you run one of these: `tx switch` (prefix+P) and a settings panel such as
+the timeline's `C`, which each set one key of `config.yaml`; `tx config --minimize`;
+`tx layout save`; `tx tune apply`; `install --link-dotfiles`; and, once, the `tx update` of an
+install older than the split, which keeps the `C-a` prefix in `tmux.conf`
+([Files and directories](docs-site/guide/src/files.md#what-lives-where) has the whole list).
+
+| file | what it changes |
+|---|---|
+| `config.yaml` | settings: only the keys you change |
+| `tmux.conf` | the IDE's tmux server: loaded last, so your prefix, bindings and options win |
+| `nvim/tx.lua` | nvim views: run last, after your own nvim config and tx's runtime |
+| `harness/`, `roles/` | your agents, skills, MCP servers and roles; one of the same name replaces a shipped one, and `roles/<ROLE>.local.md` adds to a role |
+| `layouts/`, `themes/`, `presets/`, `plugins/` | saved pane layouts, themes, install presets and plugins of your own |
+
+`tx config` prints the settings in use with your values marked, `tx config --defaults` every
+default with its documentation, `tx config --path` your file (`tx help` and `--config FILE` name
+it too). A fresh install has no `~/.config/tx-ide` yet, so make it before you write your first
+file:
+
+```sh
+mkdir -p ~/.config/tx-ide
+$EDITOR "$(tx config --path)"
+```
+
+Every key is optional:
 
 ```yaml
 agent:                         # defaults for `tx create`; CLI flags override
@@ -304,18 +352,20 @@ theme:
   # colors:                    # optional per-role overrides (ANSI color name or #rrggbb)
   #   accent: magenta
 
-plugins:                       # missing entry defaults to enabled: true
-  engine-codex: { enabled: true }
+plugins:                       # one entry per plugin (`tx plugins`); a missing entry is on
+  engine-codex: { enabled: false }              # switches a plugin off
   assistant:
-    settings: { model: opus, effort: 2 }
-  artifacts:
-    settings: { editor: nvim }
-  home-themes:
-    settings: { theme: koi }   # koi | stars | fireflies | rain | garden | abyss | snow | campfire | life
+    settings: { effort: 3 }                     # laid over the plugin's own settings, key by key
 ```
 
+A plugin's settings and their defaults are the `settings:` of its `plugin.yaml`; `tx config
+--defaults` prints them for every installed plugin. Which shipped plugins an install takes is
+`tx setup`'s to record (`<data>/shipped/.selection`), not this file's.
+
 `model` applies only when the engine matches `agent.engine` (e.g., `--engine codex` falls back to
-Codex's own default). `engine-claude` also accepts `claude_settings` merged into every launch.
+Codex's own default). `engine-claude`'s `claude_settings` are Claude Code `settings.json` keys
+passed to every Claude launch: yours are laid over the ones tx ships, a key set to `null` is left
+out, and your `hooks` run next to tx's.
 
 ### Theme
 
@@ -334,7 +384,7 @@ isolated parallel install). Each also accepts a flag (`--config-dir`, …) or en
 
 | directory | default | holds |
 |---|---|---|
-| config | `~/.config/tx-ide` | `config.yaml`; your `roles/`, `harness/`, `layouts/`, `themes/`, `presets/`, `plugins/` |
+| config | `~/.config/tx-ide` | yours alone, never written by tx on its own (only by `tx switch`, a settings panel, `tx config --minimize`, `tx layout save`, `tx tune apply` and `install --link-dotfiles`, which you run, and once by the `tx update` of an older install): `config.yaml`, `tmux.conf`, `nvim/tx.lua`, `roles/`, `harness/`, `layouts/`, `themes/`, `presets/`, `plugins/` |
 | data | `~/.local/share/tx-ide` | agent records & archived transcripts, `log.jsonl`, `worktrees/`, `plugins/`, `shipped/`, published resources, `tmux.conf` |
 | state | `~/.local/state/tx-ide` | file locks, assembled agent prompts (`profiles/`) |
 | cache | `~/.cache/tx-ide` | `plugins-index.json`, cached engine tool lists |

@@ -402,6 +402,7 @@ fn a_proxy_verb_starts_the_plugins_program_and_hands_back_what_it_said() {
         Entry {
             enabled: true,
             settings: json!({"greeting": "hi"}),
+            refused: None,
         },
     )]);
     let context = ExecContext {
@@ -492,6 +493,7 @@ fn installed_plugins_join_the_status_listing_and_hosted_ones_keep_their_verbs() 
             Entry {
                 enabled: false,
                 settings: json!(null),
+                refused: None,
             },
         ),
         (
@@ -499,6 +501,7 @@ fn installed_plugins_join_the_status_listing_and_hosted_ones_keep_their_verbs() 
             Entry {
                 enabled: true,
                 settings: json!(null),
+                refused: None,
             },
         ),
     ]);
@@ -604,6 +607,7 @@ fn the_engine_of_an_installed_plugin_is_registered_as_a_proxy() {
         Entry {
             enabled: false,
             settings: json!(null),
+            refused: None,
         },
     )]);
     // Next to an engine linked into the process, of another kind.

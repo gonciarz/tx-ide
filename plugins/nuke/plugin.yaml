@@ -4,6 +4,9 @@ description: "`tx nuke`: the IDE started again from scratch: every agent stopped
 tier: ide
 requires: [ide]
 needs: [tmux]
+settings:
+  keys:
+    nuke: Q                      # prefix+Q: confirm, then `tx nuke`
 
 verbs:
   - name: nuke

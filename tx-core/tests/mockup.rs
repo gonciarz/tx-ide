@@ -174,7 +174,10 @@ fn disabled_plugin_hides_verb() {
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  mockup: { enabled: false }\n");
     let stderr = cli.fails(&["mockup", "stop", "--for", "a"], 2);
-    assert!(stderr.contains("unknown verb \"mockup\""), "{stderr}");
+    assert_eq!(
+        stderr,
+        "tx: verb \"mockup\" belongs to plugin \"mockup\", which is disabled\n"
+    );
     let help = cli.ok(&["help"]);
     assert!(!lists_verb(&help, "mockup"), "{help}");
     let listing = cli.ok(&["plugins"]);
@@ -304,7 +307,10 @@ fn a_directory_of_the_users_with_the_same_id_is_in_error_and_the_shipped_one_run
         rows,
         [
             "mockup\tactive".to_owned(),
-            format!("mockup\terror\talso installed in {}", bundle().display())
+            format!(
+                "mockup\terror\talso installed in {}\t(user)",
+                bundle().display()
+            )
         ]
     );
     cli.create("a");

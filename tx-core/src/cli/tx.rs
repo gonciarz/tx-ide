@@ -1,20 +1,24 @@
 //! `tx`: the thin CLI over the core. Exit 0 on success, 1 on a core error (`tx: <error>` on
 //! stderr), 2 on misuse (the usage line on stderr). `attach` replaces the process with tmux.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use crate::cli::args::{self, HarnessKind, Invocation, Verb};
+use crate::cli::config_view;
 use crate::cli::harness::Engines;
 use crate::host::args::{Global, UsageError};
-use crate::plugin::Index;
+use crate::host::user_config::ConfigError;
 use crate::plugin::external::TRACE_VERB;
+use crate::plugin::{Index, MANIFEST_FILE};
+use crate::profile::RoleError;
 use crate::program::on_path;
 use crate::{
-    AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, SendOptions, Sender,
-    TxCore,
+    AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
+    SendOptions, Sender, TxCore,
 };
 
 use crate::cli::plugins::warn_if_shipped_differ;
@@ -44,6 +48,10 @@ pub fn tx() -> ExitCode {
         Ok(code) => code,
         Err(Failure::Usage(error)) => {
             eprintln!("tx: {error}\n{}", args::USAGE);
+            ExitCode::from(2)
+        }
+        Err(Failure::Config(error)) => {
+            eprintln!("tx: {error}");
             ExitCode::from(2)
         }
         Err(error) => {
@@ -107,10 +115,15 @@ fn help(global: &Global) {
 
 /// A verb that is not built in: an active plugin's, or unknown. `tx` becomes that plugin's
 /// program: its standard streams, terminal, signals and exit code are the plugin's own, and
-/// neither a plugin nor the core is set up here.
+/// neither a plugin nor the core is set up here. When a verb belongs to a plugin that is in error
+/// or disabled, that is reported directly without the usage text.
 fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode, Failure> {
     let installation = Installation::read(global)?;
     let Some(verb) = installation.activation.verbs.get(name) else {
+        if let Some(message) = inactive_verb(&installation, name) {
+            eprintln!("tx: {message}");
+            return Ok(ExitCode::from(2));
+        }
         return Err(Failure::Usage(UsageError(format!("unknown verb {name:?}"))));
     };
     // The internal `_…` verbs run from tmux hooks, where a warning is noise.
@@ -126,6 +139,34 @@ fn plugin_verb(global: &Global, name: &str, argv: &[String]) -> Result<ExitCode,
         .exec();
     eprintln!("tx: {name}: cannot run {}: {error}", verb.program.display());
     Ok(ExitCode::from(1))
+}
+
+/// If `name` is declared by an installed plugin whose manifest loaded, but that plugin is in error
+/// or disabled, the message naming the plugin and its state.
+fn inactive_verb(installation: &Installation, name: &str) -> Option<String> {
+    for state in &installation.activation.plugins {
+        let Some(position) = state.installed else {
+            continue;
+        };
+        let Ok(manifest) = &installation.index.plugins[position].manifest else {
+            continue;
+        };
+        if !manifest.verbs.iter().any(|verb| verb.name == name) {
+            continue;
+        }
+        return match &state.status {
+            PluginStatus::Error(reason) => Some(format!(
+                "verb {name:?} belongs to plugin {:?}, which is in error: {reason}",
+                state.id
+            )),
+            PluginStatus::Disabled => Some(format!(
+                "verb {name:?} belongs to plugin {:?}, which is disabled",
+                state.id
+            )),
+            PluginStatus::Active | PluginStatus::Missing => None,
+        };
+    }
+    None
 }
 
 /// `tx plugins [--json]`: every plugin and its status. The index and `config.yaml` say it all,
@@ -146,6 +187,150 @@ fn plugins(global: &Global, json: bool) -> Result<ExitCode, Failure> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `tx config [--defaults|--path|--minimize]`: the config as tx reads it. The config file, the
+/// index and the manifests say it all, so no core is opened; only `--minimize` writes, and only
+/// the user's file, after a backup. The merged view ends with a warning for each entry that looks
+/// like a slip ([`crate::cli::check::config_warnings`]). A plugin in error, by its settings in
+/// the file or by a manifest that does not read, is named on stderr and in the view, and the
+/// exit code is 1.
+fn config(global: &Global, view: args::ConfigView) -> Result<ExitCode, Failure> {
+    let core = core_config(global)?;
+    let path = config_file(global, &core);
+    if view == args::ConfigView::Path {
+        println!("{}", path.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    // What every other verb reads first: the file parses, and each plugin's settings are checked
+    // against its manifest (refused ones are marked in error below).
+    let installation = Installation::read_with(global, core)?;
+    // A plugin whose manifest does not read is in error in both views, and the exit code says so.
+    let unreadable = installation.index.unreadable();
+    for (installed, reason) in &unreadable {
+        let manifest = installed.directory.join(MANIFEST_FILE);
+        eprintln!("tx: config: {}: {reason}", manifest.display());
+    }
+    if view == args::ConfigView::Defaults {
+        print!("{}", config_view::defaults_text(&installation.index));
+        return Ok(failed_if(!unreadable.is_empty()));
+    }
+    let user = config_view::read_user(&path).map_err(Failure::Config)?;
+    let defaults = config_view::defaults_value(&installation.index);
+    if view == args::ConfigView::Minimize {
+        return minimize(&path, user, &defaults, &installation.config);
+    }
+    let mut errors: BTreeMap<&str, String> = unreadable
+        .iter()
+        .map(|(installed, reason)| (installed.id.as_str(), config_view::manifest_error(reason)))
+        .collect();
+    for (id, entry) in &installation.entries {
+        if let Some(reason) = &entry.refused {
+            eprintln!("tx: config: {}: plugins.{id}.{reason}", path.display());
+            errors.insert(id, format!("config.yaml: plugins.{id}.{reason}"));
+        }
+    }
+    let user_plugins = installation.index.user_plugin_ids();
+    print!(
+        "{}",
+        config_view::effective_text(&defaults, user, &path, &errors, &user_plugins)
+    );
+    // After the text, where a terminal leaves them in sight.
+    for warning in crate::cli::check::config_warnings(&installation, &path) {
+        eprintln!("tx: config: {}: warning: {warning}", path.display());
+    }
+    Ok(failed_if(!errors.is_empty()))
+}
+
+/// Exit 1 when the command printed an error, 0 otherwise.
+fn failed_if(failed: bool) -> ExitCode {
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `tx config --minimize`: the user's file without the values equal to today's defaults, so what
+/// tx does stays the same. The file before is kept beside it as `<file>.bak.<seconds>`, comments
+/// and all. A value an older install wrote that today's default no longer is stays too, and is
+/// named after the summary ([`config_view::seeded_lines`]): whether to follow tx there is the
+/// user's call, unless the value names a role that is gone ([`missing_roles`]).
+fn minimize(
+    path: &Path,
+    user: serde_json::Value,
+    defaults: &serde_json::Value,
+    config: &crate::CoreConfig,
+) -> Result<ExitCode, Failure> {
+    let before = config_view::count(&user);
+    let minimized = config_view::minimized(user, defaults);
+    let kept = config_view::count(&minimized);
+    if kept == before {
+        println!(
+            "{}: none of its values repeats a default of tx's; nothing to drop",
+            path.display()
+        );
+    } else {
+        write_minimized(path, &minimized, before - kept, kept)?;
+    }
+    let breaks = missing_roles(config, &minimized);
+    for line in config_view::seeded_lines(&minimized, defaults, &breaks) {
+        println!("{line}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What the `agent.roles` of a config file break, for [`config_view::seeded_lines`]: every
+/// `tx create` without `--role` or `--agent` launches with them, and a role with no file under
+/// the profile directories refuses the launch. An older install wrote `[COMMON, DEVELOPER]`
+/// there, and `DEVELOPER` has since become an agent definition. Empty when every role resolves.
+fn missing_roles(
+    config: &crate::CoreConfig,
+    file: &serde_json::Value,
+) -> BTreeMap<&'static str, String> {
+    let profiles =
+        crate::profile::Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone());
+    let missing: Vec<&str> = file["agent"]["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|role| !profiles.has_role(role))
+        .collect();
+    if missing.is_empty() {
+        return BTreeMap::new();
+    }
+    BTreeMap::from([(
+        "agent.roles",
+        format!("breaks tx create: there is no role {}", missing.join(", ")),
+    )])
+}
+
+/// Replaces the user's file with `minimized` after a backup beside it, and says what went.
+fn write_minimized(
+    path: &Path,
+    minimized: &serde_json::Value,
+    dropped: usize,
+    kept: usize,
+) -> Result<(), Failure> {
+    let failed =
+        |error: std::io::Error| Failure::Config(ConfigError(format!("{}: {error}", path.display())));
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs();
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(format!(".bak.{seconds}"));
+    let backup = std::path::PathBuf::from(backup);
+    std::fs::copy(path, &backup).map_err(failed)?;
+    std::fs::write(path, config_view::minimized_text(minimized, &backup)).map_err(failed)?;
+    println!(
+        "{}: dropped {dropped} values equal to tx's defaults, kept {kept} that differ; the file \
+         before is {}",
+        path.display(),
+        backup.display()
+    );
+    Ok(())
 }
 
 /// `tx harness check`: the harness, the plugins, or one of the two. Neither opens a core, and
@@ -252,6 +437,7 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
         }
         Verb::Plugin { name, argv } => return plugin_verb(&invocation.global, name, argv),
         Verb::Plugins { json } => return plugins(&invocation.global, *json),
+        Verb::Config { view } => return config(&invocation.global, *view),
         _ => {}
     }
     let config = core_config(&invocation.global)?;
@@ -302,6 +488,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         | Verb::Update { .. }
         | Verb::Plugin { .. }
         | Verb::Plugins { .. }
+        | Verb::Config { .. }
         | Verb::HarnessList { .. }
         | Verb::HarnessCheck { .. } => {
             unreachable!()
@@ -361,6 +548,8 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 }
             }
             let definition = definition.map(|choice| *choice);
+            // Without --role and --agent the roles are `agent.roles` of the config file.
+            let configured_roles = roles.is_empty() && definition.is_none();
             let mut launch = defaults.launch(engine, roles, definition, options, prompt);
             if !engine_args.is_empty() {
                 launch = launch.option(crate::ENGINE_ARGS_OPTION, engine_args);
@@ -372,7 +561,20 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             for (key, value) in env {
                 opts = opts.env(key, value);
             }
-            let id = core.create_agent(opts)?;
+            let id = match core.create_agent(opts) {
+                // A role nobody named on the command line: the error says where it is from.
+                Err(error @ CoreError::Profile(RoleError::UnknownRole { .. }))
+                    if configured_roles =>
+                {
+                    let file = config_file(&invocation.global, core.config());
+                    eprintln!(
+                        "tx: {error}: the role is from agent.roles in {}",
+                        file.display()
+                    );
+                    return Ok(ExitCode::from(1));
+                }
+                created => created?,
+            };
             writeln!(out, "{id}").ok();
         }
         Verb::Fork {

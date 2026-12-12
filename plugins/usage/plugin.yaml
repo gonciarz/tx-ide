@@ -3,6 +3,9 @@ id: usage
 description: The usage limits of the operator's engines (claude, codex, antigravity, cursor) in a popup (ratatui), prefix+U.
 tier: ide
 requires: [ide]
+settings:
+  keys:
+    open: U                      # prefix+U: each engine's usage limits in a popup
 
 verbs:
   - name: usage

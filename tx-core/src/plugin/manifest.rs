@@ -61,8 +61,8 @@ pub struct Manifest {
     /// Programs it runs, looked up on `PATH` by `tx harness check`.
     #[serde(default)]
     pub needs: Vec<String>,
-    /// Its default settings, spelled out: only ever used to seed `config.yaml`. `Null` when
-    /// absent.
+    /// Its default settings: what `config.yaml` gives the plugin is laid over them key by key
+    /// ([`crate::plugin::index::entries_with_defaults`]). `Null` when absent.
     #[serde(default)]
     pub settings: Value,
     #[serde(default)]
@@ -432,6 +432,8 @@ impl Manifest {
         if !one_line(&self.description) {
             return Err("description must be one line".to_owned());
         }
+        crate::keys::check_defaults(&self.settings)
+            .map_err(|reason| format!("the manifest's {reason}"))?;
         for verb in &self.verbs {
             let name = &verb.name;
             let named = !name.is_empty()
@@ -851,6 +853,41 @@ resources:
         ] {
             let message = refused(&format!("{MINIMAL}{addition}"));
             assert!(message.contains(needle), "{addition:?}: {message}");
+        }
+    }
+
+    /// The manifest's own key table is what the front end writes into the server's config:
+    /// a table it could not write is refused with the manifest, naming the key.
+    #[test]
+    fn the_key_table_of_the_settings_is_checked() {
+        let table = |keys: &str| format!("{MINIMAL}settings:\n  editor: nvim\n  keys: {keys}\n");
+        let manifest = read("hello", &table("{ open: N, pane: M-, off: null }")).unwrap();
+        assert_eq!(manifest.settings["keys"]["pane"], "M-");
+        assert!(read("hello", &format!("{MINIMAL}settings: [1]\n")).is_ok());
+        for (keys, needle) in [
+            (
+                "{ open: \"it's\" }",
+                "the manifest's settings.keys.open: \"it's\" is not a tmux key",
+            ),
+            (
+                "{ open: two words }",
+                "the manifest's settings.keys.open: \"two words\" is not a tmux key",
+            ),
+            (
+                "{ open picker: t }",
+                "the manifest's settings.keys: the action name \"open picker\" must match [a-z_]+",
+            ),
+            (
+                "{ \"it's\": t }",
+                "the manifest's settings.keys: the action name \"it's\" must match [a-z_]+",
+            ),
+            (
+                "[sk-one, sk-two]",
+                "the manifest's settings.keys must map an action to a tmux key, got [",
+            ),
+        ] {
+            let message = refused(&table(keys));
+            assert!(message.contains(needle), "{keys}: {message}");
         }
     }
 

@@ -1,0 +1,93 @@
+# Frozen; never edit. Every value tx wrote into a new config.yaml before the config split
+# (`install` from 2026-11-03, then `tx setup`), as the list of values each key was ever given
+# on develop. `tx config --minimize` drops only a value equal to today's default; a value it
+# keeps that is in its key's list here is named as what an older install wrote, for the user to
+# delete or keep. Generated from the history of config/tx-ide/config.yaml and every plugin's
+# plugin.yaml up to ca528df.
+agent:
+  definition: [developer]
+  effort: [3, high, null]
+  engine: [claude]
+  model: [claude-opus-5-5, null]
+  roles: [[], [COMMON, DEVELOPER]]
+plugins:
+  artifacts:
+    enabled: [true]
+    settings:
+      editor: [nvim]
+  assistant:
+    enabled: [true]
+    settings:
+      effort: [2, medium]
+      model: [opus]
+  attention:
+    enabled: [true]
+    settings:
+      command: [null]
+      desktop: [waiting]
+      finished: [own]
+      message: [true]
+      sound: [false]
+  board:
+    enabled: [true]
+    settings:
+      repository: [null]
+  chat:
+    enabled: [true]
+  edit:
+    enabled: [true]
+  engine-antigravity:
+    enabled: [true]
+  engine-claude:
+    enabled: [true]
+  engine-codex:
+    enabled: [true]
+  engine-cursor:
+    enabled: [true]
+  graph:
+    enabled: [true]
+  home:
+    enabled: [true]
+  home-themes:
+    enabled: [true]
+    settings:
+      theme: [koi]
+  ide:
+    enabled: [true]
+    settings:
+      default_view: [home]
+  keymap:
+    enabled: [true]
+  kill:
+    enabled: [true]
+  labels:
+    enabled: [true]
+  layouts:
+    enabled: [true]
+  mockup:
+    enabled: [true]
+  nuke:
+    enabled: [true]
+  picker:
+    enabled: [true]
+  setup:
+    enabled: [true]
+  spawn:
+    enabled: [true]
+  switch:
+    enabled: [true]
+  timeline:
+    enabled: [true]
+  tour:
+    enabled: [true]
+  tune:
+    enabled: [true]
+  tutor:
+    enabled: [true]
+  usage:
+    enabled: [true]
+theme:
+  glyphs: [unicode]
+  name: [terminal]
+worktree:
+  build_outputs: [[target]]

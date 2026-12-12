@@ -926,7 +926,7 @@ mod tests {
         let id = sandbox.plant("working");
         sandbox.write_yaml("plugins: [1, 2\n");
         let error = sandbox.hook(Some(&id), "Stop", "{}").unwrap_err();
-        assert!(matches!(error, Failure::Usage(_)), "{error}");
+        assert!(matches!(error, Failure::Config(_)), "{error}");
     }
 
     #[test]

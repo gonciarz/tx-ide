@@ -93,7 +93,7 @@ The program inherits the caller's environment, with these on top:
 | `TX_SESSION_ENV` | a JSON object; set only when `--env KEY=VALUE` was given |
 | `TX_PLUGIN_API` | `1` |
 | `TX_PLUGIN_ID`, `TX_PLUGIN_DIR`, `TX_PLUGIN_DATA_DIR` | the plugin, its directory, `<data>/plugins/<id>` (not created) |
-| `TX_PLUGIN_SETTINGS` | `plugins.<id>.settings` of `config.yaml` as JSON; `null` without one |
+| `TX_PLUGIN_SETTINGS` | the plugin's settings as JSON: the `settings` of its manifest with `plugins.<id>.settings` of `config.yaml` laid over them key by key; `null` when it has neither |
 | `TX_PLUGIN_GIVEN` | the names, colon-separated, of the variables of this table that the environment of whoever started the program did not hold: what was added on the way, the five `TX_PLUGIN_*` above always among them. A variable the caller already held is passed on resolved and is not listed |
 
 Every global flag of `tx` has such a variable, read when the flag is absent (flag, then variable,
@@ -145,7 +145,7 @@ description: Stop the agent or close the view in the active pane, after a y/n pr
 tier: core                   # core | ide | extra (default extra): what a preset selects
 requires: [ide]              # plugin ids it is of no use without
 needs: [fzf]                 # programs it runs, looked up on PATH by `tx harness check`
-settings: { editor: nvim }   # its default settings, spelled out: used only to seed config.yaml
+settings: { editor: nvim }   # its default settings: the user's plugins.<id>.settings are laid over them
 
 verbs:
   - name: kill               # [a-z0-9_-]+; a leading _ marks it internal
@@ -182,10 +182,10 @@ resources:                   # files it publishes; the name is the path inside t
 
 This version reads, checks and acts on every section: `verbs` (above), `engine` (see [An
 engine](#an-engine)), `on-event` (see [An event sink](#an-event-sink-on-event)), and `update` and
-`resources`, which `tx update` runs and publishes (see [Files](files.md)). `tier`, `requires`,
-`needs` and `settings` are for the installer and `tx harness check`; nothing is refused at run time
-because of them. `tx setup` (see [Files](files.md)) is what uses them when the shipped plugins
-are chosen:
+`resources`, which `tx update` runs and publishes (see [Files](files.md)), and `settings`, the
+plugin's defaults. `tier`, `requires` and `needs` are for the installer and `tx harness check`;
+nothing is refused at run time because of them. `tx setup` (see [Files](files.md)) is what uses
+them when the shipped plugins are chosen:
 
 - `tier` is what a preset selects: `headless` takes tier `core`, `ide` takes `core` and `ide`,
   `full` all three, and a preset of your own names its tiers.
@@ -194,9 +194,116 @@ are chosen:
   reports a requirement that is not installed or is disabled.
 - `needs`: the checklist shows `needs <program> (not found)` for a program that is not on `PATH`,
   and `tx harness check` warns about it. The plugin can still be selected.
-- `settings` are written into a new `config.yaml`, under the plugin's entry, when `tx setup`
-  seeds the file. They are read nowhere else: the plugin's own code holds its defaults, and the
-  manifest spells them out for whoever opens the file.
+- `settings` are the plugin's defaults at run time: what `config.yaml` gives the plugin
+  (`plugins.<id>.settings`) is laid over them key by key, a `null` replacing a default, and the
+  result is what the plugin's programs get. Where the manifest's settings are a mapping the
+  user's must be one too. Nothing writes them into `config.yaml`; `tx config --defaults` prints
+  the block as the manifest has it, comments included, so write it in block style with a comment
+  per key; settings written another way, such as a flow mapping over several lines, are still the
+  defaults, and are printed there as their values without the comments. A plugin that binds keys
+  puts its key table there, `keys:`, action name to tmux key (see [A key fragment](#a-key-fragment)), and
+  nothing else: `keys` is the key table's name. Core checks a user's `keys` against it (an
+  unknown action, or a value that is not a tmux key, is refused by name). Settings that fail
+  these checks put that plugin in error, the reason shown by `tx plugins` and `tx harness check`;
+  every other plugin runs, and `tx update` stops before it publishes anything until the file is
+  fixed. A plugin whose own code reads its settings strictly must accept `keys` without reading
+  it.
+
+### A key fragment
+
+A plugin binds a key with a `keys/<id>.tmux` resource: a script that the IDE's tmux server runs
+each time it loads its config, on `tx update` and when the server starts. Which key it binds is
+a setting, so the user can move or drop it in `config.yaml`. For `hello`, the manifest gains a
+key table and the resource:
+
+```yaml
+settings:
+  greeting: hello              # what it says
+  keys:
+    greet: H                   # prefix+H: the greeting in a popup
+resources:
+  - keys/hello.tmux
+```
+
+And `keys/hello.tmux` is the whole binding:
+
+```sh
+#!/bin/sh
+# keys: greet
+# Says hello in a popup.
+#
+# The line above names the actions of `settings.keys` that this file binds in the prefix
+# table, so that a reload can unbind the key an action had before.
+set -u
+
+# How to run tx: its path, and the flags that name this installation's directories.
+TX_BIN=$(tmux show-option -gqv @tx-bin)
+ARGUMENTS=$(tmux show-option -gqv @tx-arguments)
+[ -n "$TX_BIN" ] || exit 0
+[ -n "$ARGUMENTS" ] || exit 0
+
+# The key is `settings.keys.greet`, which `tx update` writes into this option. It is empty
+# when the user set the key to null.
+KEY=$(tmux show-option -gqv @tx-key-hello-greet)
+[ -n "$KEY" ] || exit 0
+
+# A config file that tmux sources, so that tmux's own parser does the quoting. The key goes
+# between single quotes.
+CONF=$(mktemp -t tx-hello-keys.XXXXXX)
+trap 'rm -f "$CONF"' EXIT
+cat >"$CONF" <<EOF2
+bind -N "Say hello" '$KEY' display-popup -E "$TX_BIN $ARGUMENTS hello from a key; read _"
+EOF2
+tmux source-file "$CONF"
+```
+
+After `tx update`, prefix+H opens the popup, and `tx config` lists the key as
+`plugins.hello.settings.keys.greet`. With `plugins: { hello: { settings: { keys: { greet: J } } } }`
+in `config.yaml` and another `tx update`, prefix+J opens it and prefix+H is unbound, on the
+running server. Each part of the file has a reason:
+
+- **`#!/bin/sh`.** The server runs the file through the interpreter that its first line names,
+  so the file need not be executable.
+- **`# keys: greet`.** This comment names the actions the file binds in the prefix table;
+  `# root-keys: <action> …` names the ones it binds in the root table, the keys that need no
+  prefix. `tx update` records the key each named action has, and at the next reload it unbinds
+  the ones that moved. Leave the line out and a moved key stays bound to the old key as well,
+  and nothing warns about it.
+- **The first comment sentence** after it, with no key in it, is the hint that the home's `?`
+  sheet shows for the key.
+- **`@tx-bin` and `@tx-arguments`** are server options that tx sets. Both are empty on a server
+  that is not tx's, where the file binds nothing.
+- **`@tx-key-<id>-<action>`** holds the key of `settings.keys.<action>`, which `tx update`
+  writes before it runs the fragments. It is empty for a key set to `null`, and then the file
+  binds nothing.
+- **`'$KEY'`.** Put the key between single quotes, never between double quotes or bare:
+  `tx update` stores it so that it reads as the key there, punctuation included.
+- **`mktemp` and `source-file`.** The shell fills in `$KEY`, `$TX_BIN` and `$ARGUMENTS`, and
+  tmux then reads the line as it reads any config file. A `bind` run from the shell would need
+  a second layer of quoting.
+- **`-N "Say hello"`** is the description that prefix+? shows for the key.
+
+The user's own `<config>/tmux.conf` is sourced after every fragment, so a binding there wins. A
+fragment that sets global options or hooks declares them too (`# unset: …`, `# unhook: …`), so
+that disabling the plugin undoes them: see [Developing](developing.md#adding-a-plugin).
+
+### Upgrading a plugin you wrote before the config split
+
+Before the split, a manifest's `settings:` were only copied into a new `config.yaml`, and only
+for the shipped plugins `tx setup` selected: a plugin of your own under `<config>/plugins` got
+just what `config.yaml` held. Now a plugin's manifest settings are its defaults on every run, so:
+
+- Make the `settings:` block the defaults your code really uses. A block that was a template, or
+  documentation that differs from the code, now changes what the plugin gets.
+- Keys still work as they were: a `keys/<name>.tmux` that binds a fixed key keeps binding it,
+  and the user's `<config>/tmux.conf`, sourced after it, can rebind it. To make a key a setting
+  (moved or dropped in `config.yaml`, listed by `tx config`), add `keys: { <action>: <key> }` to
+  `settings:` and have the fragment read `@tx-key-<id>-<action>`, binding nothing when it is
+  empty, as the shipped `keys/*.tmux` do ([A key fragment](#a-key-fragment) has a whole one).
+- If your code parses its settings strictly, drop `keys` before parsing
+  ([the SDK section](#a-plugin-in-rust-the-sdk) shows how in Rust).
+- If your `settings:` used `keys` for something that is not a key table (API keys, say), give
+  it another name: the manifest is refused otherwise, and the plugin is an `error` row.
 
 Rules checked when the manifest is read:
 
@@ -205,6 +312,11 @@ Rules checked when the manifest is read:
 - A resource name is `<kind>/<path>` with `kind` one of `keys`, `conf`, `bin`, `nvim`, `agents`,
   `harness`; `[A-Za-z0-9_./-]+`, no leading `/`, no `..` segment; a key fragment is
   `keys/<name>.tmux`.
+- `settings.keys`, the key table, maps action names matching `[a-z_]+` to a tmux key (`t`, `C-t`,
+  `M-Left`, `F5`: no quote, no space), to modifiers alone for an action that binds them with
+  each digit 1-9 (`M-`), or to `null` for an action that is unbound until the user gives it a
+  key. `tx update` writes the table into the server's `tmux.conf`, so settings of another kind
+  need another name.
 - `engine.methods` is a subset of `prepare`, `receive_message`, `interrupt`, `archive`, `restore`,
   `warnings`, `check`, `tools`. `interrupt:` and the `interrupt` method exclude each other; its
   `key` is `Escape`, `Enter`, `C-c` or `C-d`.
@@ -606,7 +718,8 @@ verbs:
 | anything else | `tx-mockup: not a verb of this plugin: x`, exit 2 |
 
 - A program may host several plugins. Each is registered only when it is active in this
-  installation, with the settings `config.yaml` gives its id.
+  installation, with its settings: the manifest's `settings:` with what `config.yaml` gives its
+  id laid over them.
 - The core such a program opens holds the hosted plugins in-process, a proxy for every other
   active plugin's verb and engine, and a sink for every other active plugin's `on-event`, so `core.verb("layout")` and `core.create_agent(…)` answer in
   a plugin as they do in `tx`.
@@ -631,6 +744,51 @@ verbs:
 - What the program is asked wrongly it reports under its own name, as above. What goes wrong in
   tx (the core, `config.yaml`, a verb that fails) reads `tx: <error>`, with tx's exit codes: a
   verb prints the same whichever way it runs.
+
+**Reading settings.** `registry.settings()` is the plugin's settings as JSON: the `settings:`
+of its manifest with `plugins.<id>.settings` of `config.yaml` laid over them, the same value a
+script gets in `TX_PLUGIN_SETTINGS`, and `Null` when there are none. It holds the key table,
+`keys`, too. Core has already checked that table and the key fragment reads it, so code that
+refuses a setting it does not know skips it:
+
+```rust,ignore
+impl Plugin for HelloPlugin {
+    fn id(&self) -> &'static str {
+        "hello"
+    }
+
+    fn register(&self, registry: &mut Registry) -> Result<(), PluginError> {
+        let greeting = greeting(registry.settings()).map_err(|reason| PluginError::Register {
+            plugin: "hello".to_owned(),
+            reason,
+        })?;
+        registry.verb(Arc::new(Hello { greeting }));
+        Ok(())
+    }
+}
+
+/// Reads every setting by name and refuses one it does not know, except `keys`.
+fn greeting(settings: &serde_json::Value) -> Result<String, String> {
+    let mut greeting = "hello".to_owned();
+    for (name, value) in settings.as_object().into_iter().flatten() {
+        match name.as_str() {
+            // the key table: core has checked it, and keys/hello.tmux reads it
+            "keys" => {}
+            "greeting" => {
+                greeting = value
+                    .as_str()
+                    .ok_or_else(|| format!("settings.greeting must be text, got {value}"))?
+                    .to_owned();
+            }
+            other => return Err(format!("settings.{other}: no such setting (greeting)")),
+        }
+    }
+    Ok(greeting)
+}
+```
+
+A `PluginError::Register` stops the program before any verb runs: `tx hello` prints
+`tx: plugin "hello": settings.greting: no such setting (greeting)` and exits 1.
 
 The plugin's own tests stay in-process (`core.plug(vec![Box::new(XPlugin)], …)`), and one more
 keeps the manifest honest:

@@ -149,6 +149,10 @@ fn run(program: &str, arguments: &[String], hosted: Vec<Box<dyn Plugin>>) -> u8 
             eprintln!("tx: {error}");
             2
         }
+        Err(Failure::Config(error)) => {
+            eprintln!("tx: {error}");
+            2
+        }
         Err(error) => {
             eprintln!("tx: {error}");
             1
@@ -568,8 +572,12 @@ mod tests {
     #[test]
     fn the_hook_entry_exits_0_or_1_whatever_failed() {
         assert_eq!(hook_exit(Ok(())), 0);
-        let misuse = Failure::Usage(crate::host::args::UsageError("config.yaml: bad".to_owned()));
+        let misuse = Failure::Usage(crate::host::args::UsageError("bad flag".to_owned()));
         assert_eq!(hook_exit(Err(misuse)), 1);
+        let config = Failure::Config(crate::host::user_config::ConfigError(
+            "config.yaml: bad".to_owned(),
+        ));
+        assert_eq!(hook_exit(Err(config)), 1);
         assert_eq!(hook_exit(Err(Failure::Environment("bad".to_owned()))), 1);
     }
 

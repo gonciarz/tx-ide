@@ -3,6 +3,9 @@
 //! and which old hook entries it would remove (what matches, not how the file is formatted).
 //! A dry run executes nothing (no cargo, no `tx`, no tmux server) and the script stops without
 //! `cargo`, `tmux` or `jq` on `PATH`, so every test skips itself when one is missing.
+//!
+//! The closing text follows what `tx update` printed, which a dry run never has: those tests run
+//! the script for real against stand-ins ([`stand_ins`]), with the built `tx` doing the update.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -77,6 +80,71 @@ fn install_at(script: &Path, home: &Path, flags: &[&str]) -> Run {
         stdout: plain(&output.stdout),
         stderr: plain(&output.stderr),
     }
+}
+
+/// Makes `home` a place where the script runs for real and builds nothing: a `cargo` that does
+/// nothing, a `tx-setup` that records an empty selection, and as the installed `tx` one that
+/// runs the built `tx update` on the home's directories and nothing else.
+fn stand_ins(home: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let programs = [
+        (home.join("stand-ins/cargo"), "exit 0\n".to_owned()),
+        (
+            home.join("target/release/tx-setup"),
+            "mkdir -p \"$HOME/.local/share/tx-ide/shipped\"\n\
+             echo '{\"preset\":\"headless\",\"plugins\":[]}' \
+             >\"$HOME/.local/share/tx-ide/shipped/.selection\"\n"
+                .to_owned(),
+        ),
+        (
+            home.join("cargo/bin/tx"),
+            format!(
+                "[ \"$1\" = update ] && exec {} update\nexit 0\n",
+                env!("CARGO_BIN_EXE_tx")
+            ),
+        ),
+    ];
+    for (program, script) in programs {
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, format!("#!/bin/sh\n{script}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// What a real run printed in a home [`stand_ins`] prepared; it must succeed.
+fn real_run(home: &Path) -> String {
+    let mut path = home.join("stand-ins").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let output = Command::new("bash")
+        .arg(script())
+        .arg("--yes")
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("CARGO_INSTALL_ROOT", home.join("cargo"))
+        .env("CARGO_TARGET_DIR", home.join("target"))
+        .output()
+        .unwrap();
+    let printed = plain(&output.stdout);
+    assert!(output.status.success(), "{printed}");
+    printed
+}
+
+/// What the script prints last, from its `=== Done ===` line on.
+fn closing_text(output: &str) -> &str {
+    &output[output.find("=== Done ===").unwrap()..]
+}
+
+/// What the IDE of a tx from before the config split left in `home`: its record of the key
+/// fragments, and the stamp of update step 2.
+fn older_install(home: &Path) {
+    let data = home.join(".local/share/tx-ide");
+    std::fs::create_dir_all(data.join("keys")).unwrap();
+    std::fs::write(data.join("keys/.installed"), "").unwrap();
+    std::fs::write(data.join("update-version"), "2\n").unwrap();
 }
 
 /// The output of a dry run with `flags`, which must succeed.
@@ -426,7 +494,12 @@ fn the_dotfiles_are_linked_only_when_asked() {
     let output = dry_run(home.path(), &["--link-dotfiles"]);
     let nvim = home.path().join(".config/nvim");
     let tmux = home.path().join(".tmux.conf");
-    for (link, target) in [(&nvim, "/config/nvim"), (&tmux, "/config/tmux.conf")] {
+    let keys = home.path().join(".config/tx-ide/tmux.conf");
+    for (link, target) in [
+        (&nvim, "/config/nvim"),
+        (&tmux, "/config/tmux.conf"),
+        (&keys, "/config/tx-ide/tmux.conf"),
+    ] {
         assert!(
             reported(&output, &link.display().to_string(), "would link to ")
                 && output.lines().any(|line| line.ends_with(target)),
@@ -434,9 +507,12 @@ fn the_dotfiles_are_linked_only_when_asked() {
             link.display()
         );
     }
-    assert_eq!(output.matches("would link").count(), 2, "{output}");
+    assert_eq!(output.matches("would link").count(), 3, "{output}");
     assert!(!output.contains("not linked"), "{output}");
-    assert!(!nvim.exists() && !tmux.exists(), "a dry run links nothing");
+    assert!(
+        !nvim.exists() && !tmux.exists() && !keys.exists(),
+        "a dry run links nothing"
+    );
 }
 
 #[test]
@@ -565,8 +641,8 @@ fn an_agent_worktree_is_refused_only_when_linking() {
     );
 }
 
-/// `config.yaml` is tx setup's to write, once: the script only reports. `--upgrade` never
-/// writes it.
+/// `config.yaml` is the user's: nothing writes it, and the script only reports. A missing one
+/// means every default, with or without `--upgrade`.
 #[test]
 fn the_config_file_is_reported_and_never_written() {
     if !tools() {
@@ -576,16 +652,14 @@ fn the_config_file_is_reported_and_never_written() {
     let file = home.path().join(".config/tx-ide/config.yaml");
     let subject = file.display().to_string();
 
-    let output = dry_run(home.path(), &[]);
-    assert!(
-        reported(&output, &subject, "would be written by tx setup"),
-        "{output}"
-    );
-    let output = dry_run(home.path(), &["--upgrade"]);
-    assert!(
-        reported(&output, &subject, "absent: --upgrade does not write it"),
-        "{output}"
-    );
+    for flags in [&[][..], &["--upgrade"]] {
+        let output = dry_run(home.path(), flags);
+        assert!(
+            output.contains(&format!("no {subject}: every setting is tx's default")),
+            "{output}"
+        );
+        assert!(!output.contains("written by tx setup"), "{output}");
+    }
     assert!(!file.exists(), "a dry run writes nothing");
 
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -593,7 +667,7 @@ fn the_config_file_is_reported_and_never_written() {
     for flags in [&[][..], &["--upgrade"]] {
         let output = dry_run(home.path(), flags);
         assert!(
-            reported(&output, &subject, "exists: left as it is"),
+            reported(&output, &subject, "yours: left as it is"),
             "{output}"
         );
     }
@@ -601,4 +675,130 @@ fn the_config_file_is_reported_and_never_written() {
         std::fs::read_to_string(&file).unwrap(),
         "agent: { model: sonnet }\n"
     );
+}
+
+/// A fresh install is told nothing of an old install or of an older tx; the old install's part
+/// is there once its home is. `<config>` is written "never on its own", as the guide has it.
+#[test]
+fn the_closing_text_names_the_old_install_only_where_there_is_one() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    stand_ins(home.path());
+    for output in [dry_run(home.path(), &[]), real_run(home.path())] {
+        let closing = closing_text(&output);
+        for absent in [
+            "tx-old",
+            "old install",
+            "older install",
+            "C-a",
+            "This upgrade",
+        ] {
+            assert!(!closing.contains(absent), "{absent}:\n{closing}");
+        }
+        assert!(
+            closing.contains("is yours, and tx never writes there on its own: only what you run"),
+            "{closing}"
+        );
+        assert!(
+            closing.contains("Undo:\n  cargo uninstall tx-core\n"),
+            "{closing}"
+        );
+    }
+    assert!(
+        !home.path().join(".config").exists(),
+        "nothing was written there"
+    );
+
+    std::fs::create_dir_all(home.path().join(".tx-ide")).unwrap();
+    let output = dry_run(home.path(), &[]);
+    let closing = closing_text(&output);
+    assert!(closing.contains("The old install, as tx-old:"), "{closing}");
+    assert!(closing.contains("/.local/bin/tx-old "), "{closing}");
+    assert!(!closing.contains("This upgrade"), "{closing}");
+}
+
+/// The upgrade of an install from before the config split: the closing text says that the run
+/// kept the C-a prefix, and where, and names `tx config --minimize` with the count `tx update`
+/// gave.
+#[test]
+fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    stand_ins(home.path());
+    older_install(home.path());
+    let config = home.path().join(".config/tx-ide");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("config.yaml"),
+        "agent:\n  engine: claude\n  model: claude-sonnet-5-5\n",
+    )
+    .unwrap();
+
+    let output = real_run(home.path());
+    let closing = closing_text(&output);
+    let file = config.join("tmux.conf").display().to_string();
+    assert!(closing.contains("\nThis upgrade:\n"), "{closing}");
+    assert!(
+        closing.contains(&format!(
+            "This run kept your C-a prefix in\n    {file}, which it wrote"
+        )),
+        "{closing}"
+    );
+    assert!(
+        closing.contains(&format!(
+            "1 of the values in {} only repeat tx's\n",
+            config.join("config.yaml").display()
+        )) && closing.contains("run `tx config --minimize` to"),
+        "{closing}"
+    );
+    assert!(
+        closing.contains("this upgrade, once: the tmux.conf that keeps your C-a prefix."),
+        "{closing}"
+    );
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("set -g prefix C-a")
+    );
+
+    // The next run has nothing to keep; the values are still there to drop.
+    let output = real_run(home.path());
+    let closing = closing_text(&output);
+    assert!(!closing.contains("C-a"), "{closing}");
+    assert!(
+        closing.contains("run `tx config --minimize` to"),
+        "{closing}"
+    );
+}
+
+/// An upgrade that did not keep the prefix says so: the user's own `tmux.conf` sets none.
+#[test]
+fn after_an_upgrade_that_left_the_users_tmux_conf_the_closing_text_says_the_prefix_changed() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    stand_ins(home.path());
+    older_install(home.path());
+    let file = home.path().join(".config/tx-ide/tmux.conf");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "set -g mouse on\n").unwrap();
+
+    let output = real_run(home.path());
+    let closing = closing_text(&output);
+    assert!(
+        closing.contains(&format!("Your own {}\n", file.display()))
+            && closing.contains("sets no prefix, so the IDE's prefix is now C-b"),
+        "{closing}"
+    );
+    assert!(!closing.contains("--minimize` to"), "{closing}");
+    assert!(
+        output.contains("        set -g prefix C-a\n"),
+        "the lines to add:\n{output}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "set -g mouse on\n");
 }

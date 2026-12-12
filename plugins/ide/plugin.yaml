@@ -39,6 +39,10 @@ verbs:
     usage: "_theme-apply [dark|light]   regenerate and source theme.tmux and theme.lua (internal)"
     bin: tx-ide
     args: [_theme-apply]
+  - name: _screen
+    usage: "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
+    bin: tx-ide
+    args: [_screen]
 
 update:
   bin: tx-ide

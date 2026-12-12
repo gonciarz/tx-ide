@@ -2,8 +2,8 @@
 # keys: pane_left pane_down pane_up pane_right
 # root-keys: pane_left pane_down pane_up pane_right scroll_up scroll_down
 # root-keys: window_next window_previous select_pane
-# unset: @tx-attach-to-session
-# unhook: client-dark-theme client-light-theme
+# unset: @tx-attach-to-session @tx-screens @tx-screen-title-mark
+# unhook: client-dark-theme client-light-theme client-attached client-detached
 # tx key plugin `ide`: the IDE's root-table keys and global look. Run by `run-shell` from the
 # server's tmux.conf, which `tx update` writes (first, before the other plugins' fragments).
 #
@@ -15,6 +15,7 @@
 #   M-1..9          select-pane
 #   User0..8        select-window (the terminal must send ESC W <digit>; not a setting)
 #   pane borders    colours, heavy lines, both indicators; the border format is `labels`'
+#   screen tags     client-attached / client-detached renumber the screens (`tx _screen tag`)
 #   tx-attach-to    the key table that picks a pane to attach a session into (tx-client's `show.rs`)
 #
 # The status bar, status-right included, is conf/tmux.conf's.
@@ -136,6 +137,25 @@ for n in 1 2 3 4 5 6 7 8 9; do
   i=$((i + 1))
 done
 
+# --- Screen title marker (invisible zero-width tty digits for `tx _screen` window matching) ---
+# Kept in lockstep with `plugins/ide/src/screen.rs` (DIGIT_CODES and SENTINEL).
+zw_b=$(printf '\342\200\213') # U+200B ZERO WIDTH SPACE
+zw_c=$(printf '\342\200\214') # U+200C ZERO WIDTH NON-JOINER
+zw_d=$(printf '\342\200\215') # U+200D ZERO WIDTH JOINER
+zw_w=$(printf '\342\201\240') # U+2060 WORD JOINER
+title_mark='#{s|^[^0-9]*||:client_tty}'
+digit=0
+for code in \
+  "${zw_b}${zw_b}" "${zw_b}${zw_c}" "${zw_b}${zw_d}" \
+  "${zw_c}${zw_b}" "${zw_c}${zw_c}" "${zw_c}${zw_d}" \
+  "${zw_d}${zw_b}" "${zw_d}${zw_c}" "${zw_d}${zw_d}" \
+  "${zw_w}${zw_b}"; do
+  title_mark="#{s|${digit}|${code}|:${title_mark}}"
+  digit=$((digit + 1))
+done
+printf "set -g @tx-screen-title-mark '#{?#{client_tty},%s%s%s,}'\n" \
+  "${zw_w}${zw_w}" "$title_mark" "${zw_w}${zw_w}" >>"$CONF"
+
 # --- Attach-to (tx-attach-to: pick a pane, attach a session there) ---
 # `tx _show <client> attach-to <session>` enters the table on the terminal client, preselects a
 # pane, turns the window's active border gold and keeps @tx-attach-to-session (tx-client's show.rs).
@@ -173,6 +193,8 @@ EOF2
   cat >>"$CONF" <<EOF2
 set-hook -g client-dark-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply dark >/dev/null 2>&1 || true\""
 set-hook -g client-light-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply light >/dev/null 2>&1 || true\""
+set-hook -g client-attached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
+set-hook -g client-detached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
 EOF2
 fi
 

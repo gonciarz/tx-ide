@@ -129,7 +129,11 @@ pane border shows the nested session's name and tags.
 `tx ui attach [VIEW]` from a bare terminal attaches to the home view VIEW, creating it when it
 is missing; without a name it takes `plugins.ide.settings.default_view` (`home`). Each terminal
 on its own home view is a screen of its own: `tx ui attach home` on one, `tx ui attach
-home-right` on another. Inside another tmux whose socket is not tx's it nests and warns that the
+home-right` on another. On macOS, C-h and C-l carry on past a screen's outer edge to the
+terminal window on that side (across iTerm2, Terminal.app, Ghostty, WezTerm, kitty, and mixed
+terminals), and the status bar numbers the screens left to right (`▣ 1/2`). Jumping between
+multiple windows of the same terminal app uses macOS Accessibility permission (prompted once
+on the first hop). Inside another tmux whose socket is not tx's it nests and warns that the
 outer prefix wins (press it twice). Inside tx's own server it switches the current client
 instead.
 

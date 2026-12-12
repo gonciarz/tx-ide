@@ -1190,7 +1190,7 @@ impl Theme {
              set -g popup-style \"fg=default,bg=default\"\n\
              set -g popup-border-style \"{popup_border}\"\n\
              set -g set-titles on\n\
-             set -g set-titles-string \"#{{@tx-mark}} · #S\"\n",
+             set -g set-titles-string \"#{{@tx-mark}} · #S#{{E:@tx-screen-title-mark}}\"\n",
             name = self.name,
             lines = layout.lines,
             border = layout.border,

@@ -1,0 +1,150 @@
+//! `tx _screen tag | hop {L|R} <pane>`: terminal-agnostic screen numbering (`@tx-screens`) and
+//! left/right focus hopping across attached terminal windows.
+
+use std::collections::HashSet;
+
+use tx_client::tmux::Ui;
+use tx_core::{TxCore, Verb, VerbError, VerbIo};
+
+use crate::screen::{
+    self, Direction, OuterClient, PlatformBackend, Screen, TmuxSnapshot, WindowQuery,
+};
+
+const USAGE: &str = "usage: tx _screen tag | hop {L|R} <pane> [<client_tty>]\n";
+const SCREENS_OPTION: &str = "@tx-screens";
+const ACCESSIBILITY_HINT: &str =
+    "screen jump needs macOS Accessibility permission — grant in System Settings";
+
+pub struct ScreenVerb;
+
+impl Verb for ScreenVerb {
+    fn name(&self) -> &'static str {
+        "_screen"
+    }
+
+    fn usage(&self) -> &'static str {
+        "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        let ui = Ui::from_core(core);
+        let backend = screen::default_backend();
+        match argv {
+            [subcommand] if subcommand == "tag" => {
+                run_tag(&ui, &backend);
+                Ok(0)
+            }
+            [subcommand, direction_text, pane] if subcommand == "hop" => {
+                let Some(direction) = Direction::parse(direction_text) else {
+                    return Ok(0);
+                };
+                run_hop(&ui, &backend, direction, pane, None);
+                Ok(0)
+            }
+            [subcommand, direction_text, pane, client_tty] if subcommand == "hop" => {
+                let Some(direction) = Direction::parse(direction_text) else {
+                    return Ok(0);
+                };
+                run_hop(&ui, &backend, direction, pane, Some(client_tty.as_str()));
+                Ok(0)
+            }
+            _ => {
+                io.stderr
+                    .write_all(USAGE.as_bytes())
+                    .map_err(|error| VerbError::Failed(error.to_string()))?;
+                Ok(2)
+            }
+        }
+    }
+}
+
+fn fetch_snapshot(ui: &Ui) -> Option<TmuxSnapshot> {
+    let (ok, output) = ui.quiet(&[
+        "display-message",
+        "-p",
+        "S\t#{pid}\t#{@tx-mark}\t#{@tx-screens}",
+        ";",
+        "list-clients",
+        "-F",
+        "C\t#{client_tty}\t#{client_pid}\t#{session_id}\t#{session_name}\t#{client_flags}",
+        ";",
+        "list-panes",
+        "-a",
+        "-F",
+        "P\t#{pane_tty}\t#{pane_id}\t#{session_id}",
+    ]);
+    if !ok {
+        return None;
+    }
+    Some(screen::parse_tmux_snapshot(&output))
+}
+
+fn query_screens<B: PlatformBackend>(
+    snapshot: &TmuxSnapshot,
+    clients: &[OuterClient],
+    backend: &B,
+) -> Option<Vec<Screen<B::Handle>>> {
+    let application_pids: Vec<u32> = clients.iter().map(|client| client.application_pid).collect();
+    let unique_pids: HashSet<u32> = application_pids.iter().copied().collect();
+    let distinct_applications = unique_pids.len() == clients.len();
+
+    match backend.list_windows(&application_pids, distinct_applications) {
+        WindowQuery::Windows(windows) => {
+            Some(screen::match_and_order_screens(clients, windows, &snapshot.mark))
+        }
+        WindowQuery::PermissionRequired => None,
+    }
+}
+
+fn write_tags_if_changed<H>(ui: &Ui, snapshot: &TmuxSnapshot, screens: &[Screen<H>]) {
+    let next_tags = screen::format_screen_tags(screens);
+    if next_tags != snapshot.current_tags {
+        ui.quiet(&["set-option", "-g", SCREENS_OPTION, &next_tags]);
+    }
+}
+
+fn run_tag<B: PlatformBackend>(ui: &Ui, backend: &B) {
+    let Some(snapshot) = fetch_snapshot(ui) else {
+        return;
+    };
+    let clients = screen::outer_clients(&snapshot, backend);
+    if clients.len() < 2 {
+        write_tags_if_changed::<B::Handle>(ui, &snapshot, &[]);
+        return;
+    }
+    if let Some(screens) = query_screens(&snapshot, &clients, backend) {
+        write_tags_if_changed(ui, &snapshot, &screens);
+    }
+}
+
+fn run_hop<B: PlatformBackend>(
+    ui: &Ui,
+    backend: &B,
+    direction: Direction,
+    pane: &str,
+    client_tty: Option<&str>,
+) {
+    let Some(snapshot) = fetch_snapshot(ui) else {
+        return;
+    };
+    let Some(session_id) = snapshot.pane_sessions.get(pane) else {
+        return;
+    };
+    let clients = screen::outer_clients(&snapshot, backend);
+    let Some(own_client) = screen::resolve_origin_client(&clients, session_id, client_tty) else {
+        return;
+    };
+    if clients.len() < 2 {
+        write_tags_if_changed::<B::Handle>(ui, &snapshot, &[]);
+        return;
+    }
+    let Some(screens) = query_screens(&snapshot, &clients, backend) else {
+        backend.prompt_permission();
+        ui.display_status(&own_client.tty, ACCESSIBILITY_HINT);
+        return;
+    };
+    if let Some(target) = screen::neighbor_screen(&screens, &own_client.tty, direction) {
+        backend.focus(target);
+    }
+    write_tags_if_changed(ui, &snapshot, &screens);
+}

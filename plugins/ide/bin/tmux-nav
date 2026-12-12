@@ -2,7 +2,8 @@
 # Directional pane navigation that bubbles OUT of nested sessions:
 #   tmux-nav {L|D|U|R} [pane_id] [client_tty]
 # At a session's edge, hop to the pane hosting this session's client (tx nests via
-# `TMUX= tmux attach` on the same server) and retry there; stop at the top level.
+# `TMUX= tmux attach` on the same server) and retry there; at the top level, hop to the
+# next screen's terminal window that way (`tx _screen hop`), if there is one.
 # Both callers are edge-only: the tx-ide nav bind (passes #{client_tty}, pinning the
 # first hop) and nvim's config/tmux-nav.lua (no client_tty; resolves via client list).
 # The client_tty↔pane_tty join is the inverse of tmux-pane-session-name's; keep every
@@ -12,6 +13,7 @@ set -u
 direction="${1:-}"
 pane="${2:-${TMUX_PANE:-}}"
 client_tty="${3:-}"
+origin_client_tty="$client_tty"
 
 case "$direction" in
   L) edge_format='#{pane_at_left}' ;;
@@ -57,7 +59,23 @@ for _ in 1 2 3 4 5 6 7 8; do
     session_id=$(tmux display-message -p -t "$pane" '#{session_id}' 2>/dev/null) || exit 0
     host=$(host_pane_of "$session_id")
   fi
-  [[ -z "$host" ]] && exit 0
+  if [[ -z "$host" ]]; then
+    if [[ "$direction" == L || "$direction" == R ]]; then
+      tx_bin=$(tmux show-option -gv @tx-bin 2>/dev/null)
+      tx_arguments=$(tmux show-option -gv @tx-arguments 2>/dev/null)
+      if [[ -n "$tx_bin" ]]; then
+        # Word-split @tx-arguments intentionally (`install` refuses paths with whitespace/shell chars).
+        if [[ -n "$origin_client_tty" ]]; then
+          # shellcheck disable=SC2086
+          exec "$tx_bin" $tx_arguments _screen hop "$direction" "$pane" "$origin_client_tty"
+        else
+          # shellcheck disable=SC2086
+          exec "$tx_bin" $tx_arguments _screen hop "$direction" "$pane"
+        fi
+      fi
+    fi
+    exit 0
+  fi
   pane="$host"
 done
 exit 0

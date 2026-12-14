@@ -1,12 +1,12 @@
-//! The Codex engine for tx-core: `codex [resume ID | fork ID] [-m <model>] -c model_reasoning_effort=<effort>
+//! The Codex engine for tx-core: `codex [resume ID | fork ID] [-m <model>] [-c model_reasoning_effort=<effort>]
 //! [-c developer_instructions=<profile text>] [-c hooks.…] --disable apps [-c mcp_servers.…]
 //! [<tool switches>] --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust
 //! [prompt]`, with granted skills linked under `.agents/skills`. An agent gets exactly the MCP
 //! servers its definition declares ([`mcp_overrides`]: ChatGPT apps and every server of the
 //! operator's `config.toml` are switched off), and an agent definition's built-in `tools` become
 //! the [`tool_switches`] that remove what it does not offer.
-//! Without a `model` option Codex runs the user's configured default (`model` in its
-//! `config.toml`): tx never overrides it.
+//! Without a `model` or `effort` option Codex runs the user's configured default (`model` and
+//! `model_reasoning_effort` in its `config.toml`): tx never overrides them.
 //!
 //! Engine data, under `ext.codex` of the record, is this adapter's alone to read:
 //!
@@ -170,7 +170,6 @@ pub const CODEX_ONLY_FEATURES: [&str; 3] = ["goals", "tool_suggest", "image_gene
 /// is refused for a server no config layer defines, so it is given a dead URL first.
 pub const TUI_WORKTREES_SERVER: &str = "codex_worktrees";
 const DEAD_URL: &str = "http://127.0.0.1:9/none";
-pub const DEFAULT_EFFORT: Effort = Effort::High;
 /// The `ext` key this engine owns.
 pub const EXT_KEY: &str = "codex";
 pub const CONVERSATION_ID_KEY: &str = "conversation_id";
@@ -302,11 +301,12 @@ impl CodexAdapter {
         }
         let data = engine_data(self, request.session);
         let option = |key: &str| data.get(key).and_then(Value::as_str);
-        let effort = option(EFFORT_KEY).unwrap_or(DEFAULT_EFFORT.as_str());
         if let Some(model) = option(MODEL_KEY) {
             args.extend([MODEL_FLAG.to_owned(), model.to_owned()]);
         }
-        args.extend(["-c".to_owned(), format!("{REASONING_EFFORT_KEY}={effort}")]);
+        if let Some(effort) = option(EFFORT_KEY) {
+            args.extend(["-c".to_owned(), format!("{REASONING_EFFORT_KEY}={effort}")]);
+        }
         if !request.profile.text().is_empty() {
             args.extend([
                 "-c".to_owned(),
@@ -1180,12 +1180,10 @@ mod tests {
             .start(&LaunchRequest::new(&session, &profile), "")
             .unwrap();
         assert_eq!(plan.program, "codex");
-        // No `-m`: Codex runs the model its own configuration names.
+        // No `-m` and no effort: Codex runs the model and effort its own configuration names.
         assert_eq!(
             plan.args,
             argv(&[
-                "-c",
-                "model_reasoning_effort=high",
                 "--disable",
                 "apps",
                 "-c",
@@ -1328,7 +1326,7 @@ mod tests {
         let plan = adapter()
             .start(&LaunchRequest::new(&session, &profile), "hi")
             .unwrap();
-        assert_eq!(plan.args[0], "-c");
+        assert_eq!(plan.args[0], "--disable");
         assert_eq!(plan.args.last().map(String::as_str), Some("hi"));
         assert_eq!(plan.engine_data, None, "Codex reports its id by hook");
     }
@@ -1347,8 +1345,6 @@ mod tests {
                 "sess-7",
                 "-m",
                 "o3",
-                "-c",
-                "model_reasoning_effort=high",
                 "--disable",
                 "apps",
                 "-c",
@@ -1377,8 +1373,6 @@ mod tests {
                 "sess-7",
                 "-c",
                 "tui.resume_cwd=current",
-                "-c",
-                "model_reasoning_effort=high",
                 "--disable",
                 "apps",
                 "-c",
@@ -1482,7 +1476,7 @@ mod tests {
         let plan = adapter()
             .start(&LaunchRequest::new(&session, &profile), "")
             .unwrap();
-        assert_eq!(plan.args.len(), 10);
+        assert_eq!(plan.args.len(), 8);
         assert!(!plan.args.contains(&"-m".to_owned()));
     }
 

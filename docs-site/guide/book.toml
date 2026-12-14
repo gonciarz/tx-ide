@@ -5,6 +5,6 @@ language = "en"
 src = "src"
 
 [output.html]
-site-url = "/tx-ide-rs/guide/"
+site-url = "/tx-ide/guide/"
 default-theme = "light"
 preferred-dark-theme = "navy"

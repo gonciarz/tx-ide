@@ -52,7 +52,7 @@ unlabelled block as Rust.
 ## Hosting
 
 `.github/workflows/docs-site.yml` builds the site on every push to `main` (and on a manual run
-from the Actions tab) and deploys it to GitHub Pages: <https://sok205.github.io/tx-ide-rs/>.
+from the Actions tab) and deploys it to GitHub Pages: <https://tx-devs.github.io/tx-ide/>.
 
 `graph.py`'s `LAYOUT_ROWS` places every tx-core module in the Modules view. `build.py` stops with
 an error when it no longer matches the `pub mod` lines of `tx-core/src/lib.rs`, so adding,

@@ -1,7 +1,7 @@
 # Branches and releases
 
 How a change reaches a release. This page is a summary; the rules themselves live in
-[`CONTRIBUTING.md`](https://github.com/Sok205/tx-ide-rs/blob/main/CONTRIBUTING.md), and where the
+[`CONTRIBUTING.md`](https://github.com/tx-devs/tx-ide/blob/main/CONTRIBUTING.md), and where the
 two ever disagree, that file wins.
 
 ## Branches

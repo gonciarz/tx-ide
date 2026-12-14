@@ -8,7 +8,7 @@
 //!   model: claude-opus-5-5       # null: the engine's own default
 //!   effort: 3                    # 1-5 (or the engine's word); null: the engine's own default
 //! worktree:
-//!   build_outputs: [target]      # paths in an agent's worktree `tx gc` may delete
+//!   build_outputs: [target, node_modules, .venv, dist, .next]  # paths in an agent's worktree `tx gc` may delete
 //! plugins:
 //!   engine-codex: { enabled: false }
 //!   assistant:
@@ -24,7 +24,7 @@
 //! time, whatever its id, so a file written for another set of plugins keeps loading;
 //! `tx plugins` lists it as `missing`, and `tx config`, `tx harness check` and `tx update` warn
 //! about it, as they do about a setting the plugin's own settings do not name
-//! ([`crate::cli::check::config_warnings`]).
+//! (`crate::cli::check::config_warnings`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -148,7 +148,10 @@ impl Default for WorktreeSettings {
 }
 
 fn default_build_outputs() -> Vec<BuildOutput> {
-    vec![BuildOutput(PathBuf::from("target"))]
+    ["target", "node_modules", ".venv", "dist", ".next"]
+        .into_iter()
+        .map(|name| BuildOutput(PathBuf::from(name)))
+        .collect()
 }
 
 /// A path relative to a worktree that names something inside it: plain names only, so no
@@ -351,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn build_outputs_default_to_target() {
+    fn build_outputs_default_to_common_build_directories() {
         let paths = |config: Config| {
             config
                 .worktree
@@ -360,11 +363,15 @@ mod tests {
                 .map(|output| output.path().to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(paths(parse_text("").unwrap()), [PathBuf::from("target")]);
-        assert_eq!(
-            paths(parse_text("worktree: {}\n").unwrap()),
-            [PathBuf::from("target")]
-        );
+        let defaults = [
+            PathBuf::from("target"),
+            PathBuf::from("node_modules"),
+            PathBuf::from(".venv"),
+            PathBuf::from("dist"),
+            PathBuf::from(".next"),
+        ];
+        assert_eq!(paths(parse_text("").unwrap()), defaults);
+        assert_eq!(paths(parse_text("worktree: {}\n").unwrap()), defaults);
         assert_eq!(
             paths(parse_text("worktree:\n  build_outputs: [node_modules, web/dist]\n").unwrap()),
             [PathBuf::from("node_modules"), PathBuf::from("web/dist")]

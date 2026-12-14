@@ -61,12 +61,13 @@ verbs:
   interrupt TARGET                                                  abort the agent's running turn
   respawn TARGET                                                    start an ended agent again: same record, worktree
                                                                     and conversation; prints its id and name
-  gc [--older-than DURATION] [--dry-run]                            delete the build output (`worktree.build_outputs`)
+  gc [--older-than DURATION] [--dry-run] [--prune-worktrees]        delete the build output (`worktree.build_outputs`)
                                                                     in the worktrees of agents ended longer ago than
                                                                     DURATION (default 1d; 30m, 2h, 90s, 1.5d, bare
-                                                                    minutes); size freed per worktree, then the total.
-                                                                    Worktree, branch, record and conversation stay, so
-                                                                    respawn works. --dry-run: the same, nothing deleted
+                                                                    minutes) and orphaned worktrees; size freed per
+                                                                    worktree, then the total. --prune-worktrees also
+                                                                    removes clean, merged ended/orphaned worktrees.
+                                                                    --dry-run: the same, nothing deleted
   engines                                                           the kinds of the active engines, one per line;
                                                                     `(not installed)` after one whose CLI is not on PATH
   harness ls [agents|skills|mcp|tools]                              name and description of each agent, skill and MCP
@@ -132,7 +133,8 @@ a default tx changes later reaches you:
     model: claude-opus-5-5      null: the engine's own default
     effort: 3                   1-5 (or the engine's own word); null: the engine's own default
   worktree:
-    build_outputs: [target]     paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
+    build_outputs: [target, node_modules, .venv, dist, .next]
+                                paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
   theme:                        colours of everything tx draws (`update` applies a change); or a name alone
     name: terminal              terminal | tokyo-night | <themes/name>
     glyphs: unicode             unicode | ascii
@@ -225,10 +227,11 @@ pub enum Verb {
         target: String,
     },
     /// Delete the configured build output in the worktrees of agents ended longer ago than
-    /// `older_than`.
+    /// `older_than` (and orphaned worktrees), optionally pruning clean merged worktrees.
     Gc {
         older_than: Duration,
         dry_run: bool,
+        prune_worktrees: bool,
     },
     Engines,
     /// `plugins [--json]`: every plugin and its status.
@@ -668,6 +671,7 @@ pub const GC_OLDER_THAN: Duration = Duration::from_secs(24 * 60 * 60);
 fn parse_gc(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let mut older_than = GC_OLDER_THAN;
     let mut dry_run = false;
+    let mut prune_worktrees = false;
     while let Some(flag) = cursor.next() {
         match flag {
             "--older-than" => {
@@ -680,12 +684,14 @@ fn parse_gc(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
                 older_than = Duration::from_secs_f64(minutes * 60.0);
             }
             "--dry-run" => dry_run = true,
+            "--prune-worktrees" => prune_worktrees = true,
             other => return Err(usage(format!("gc: unexpected argument {other:?}"))),
         }
     }
     Ok(Verb::Gc {
         older_than,
         dry_run,
+        prune_worktrees,
     })
 }
 
@@ -1131,14 +1137,18 @@ mod tests {
             parse_str("gc").unwrap().verb,
             Verb::Gc {
                 older_than: GC_OLDER_THAN,
-                dry_run: false
+                dry_run: false,
+                prune_worktrees: false,
             }
         );
         assert_eq!(
-            parse_str("gc --older-than 2h --dry-run").unwrap().verb,
+            parse_str("gc --older-than 2h --dry-run --prune-worktrees")
+                .unwrap()
+                .verb,
             Verb::Gc {
                 older_than: Duration::from_secs(2 * 60 * 60),
-                dry_run: true
+                dry_run: true,
+                prune_worktrees: true,
             }
         );
         for bad in [

@@ -8,9 +8,13 @@
 //! leave a stray `.tmp`.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 
 use crate::artifact::{Artifact, UnsupportedArtifactError, suffix};
 
@@ -86,6 +90,14 @@ impl ArtifactStore {
             payload.as_bytes(),
             &self.record_path(&artifact.id),
         )
+    }
+
+    /// Remove a record file (`<id>.json`); a missing file is fine.
+    pub fn remove_record(&self, artifact_id: &str) -> io::Result<()> {
+        match fs::remove_file(self.record_path(artifact_id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// One record by id; `Ok(None)` when there is no such file (or the id is not a valid one).
@@ -180,6 +192,17 @@ impl ArtifactContent {
             .join(format!("{rev}{}", artifact.extension()))
     }
 
+    /// Compressed historical snapshot path: `revs/<rev><ext>.gz`.
+    pub fn compressed_rev_path(&self, artifact: &Artifact, rev: u64) -> PathBuf {
+        self.revs_dir(artifact)
+            .join(format!("{rev}{}.gz", artifact.extension()))
+    }
+
+    /// Whether a revision file exists on disk (either uncompressed or gzip-compressed).
+    pub fn rev_exists(&self, artifact: &Artifact, rev: u64) -> bool {
+        self.rev_path(artifact, rev).exists() || self.compressed_rev_path(artifact, rev).exists()
+    }
+
     /// A file of the plugin's own beside the working copy (`.cleanup.json`).
     pub fn file_path(&self, artifact: &Artifact, name: &str) -> PathBuf {
         self.content_dir(artifact).join(name)
@@ -189,8 +212,19 @@ impl ArtifactContent {
         fs::read(self.current_path(artifact))
     }
 
+    /// Reads `revs/<rev><ext>` (uncompressed) or transparently decompresses `revs/<rev><ext>.gz`.
     pub fn read_rev(&self, artifact: &Artifact, rev: u64) -> io::Result<Vec<u8>> {
-        fs::read(self.rev_path(artifact, rev))
+        match fs::read(self.rev_path(artifact, rev)) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let compressed = fs::read(self.compressed_rev_path(artifact, rev))?;
+                let mut decoder = GzDecoder::new(compressed.as_slice());
+                let mut decoded = Vec::new();
+                decoder.read_to_end(&mut decoded)?;
+                Ok(decoded)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Refresh the working copy atomically (last write wins between writers).
@@ -202,9 +236,69 @@ impl ArtifactContent {
         atomic_write(&dir, &prefix, content, &path)
     }
 
+    /// Refresh `current<ext>` by copy-on-write cloning `revs/<rev><ext>` (zero extra disk blocks
+    /// on APFS, fully independent if edited in place); falls back to [`Self::write_current`] when
+    /// copy-on-write cloning is unsupported.
+    pub fn clone_rev_to_current(
+        &self,
+        artifact: &Artifact,
+        rev: u64,
+        content: &[u8],
+    ) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let source = self.rev_path(artifact, rev);
+            let dir = self.content_dir(artifact);
+            fs::create_dir_all(&dir)?;
+            let target = self.current_path(artifact);
+            let staging = dir.join(format!(
+                ".{}.{}.tmp",
+                file_name(&target),
+                uuid::Uuid::new_v4()
+            ));
+            if clonefile_cow(&source, &staging) {
+                match fs::rename(&staging, &target) {
+                    Ok(()) => return sync_dir(&dir),
+                    Err(error) => {
+                        let _ = fs::remove_file(&staging);
+                        return Err(error);
+                    }
+                }
+            }
+            let _ = fs::remove_file(&staging);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = rev;
+        self.write_current(artifact, content)
+    }
+
+    /// Gzip-compress an uncompressed revision `revs/<rev><ext>` into `revs/<rev><ext>.gz` and
+    /// unlink the uncompressed copy. Returns `true` if a revision was compressed.
+    pub fn compress_rev(&self, artifact: &Artifact, rev: u64) -> io::Result<bool> {
+        let uncompressed = self.rev_path(artifact, rev);
+        let raw = match fs::read(&uncompressed) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&raw)?;
+        let compressed = encoder.finish()?;
+        let revs = self.revs_dir(artifact);
+        let target = self.compressed_rev_path(artifact, rev);
+        let prefix = format!(".{rev}.gz.");
+        atomic_write(&revs, &prefix, &compressed, &target)?;
+        match fs::remove_file(&uncompressed) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        sync_dir(&revs)?;
+        Ok(true)
+    }
+
     /// Exclusively claim `revs/<rev><ext>`: stage the full content in `revs/.<rev>.*.tmp`, fsync,
-    /// then hard-link it onto the slot. An existing slot is never overwritten (`Taken`); the
-    /// staging file is always removed.
+    /// then hard-link it onto the slot. An existing slot (uncompressed or compressed) is never
+    /// overwritten (`Taken`); the staging file is always removed.
     pub fn claim_rev(
         &self,
         artifact: &Artifact,
@@ -213,6 +307,9 @@ impl ArtifactContent {
     ) -> Result<(), ClaimRevError> {
         let revs = self.revs_dir(artifact);
         fs::create_dir_all(&revs)?;
+        if self.compressed_rev_path(artifact, rev).exists() {
+            return Err(ClaimRevError::Taken(rev));
+        }
         let target = self.rev_path(artifact, rev);
         let mut staged = tempfile::Builder::new()
             .prefix(&format!(".{rev}."))
@@ -233,9 +330,23 @@ impl ArtifactContent {
         // `staged` drops here, unlinking the staging file.
     }
 
-    /// Unlink a rev file (orphan repair only); a missing file is fine.
+    /// Unlink a rev file (uncompressed and/or compressed; orphan repair only); missing is fine.
     pub fn remove_rev(&self, artifact: &Artifact, rev: u64) -> io::Result<()> {
-        match fs::remove_file(self.rev_path(artifact, rev)) {
+        for path in [
+            self.rev_path(artifact, rev),
+            self.compressed_rev_path(artifact, rev),
+        ] {
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Permanently delete an artifact's content directory (`<dir>/<id>`); missing is fine.
+    pub fn remove_content(&self, artifact: &Artifact) -> io::Result<()> {
+        match fs::remove_dir_all(self.content_dir(artifact)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
@@ -258,6 +369,7 @@ impl ArtifactContent {
             }
         }
         found.sort_unstable();
+        found.dedup();
         Ok(found)
     }
 
@@ -267,7 +379,7 @@ impl ArtifactContent {
             .history()
             .iter()
             .map(|touch| touch.rev)
-            .filter(|&rev| !self.rev_path(artifact, rev).exists())
+            .filter(|&rev| !self.rev_exists(artifact, rev))
             .collect()
     }
 }
@@ -300,13 +412,34 @@ pub(crate) fn atomic_write(
     sync_dir(dir)
 }
 
-/// The rev a `revs/<n><ext>` file name encodes: `None` for a staging temp (leading dot) or a
-/// name whose stem is not all ASCII digits.
+#[cfg(target_os = "macos")]
+fn clonefile_cow(source: &Path, destination: &Path) -> bool {
+    use std::ffi::CString;
+
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+        -> libc::c_int;
+    }
+
+    let Ok(source_cstr) = CString::new(source.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(destination_cstr) = CString::new(destination.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both pointers are valid NUL-terminated C strings; flags=0 requests a standard
+    // copy-on-write clone on APFS (returning non-zero with ENOTSUP/EXDEV on unsupported FS).
+    unsafe { clonefile(source_cstr.as_ptr(), destination_cstr.as_ptr(), 0) == 0 }
+}
+
+/// The rev a `revs/<n><ext>` or `revs/<n><ext>.gz` file name encodes: `None` for a staging temp
+/// (leading dot) or a name whose stem is not all ASCII digits.
 fn rev_number(name: &str) -> Option<u64> {
     if name.starts_with('.') {
         return None;
     }
-    let stem = &name[..name.len() - suffix(name).len()];
+    let base = name.strip_suffix(".gz").unwrap_or(name);
+    let stem = &base[..base.len() - suffix(base).len()];
     if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -495,8 +628,12 @@ mod tests {
     fn rev_number_parses_digit_stems_only() {
         let cases = [
             ("7.md", Some(7)),
+            ("7.md.gz", Some(7)),
+            ("3.gz", Some(3)),
             (".1.x.tmp", None),
+            (".gz", None),
             ("notes.txt", None),
+            ("notes.txt.gz", None),
             ("007.md", Some(7)),
             ("3", Some(3)),
             ("1.5.md", None),
@@ -505,5 +642,64 @@ mod tests {
         for (name, rev) in cases {
             assert_eq!(rev_number(name), rev, "{name}");
         }
+    }
+
+    #[test]
+    fn clone_rev_to_current_keeps_rev_independent_when_current_edited_in_place() {
+        let f = fixture();
+        let a = artifact("cow", "plan.md");
+        let original = b"original revision 0 content\n";
+        f.content.claim_rev(&a, 0, original).unwrap();
+        f.content.clone_rev_to_current(&a, 0, original).unwrap();
+        assert_eq!(f.content.read_current(&a).unwrap(), original);
+        assert_eq!(f.content.read_rev(&a, 0).unwrap(), original);
+
+        // Edit `current.md` strictly in-place (without unlinking), simulating an editor that
+        // opens O_WRONLY|O_TRUNC directly on the path.
+        let mut current = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(f.content.current_path(&a))
+            .unwrap();
+        current.write_all(b"mutated in place\n").unwrap();
+        current.sync_all().unwrap();
+        drop(current);
+
+        assert_eq!(f.content.read_current(&a).unwrap(), b"mutated in place\n");
+        assert_eq!(
+            f.content.read_rev(&a, 0).unwrap(),
+            original,
+            "in-place edit of current.md must never mutate revs/0.md"
+        );
+    }
+
+    #[test]
+    fn compress_rev_reads_transparently_and_blocks_reclaim() {
+        let f = fixture();
+        let a = artifact("cmp", "notes.md");
+        let body = "repeated markdown prose for compression test\n".repeat(200);
+        f.content.claim_rev(&a, 0, body.as_bytes()).unwrap();
+        assert!(f.content.compress_rev(&a, 0).unwrap());
+        assert!(!f.content.rev_path(&a, 0).exists());
+        assert!(f.content.compressed_rev_path(&a, 0).is_file());
+        assert!(
+            fs::metadata(f.content.compressed_rev_path(&a, 0))
+                .unwrap()
+                .len()
+                < body.len() as u64 / 4
+        );
+        assert_eq!(f.content.read_rev(&a, 0).unwrap(), body.as_bytes());
+        assert!(f.content.missing_revs(&a).is_empty());
+        assert!(matches!(
+            f.content.claim_rev(&a, 0, b"clash").unwrap_err(),
+            ClaimRevError::Taken(0)
+        ));
+        // Second call when already compressed is a no-op.
+        assert!(!f.content.compress_rev(&a, 0).unwrap());
+        // Orphan compressed rev is detected and removed cleanly.
+        write(f.content.compressed_rev_path(&a, 9), "orphan-gz");
+        assert_eq!(f.content.orphan_revs(&a).unwrap(), [9]);
+        f.content.remove_rev(&a, 9).unwrap();
+        assert!(f.content.orphan_revs(&a).unwrap().is_empty());
     }
 }

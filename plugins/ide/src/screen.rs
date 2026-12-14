@@ -186,7 +186,7 @@ pub fn decode_title_marker(title: &str) -> Option<String> {
         return None;
     }
     let mut decoded = String::with_capacity(characters.len() / 2);
-    for pair in characters.chunks_exact(2) {
+    for pair in characters.as_chunks::<2>().0 {
         let (digit, _) = DIGIT_CODES
             .iter()
             .find(|(_, code)| code[0] == pair[0] && code[1] == pair[1])?;

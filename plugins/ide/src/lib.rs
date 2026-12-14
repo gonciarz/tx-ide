@@ -10,6 +10,7 @@ pub mod message_verb;
 pub mod screen;
 pub mod screen_verb;
 pub mod show_verb;
+pub mod sysres;
 pub mod view_verb;
 
 use std::sync::Arc;

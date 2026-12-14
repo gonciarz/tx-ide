@@ -43,7 +43,7 @@ pub const DEFAULT_TMUX_CONF: &str = concat!(
     ". Edit freely; the IDE may replace this file.
 # The server exits with its last session; records of its sessions become `exited`.
 set -s exit-empty on
-set -g history-limit 50000
+set -g history-limit 10000
 "
 );
 
@@ -443,6 +443,46 @@ fn archive_lock(directory: &Path) -> Result<Option<std::fs::File>, EngineError> 
     }
 }
 
+/// Transparently decompresses any `*.jsonl.gz` transcripts compressed by `tx gc` back to
+/// `*.jsonl` before an engine adapter runs `restore`.
+fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(archive_directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(target_name) = name_str.strip_suffix(".gz") else {
+            continue;
+        };
+        if !target_name.ends_with(".jsonl") || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let target_path = archive_directory.join(target_name);
+        if !target_path.exists() {
+            let source = std::fs::File::open(entry.path())?;
+            let mut decoder = flate2::read::GzDecoder::new(source);
+            let mut temp = tempfile::Builder::new()
+                .prefix(".restore.")
+                .suffix(".tmp")
+                .tempfile_in(archive_directory)?;
+            std::io::copy(&mut decoder, &mut temp)?;
+            temp.as_file().sync_all()?;
+            temp.persist(&target_path).map_err(|error| error.error)?;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// The process is gone, whatever the adapter last said: the state becomes `Ended`. No
 /// `StateChanged`: `Exited` / `Stopped` already say so, and the save stamps when.
 fn mark_ended(session: &mut Agent) {
@@ -606,11 +646,19 @@ impl TxCore {
 
     pub fn list_agents(&self, filter: &ListFilter) -> Result<Vec<AgentId>, CoreError> {
         Ok(self
+            .list_agents_full(filter)?
+            .into_iter()
+            .map(|session| session.id)
+            .collect())
+    }
+
+    /// Every matching record in one store pass, avoiding an N+1 `get_agent` loop.
+    pub fn list_agents_full(&self, filter: &ListFilter) -> Result<Vec<Agent>, CoreError> {
+        Ok(self
             .store
             .all()?
             .into_iter()
             .filter(|session| filter.matches(session))
-            .map(|session| session.id)
             .collect())
     }
 
@@ -976,6 +1024,7 @@ impl TxCore {
         };
         if exited_at_once {
             mark_ended(session);
+            cleanup_profile();
         }
         if let Err(error) = self.save(session) {
             return Err(undo(CoreError::Store(error)));
@@ -1024,7 +1073,9 @@ impl TxCore {
         }
         session.state = LlmEngineState::Starting;
         session.idle_reason = None;
-        adapter.restore(&session, &self.config.archive_directory(id))?;
+        let archive_dir = self.config.archive_directory(id);
+        decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
+        adapter.restore(&session, &archive_dir)?;
         let engine = EngineLaunch {
             adapter,
             resolved,
@@ -1301,6 +1352,39 @@ impl TxCore {
         Ok(result)
     }
 
+    /// One `list-sessions` and one store scan: refreshes every vanished running record and returns
+    /// every readable record (post-refresh) alongside the records the scan skipped.
+    pub fn refresh_all_records(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), CoreError> {
+        let (mut records, skipped) = self.store.scan()?;
+        let live = self.tmux.list_live()?;
+        for session in &mut records {
+            if session.state == LlmEngineState::Ended || live.contains(&session.id) {
+                continue;
+            }
+            let exited = {
+                let _lock = self.locks.agent(&session.id).map_err(CoreError::Lock)?;
+                // Re-load under the lock: another process may have stopped it meanwhile.
+                match self.store.load(&session.id)? {
+                    Some(current) if current.state != LlmEngineState::Ended => {
+                        Some(self.mark_exited(current)?)
+                    }
+                    Some(current) => {
+                        *session = current;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            // Emitted per record, right after its lock is released: a later failure cannot
+            // swallow an exit that was already saved, and sinks see each exit as it happens.
+            if let Some((updated, exited)) = exited {
+                self.emit(vec![exited]);
+                *session = updated;
+            }
+        }
+        Ok((records, skipped))
+    }
+
     /// One `list-sessions` for every record; returns the records that changed. Records are
     /// scanned before tmux is listed: a record exists only after its tmux session does, so a
     /// record missing from a later listing has truly gone (the other order would mark a session
@@ -1337,6 +1421,7 @@ impl TxCore {
     fn mark_exited(&self, mut session: Agent) -> Result<(Agent, Event), CoreError> {
         mark_ended(&mut session);
         self.save(&mut session)?;
+        let _ = std::fs::remove_file(self.profile_path(&session.id));
         self.archive_conversation(&session);
         let exited = event(EventType::Exited, &session, None, "");
         Ok((session, exited))
@@ -1427,6 +1512,7 @@ impl TxCore {
             mark_ended(&mut session);
             self.save(&mut session)?;
             self.tmux.kill_session(&live.session_target)?;
+            let _ = std::fs::remove_file(self.profile_path(&session.id));
             session
         };
         self.archive_conversation(&session);

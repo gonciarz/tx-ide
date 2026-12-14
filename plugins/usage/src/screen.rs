@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
+use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use ratatui::Frame;
 use tx_client::theme::{Role, active};
 
 use crate::fetch;
@@ -97,7 +97,12 @@ pub fn run(mut app: App) -> io::Result<()> {
             app.now = tx_core::events::now();
             app.ask(false);
             terminal.draw(|frame| render(&app, frame))?;
-            if event::poll(FRAME)?
+            let wait = if app.asking.is_empty() {
+                Duration::from_secs(5)
+            } else {
+                FRAME
+            };
+            if event::poll(wait)?
                 && let Event::Key(key) = event::read()?
                 && key.kind != KeyEventKind::Release
             {
@@ -162,7 +167,10 @@ fn meter_line(meter: &Meter, now: f64, width: usize) -> Line<'static> {
         style(Role::Text),
     )];
     spans.extend(gauge(used, elapsed, gauge_width));
-    spans.push(Span::styled(format!(" {:>3.0}%", used * 100.0), style(Role::Text)));
+    spans.push(Span::styled(
+        format!(" {:>3.0}%", used * 100.0),
+        style(Role::Text),
+    ));
     spans.push(Span::styled(
         if ahead { " ▲" } else { "  " },
         style(Role::Text).add_modifier(Modifier::BOLD),

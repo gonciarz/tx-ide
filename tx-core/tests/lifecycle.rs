@@ -432,7 +432,7 @@ fn stop_hides_and_keeps_everything_until_a_respawn() {
             .join(format!("agents/{id}/agent.json"))
             .exists()
     );
-    assert!(profile.exists());
+    assert!(!profile.exists());
     assert!(worktree.is_dir());
     assert!(h.live_names().is_empty());
     assert!(

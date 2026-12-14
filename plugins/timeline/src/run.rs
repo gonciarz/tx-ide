@@ -140,11 +140,22 @@ fn event_loop(
     app.fit_initial();
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
+    let mut pending_event: Option<Event> = None;
     while !app.quit {
         terminal.draw(|frame| ui::render(app, frame))?;
-        let wait = next_tick.saturating_duration_since(Instant::now());
-        if event::poll(wait)? {
-            dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
+        let first_event = match pending_event.take() {
+            Some(event) => Some(event),
+            None => {
+                let wait = next_tick.saturating_duration_since(Instant::now());
+                if event::poll(wait)? {
+                    Some(event::read()?)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(event) = first_event {
+            dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             // drain what arrived in the same burst (wheel notches, drag moves)
             while event::poll(Duration::ZERO)? {
                 dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
@@ -203,9 +214,27 @@ fn event_loop(
         {
             detach_session(tmux, session)?;
             app.quit = false;
+            pending_event = wait_while_detached(tmux, session)?;
+            next_tick = Instant::now();
         }
     }
     Ok(())
+}
+
+/// Parks a detached resident timeline with zero redraws or transcript scans until re-attached.
+/// Returns the waking key/mouse event so the first input on re-attach is never dropped.
+fn wait_while_detached(tmux: &Ui, session: &str) -> io::Result<Option<Event>> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+    while !tmux.session_attached(session) {
+        if event::poll(CHECK_INTERVAL)? {
+            match event::read()? {
+                Event::FocusGained | Event::Resize(..) => return Ok(None),
+                event @ (Event::Key(_) | Event::Mouse(_)) => return Ok(Some(event)),
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Pick up a change to `config.yaml` made outside the panel.

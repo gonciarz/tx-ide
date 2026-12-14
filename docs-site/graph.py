@@ -7,17 +7,18 @@ import re
 
 # Module layout of the map, top to bottom; also the order modules are parsed and listed in.
 LAYOUT_ROWS = [
-    ["plugin"],
+    ["cli", "host", "sdk", "testing", "plugin"],
     ["core"],
-    ["config", "profile", "harness", "roles", "engine", "events"],
-    ["messaging", "tmux", "store", "locks", "worktree", "mirror", "updates"],
+    ["config", "profile", "harness", "roles", "keys", "engine", "events"],
+    ["messaging", "tmux", "program", "store", "locks", "worktree", "mirror", "updates"],
     ["agent", "state", "effort", "error"],
 ]
 MODULE_COLORS = {
+    "cli": "#7aa2f7", "host": "#9d7cd8", "sdk": "#73daca", "testing": "#bb9af7",
     "core": "#8b7cf6", "config": "#5fa8e8", "agent": "#3fc1b0", "store": "#63c174", "locks": "#e5a54b",
-    "tmux": "#ef6f6c", "events": "#e879b9", "messaging": "#f0c75e", "profile": "#9fb0c8",
+    "tmux": "#ef6f6c", "program": "#e0af68", "events": "#e879b9", "messaging": "#f0c75e", "profile": "#9fb0c8",
     "engine": "#4fd1e8", "plugin": "#c29ffa", "error": "#d98b62",
-    "roles": "#7fb7a4", "worktree": "#a3c45a", "mirror": "#d7a1e0", "state": "#6fa0c0",
+    "roles": "#7fb7a4", "keys": "#89ddff", "worktree": "#a3c45a", "mirror": "#d7a1e0", "state": "#6fa0c0",
     "harness": "#c9a96e", "effort": "#f59f9f", "updates": "#b0c46e",
 }
 MODULE_NAMES = [module for row in LAYOUT_ROWS for module in row]

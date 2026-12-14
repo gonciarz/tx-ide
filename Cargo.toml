@@ -20,6 +20,7 @@ sha2 = "0.10"
 md-5 = "0.10"
 libc = "0.2"
 serde_norway = "0.9"
+flate2 = "1"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -32,3 +33,9 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Lean release binaries: strip symbol tables (~22% size) and enable thin LTO across workspace
+# crates while keeping parallel codegen-units so `install` stays fast.
+[profile.release]
+strip = true
+lto = "thin"

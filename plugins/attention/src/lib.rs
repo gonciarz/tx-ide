@@ -17,8 +17,8 @@ use tx_client::render::reltime;
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{
-    Agent, CoreConfig, CoreError, Event, EventSink, LlmEngineState, Plugin, PluginError, Registry,
-    TxCore, Verb, VerbError, VerbIo, events,
+    Agent, CoreConfig, Event, EventSink, LlmEngineState, Plugin, PluginError, Registry, TxCore,
+    Verb, VerbError, VerbIo, events,
 };
 
 use crate::marks::{Mark, Need, need_of};
@@ -109,11 +109,16 @@ impl Sink {
         })
     }
 
-    fn notify(&self, ui: &Ui, agent: &Agent, need: Need) -> std::io::Result<()> {
+    fn notify(
+        &self,
+        ui: &Ui,
+        terminals: &[notify::Terminal],
+        agent: &Agent,
+        need: Need,
+    ) -> std::io::Result<()> {
         let text = notify::text(&agent.name, need);
-        let terminals = notify::terminals(ui);
         if self.settings.message {
-            notify::message(ui, &terminals, &text);
+            notify::message(ui, terminals, &text);
         }
         let desktop = match self.settings.desktop {
             Desktop::All => true,
@@ -131,11 +136,11 @@ impl Sink {
                         "text": text,
                     }),
                 )?,
-                None => notify::desktop(&terminals, &text)?,
+                None => notify::desktop(terminals, &text)?,
             }
         }
         if self.settings.sound {
-            notify::sound(&terminals)?;
+            notify::sound(terminals)?;
         }
         Ok(())
     }
@@ -143,35 +148,55 @@ impl Sink {
     fn handle(&self, event: &Event) -> Result<(), String> {
         let core = TxCore::open(self.config.clone()).map_err(|error| error.to_string())?;
         let ui = Ui::from_core(&core);
-        marks::refresh_swarm(&core, &ui).map_err(|error| error.to_string())?;
-        let agent = core
-            .get_agent(&event.id)
+        let running = core
+            .list_agents_full(&tx_core::ListFilter::new().running())
             .map_err(|error| error.to_string())?;
-        let session = match core.get_execution_location(&agent.id) {
-            Ok(location) => location.session_target,
-            // Ended, or its session is gone: the mark went with it.
-            Err(CoreError::NotRunning(_)) => return Ok(()),
-            Err(error) => return Err(error.to_string()),
+        let swarm = marks::swarm_rendered(&running);
+        let snapshot = marks::snapshot_and_update_swarm(&ui, event.id.as_str(), &swarm);
+        let Some(agent) = running
+            .into_iter()
+            .find(|candidate| candidate.id == event.id)
+        else {
+            // Ended: no running session to mark.
+            return Ok(());
         };
-        let marked = marks::read(&ui, &session);
+        let Some((session, session_name, marked)) = snapshot.session_target else {
+            // Its session is gone: the mark went with it.
+            return Ok(());
+        };
         // Looked at, a finished turn has been seen; a question stays open until it is answered.
-        let looked_at = marks::looked_at(&ui).contains(&session);
+        let looked_at = snapshot.looked_at.contains(&session);
         let wanted = self
             .wanted(&core, &agent, event)?
             .filter(|need| *need == Need::Waiting || !looked_at);
+        let mut updated_marks = snapshot.marks;
         match wanted {
             Some(need) if marked != Some(need) => {
-                marks::set(&ui, &session, need, event.ts);
+                updated_marks.retain(|mark| mark.session != session);
+                updated_marks.push(Mark {
+                    id: agent.id.to_string(),
+                    session: session.clone(),
+                    name: session_name,
+                    need,
+                    since: event.ts,
+                });
+                updated_marks.sort_by(|left, right| {
+                    (left.need, left.since)
+                        .partial_cmp(&(right.need, right.since))
+                        .expect("a finite timestamp")
+                });
+                marks::apply_mark_and_bar(&ui, &session, Some((need, event.ts)), &updated_marks);
                 if looked_at {
                     return Ok(());
                 }
-                self.notify(&ui, &agent, need)
+                self.notify(&ui, &snapshot.terminals, &agent, need)
                     .map_err(|error| error.to_string())
             }
             Some(_) => Ok(()),
             None => {
                 if marked.is_some() {
-                    marks::clear(&ui, &session);
+                    updated_marks.retain(|mark| mark.session != session);
+                    marks::apply_mark_and_bar(&ui, &session, None, &updated_marks);
                 }
                 Ok(())
             }

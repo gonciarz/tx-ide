@@ -681,7 +681,10 @@ mod tests {
         );
         assert!(!text.contains("# yours"), "{text}");
         assert!(text.contains("  definition: developer\n"), "{text}");
-        assert!(text.contains("  build_outputs: [target]\n"), "{text}");
+        assert!(
+            text.contains("  build_outputs: [target, node_modules, .venv, dist, .next]\n"),
+            "{text}"
+        );
     }
 
     /// Only a value equal to today's default goes: dropping it changes nothing. What an older

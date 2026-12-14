@@ -261,6 +261,7 @@ fn event_loop(
     }
     let mut changed = true;
     let mut last_frame = started;
+    let mut scratch = ratatui::buffer::Buffer::default();
     loop {
         changed |= data.receive(home)?;
         changed |= home.expire_notice(Instant::now());
@@ -276,7 +277,7 @@ fn event_loop(
         if changed || (periodic && last_frame.elapsed() >= interval) {
             last_frame = Instant::now();
             terminal.draw(|f| {
-                ui::draw_frame(
+                ui::draw_frame_with_scratch(
                     home,
                     backdrop
                         .as_deref_mut()
@@ -284,6 +285,7 @@ fn event_loop(
                     clock.elapsed(last_frame),
                     f.area(),
                     f.buffer_mut(),
+                    &mut scratch,
                 );
             })?;
             changed = false;

@@ -7,7 +7,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,9 @@ use crate::agent::AgentId;
 /// The smallest `PIPE_BUF` among supported platforms (macOS); a line at most this long is
 /// appended in one atomic write. The newline counts.
 pub const PIPE_BUF: usize = 512;
+
+/// Maximum size of `log.jsonl` before it is rotated to `log.jsonl.1` (5 MiB, keeping 1 backup).
+pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Every event type core logs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,15 +219,30 @@ impl<T: EventSink + ?Sized> EventSink for std::sync::Arc<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventLog {
     path: PathBuf,
+    max_bytes: u64,
 }
 
 impl EventLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self::with_max_bytes(path, MAX_LOG_BYTES)
+    }
+
+    pub fn with_max_bytes(path: impl Into<PathBuf>, max_bytes: u64) -> Self {
+        Self {
+            path: path.into(),
+            max_bytes,
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The single rotated backup file (`<path>.1`, e.g. `log.jsonl.1`).
+    pub fn backup_path(&self) -> PathBuf {
+        let mut backup = self.path.as_os_str().to_owned();
+        backup.push(".1");
+        PathBuf::from(backup)
     }
 
     /// Append one event as one line.
@@ -252,12 +270,49 @@ impl EventLog {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        self.rotate_if_needed()?;
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o644)
             .open(&self.path)?;
         file.write_all(&line)
+    }
+
+    /// Atomically rotates `<path>` to `<path>.1` when its size reaches `max_bytes`.
+    /// Serialised with an exclusive flock on the log inode itself and re-checked after locking
+    /// so concurrent writers never double-rotate or drop lines.
+    fn rotate_if_needed(&self) -> io::Result<()> {
+        if self.max_bytes == 0 {
+            return Ok(());
+        }
+        let length = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if length < self.max_bytes {
+            return Ok(());
+        }
+        let file = match OpenOptions::new().read(true).write(true).open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        file.lock()?;
+        let held = file.metadata()?;
+        let at_path = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if held.dev() == at_path.dev()
+            && held.ino() == at_path.ino()
+            && held.len() >= self.max_bytes
+        {
+            std::fs::rename(&self.path, self.backup_path())?;
+        }
+        Ok(())
     }
 }
 
@@ -538,5 +593,66 @@ mod tests {
     fn now_is_recent_epoch_seconds() {
         let now = now();
         assert!(now > 1.7e9 && now < 4e9, "{now}");
+    }
+
+    #[test]
+    fn log_rotates_once_size_cap_is_exceeded_keeping_one_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::with_max_bytes(dir.path().join("log.jsonl"), 300);
+        for index in 0..10 {
+            log.append_at(index as f64, "created", "i", "n", &"x".repeat(60), "")
+                .unwrap();
+        }
+        let active = std::fs::read_to_string(log.path()).unwrap();
+        let backup = std::fs::read_to_string(log.backup_path()).unwrap();
+        assert!(!active.is_empty());
+        assert!(!backup.is_empty());
+        assert!(
+            std::fs::metadata(log.path()).unwrap().len() <= 300 + PIPE_BUF as u64,
+            "active log stayed bounded"
+        );
+        for line in active.lines().chain(backup.lines()) {
+            let _: Value = serde_json::from_str(line).unwrap();
+        }
+        // Only a single `.1` backup exists alongside the active log.
+        let mut entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["log.jsonl", "log.jsonl.1"]);
+    }
+
+    #[test]
+    fn concurrent_appends_across_rotation_never_tear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let log = EventLog::with_max_bytes(&path, 2048);
+                std::thread::spawn(move || {
+                    let msg = format!("{worker}").repeat(100);
+                    for index in 0..80 {
+                        log.append_at(index as f64, "t", "i", "n", &msg, "")
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let log = EventLog::with_max_bytes(&path, 2048);
+        assert!(log.backup_path().is_file());
+        for file in [log.path().to_path_buf(), log.backup_path()] {
+            for line in std::fs::read_to_string(&file).unwrap().lines() {
+                let value: Value = serde_json::from_str(line).unwrap();
+                let msg = value["msg"].as_str().unwrap();
+                assert!(
+                    msg.chars().all(|c| c == msg.chars().next().unwrap()),
+                    "torn: {msg}"
+                );
+            }
+        }
     }
 }

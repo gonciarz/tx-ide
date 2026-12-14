@@ -631,9 +631,6 @@ impl Installation {
         core.plug(plugins, cfg).map_err(Failure::Plugin)?;
         core.plug_external(&self.index, &self.activation, context, &hosted)
             .map_err(Failure::Plugin)?;
-        for (id, reason) in core.skipped_records()? {
-            eprintln!("tx: skipped record {id}: {reason}");
-        }
         Ok(core)
     }
 }

@@ -23,8 +23,10 @@ jobs:
     # tx targets macOS only for now.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       # Tests that need a tool skip themselves when it is missing; install every one they check.
       # zsh, git, python3 and jq come with the runner image.
@@ -37,4 +39,21 @@ jobs:
           fzf --version
           zsh --version
           nvim --version | head -n 1
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace --locked --no-fail-fast
+
+  docs-site:
+    name: docs-site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: taiki-e/install-action@mdbook
+      - name: Verify docs site build
+        run: python3 docs-site/build.py . _site "tx-core @ $(git rev-parse --short HEAD)"

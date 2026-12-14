@@ -178,15 +178,7 @@ impl Graph {
 }
 
 pub fn load_agents(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
-    let mut agents = Vec::new();
-    for id in core.list_agents(&ListFilter::new())? {
-        match core.get_agent(&id) {
-            Ok(agent) => agents.push(agent),
-            Err(CoreError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(agents)
+    core.list_agents_full(&ListFilter::new())
 }
 
 /// The agent's context use, from its current transcript; `None` when nothing is known.

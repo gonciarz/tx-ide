@@ -181,15 +181,30 @@ fn event_loop(
 ) -> io::Result<()> {
     let started = Instant::now();
     let mut next_refresh = Instant::now() + REFRESH;
+    let mut pending_event: Option<Event> = None;
     while !app.quit {
         app.clock = started.elapsed().as_secs_f64();
         terminal.draw(|frame| ui::render(app, frame))?;
-        let frame = if app.animating() { FAST_FRAME } else { FRAME };
-        if event::poll(frame.min(next_refresh.saturating_duration_since(Instant::now())))? {
-            match event::read()? {
+        let first_event = match pending_event.take() {
+            Some(event) => Some(event),
+            None => {
+                let frame = if app.animating() { FAST_FRAME } else { FRAME };
+                if event::poll(frame.min(next_refresh.saturating_duration_since(Instant::now())))? {
+                    Some(event::read()?)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(event) = first_event {
+            let mut handle = |ev: Event| match ev {
                 Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
                 _ => {}
+            };
+            handle(event);
+            while event::poll(Duration::ZERO)? {
+                handle(event::read()?);
             }
         }
         if let Some(request) = app.request.take() {
@@ -213,9 +228,27 @@ fn event_loop(
         {
             detach_session(place.tmux, session)?;
             app.quit = false;
+            pending_event = wait_while_detached(place.tmux, session)?;
+            next_refresh = Instant::now();
         }
     }
     Ok(())
+}
+
+/// Parks a detached resident view with zero redraws or disk polling until a client re-attaches.
+/// Returns the waking key/mouse event so the first input on re-attach is never dropped.
+fn wait_while_detached(tmux: &Ui, session: &str) -> io::Result<Option<Event>> {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(1_500);
+    while !tmux.session_attached(session) {
+        if event::poll(CHECK_INTERVAL)? {
+            match event::read()? {
+                Event::FocusGained | Event::Resize(..) => return Ok(None),
+                event @ (Event::Key(_) | Event::Mouse(_)) => return Ok(Some(event)),
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Carries out `request`; a reason it could not shows in the footer.

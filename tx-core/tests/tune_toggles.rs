@@ -262,6 +262,11 @@ while :; do sleep 0.1; done"#,
             .contains("subagents")
     }));
     let launched = common_cli::cwd_of(&cli, "a").join("launched.txt");
+    assert!(
+        cli.wait_for(5, || launched.is_file()),
+        "initial launch never wrote launched.txt: {}",
+        cli.tmux_out(&["capture-pane", "-p", "-t", "a"])
+    );
     std::fs::remove_file(&launched).unwrap();
     cli.tmux(&["send-keys", "-t", "ui", "R"]);
 

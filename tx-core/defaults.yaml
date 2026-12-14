@@ -10,8 +10,7 @@ agent:
 worktree:
   # Paths in a worktree that are safe to delete: `tx gc` removes them once its agents have ended,
   # and a respawned agent rebuilds them. Relative to the worktree; no `..`, nothing git tracks.
-  # A Node project would add node_modules and dist.
-  build_outputs: [target]
+  build_outputs: [target, node_modules, .venv, dist, .next]
 
 # The colours of everything tx draws (`tx update` applies a change).
 theme:

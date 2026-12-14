@@ -18,7 +18,7 @@ use crate::events::{Event, EventSink};
 pub const TRACE_SINK: &str = "sink";
 
 /// The longest pause between two looks at a sink that has not ended yet.
-const LONGEST_PAUSE: Duration = Duration::from_millis(25);
+const LONGEST_PAUSE: Duration = Duration::from_millis(4);
 
 /// The `on-event` program of one active plugin. For an event of a type it subscribes to, it
 /// starts the program in a process group of its own, writes the event's JSON form and a newline

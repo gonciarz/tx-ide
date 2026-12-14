@@ -54,9 +54,11 @@ pub fn parse_terminals(clients: &str, panes: &str) -> Vec<Terminal> {
 }
 
 pub fn terminals(ui: &Ui) -> Vec<Terminal> {
-    let (_, clients) = ui.quiet(&["list-clients", "-F", CLIENTS_FORMAT]);
-    let (_, panes) = ui.quiet(&["list-panes", "-a", "-F", "#{pane_tty}"]);
-    parse_terminals(&clients, &panes)
+    let (_, sections) = ui.quiet_batch(&[
+        &["list-clients", "-F", CLIENTS_FORMAT],
+        &["list-panes", "-a", "-F", "#{pane_tty}"],
+    ]);
+    parse_terminals(&sections[0], &sections[1])
 }
 
 /// What the operator reads; control characters of the name are left out.

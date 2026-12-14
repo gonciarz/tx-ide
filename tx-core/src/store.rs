@@ -164,7 +164,7 @@ impl AgentStore {
     }
 
     /// One pass over the directory: the readable records, and the skipped records with why.
-    fn scan(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), StoreError> {
+    pub fn scan(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), StoreError> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -183,16 +183,29 @@ impl AgentStore {
             let Ok(id) = name.parse::<AgentId>() else {
                 continue;
             };
-            match std::fs::metadata(entry.path()) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            let is_dir = match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => true,
+                Ok(file_type) if file_type.is_symlink() => match std::fs::metadata(entry.path()) {
+                    Ok(meta) => meta.is_dir(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(source) => {
+                        return Err(StoreError::Unreadable {
+                            file: record_name(&id),
+                            source: ReadError::Io(source),
+                        });
+                    }
+                },
+                Ok(_) => false,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
                 Err(source) => {
                     return Err(StoreError::Unreadable {
                         file: record_name(&id),
                         source: ReadError::Io(source),
                     });
                 }
+            };
+            if !is_dir {
+                continue;
             }
             let path = self.path(&id);
             // Only a record file can be a record: a directory, FIFO or socket named
@@ -209,7 +222,7 @@ impl AgentStore {
                     });
                 }
             }
-            match read(&path, &id) {
+            match read_verified_file(&path, &id) {
                 Ok(session) => sessions.push(session),
                 Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(ReadError::Record(reason @ RecordError::InvalidEngineKind(_))) => {
@@ -238,6 +251,11 @@ fn read(path: &Path, id: &AgentId) -> Result<Agent, ReadError> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(ReadError::NotAFile);
     }
+    read_verified_file(path, id)
+}
+
+/// Reads a record file whose `is_file()` metadata check has already succeeded.
+fn read_verified_file(path: &Path, id: &AgentId) -> Result<Agent, ReadError> {
     let bytes = std::fs::read(path)?;
     let text = std::str::from_utf8(&bytes).map_err(ReadError::Utf8)?;
     let session = Agent::from_json(text)?;

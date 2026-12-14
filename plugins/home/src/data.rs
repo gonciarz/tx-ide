@@ -84,8 +84,7 @@ pub fn context(
     cache: &mut ProjectCache,
     previous: Option<&Context>,
 ) -> Result<Context, CoreError> {
-    let mut agents = records(core, &ListFilter::new().running(), true)?;
-    agents.extend(records(core, &ListFilter::new().ended(), false)?);
+    let (agents, _) = core.refresh_all_records()?;
     let mut projects: Vec<Project> = Vec::new();
     let mut rows = Vec::with_capacity(agents.len());
     for agent in &agents {
@@ -137,6 +136,7 @@ pub fn context(
         })
         .unwrap_or_default();
     let (layouts, layouts_modified) = layouts(core, previous);
+    let (keys, keys_modified) = cached_key_hints(core, previous);
     Ok(Context {
         assistant: assistant_from(core, &agents),
         projects,
@@ -148,7 +148,8 @@ pub fn context(
             .iter()
             .map(|(id, status)| (id.clone(), *status == PluginStatus::Active))
             .collect(),
-        keys: key_hints(core),
+        keys,
+        keys_modified,
         now: tx_core::events::now(),
         home_directory: home_directory(std::env::var_os("HOME")),
         layouts,
@@ -158,6 +159,24 @@ pub fn context(
 
 /// Under the data directory: the key fragments `tx update` published, `<plugin id>.tmux`.
 const KEYS_DIRECTORY: &str = "keys";
+
+/// Reuses `previous.keys` while `<data>/keys`'s mtime is unchanged, avoiding ~20 file reads/sec.
+fn cached_key_hints(
+    core: &TxCore,
+    previous: Option<&Context>,
+) -> (Vec<KeyHint>, Option<SystemTime>) {
+    let directory = core.config().directories.data.join(KEYS_DIRECTORY);
+    let modified = std::fs::metadata(&directory)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    if let Some(previous) = previous
+        && previous.keys_modified == modified
+        && modified.is_some()
+    {
+        return (previous.keys.clone(), modified);
+    }
+    (key_hints(core), modified)
+}
 
 /// The hints of the active plugins' published key fragments, in the order of the plugin list.
 /// The fragments are read where `tx update` wrote them: a plugin that runs as its own program

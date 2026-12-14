@@ -3,7 +3,7 @@
 //! Shared by every engine; nothing here knows what a transcript is.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::engine::EngineError;
@@ -96,8 +96,9 @@ fn read_full(file: &mut File, buffer: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Temp file in the destination's directory plus rename: a reader never sees a half copy.
+/// Streams via `io::copy` so multi-megabyte transcripts never spike heap memory.
 fn copy_whole(source: &Path, destination: &Path) -> Result<(), EngineError> {
-    let bytes = std::fs::read(source).map_err(io_error(source))?;
+    let mut source_file = File::open(source).map_err(io_error(source))?;
     let parent = destination.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(io_error(parent))?;
     let mut temp = tempfile::Builder::new()
@@ -105,7 +106,7 @@ fn copy_whole(source: &Path, destination: &Path) -> Result<(), EngineError> {
         .suffix(".tmp")
         .tempfile_in(parent)
         .map_err(io_error(parent))?;
-    temp.write_all(&bytes).map_err(io_error(temp.path()))?;
+    io::copy(&mut source_file, &mut temp).map_err(io_error(temp.path()))?;
     temp.as_file().sync_all().map_err(io_error(temp.path()))?;
     temp.persist(destination)
         .map_err(|error| io_error(destination)(error.error))?;

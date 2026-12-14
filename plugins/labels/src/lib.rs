@@ -119,9 +119,8 @@ impl Verb for Relabel {
     fn run(&self, core: &TxCore, _io: &mut VerbIo<'_>, _argv: &[String]) -> Result<i32, VerbError> {
         let ui = Ui::from_core(core);
         let live = ui.live_targets();
-        let ids = core.list_agents(&ListFilter::new().running())?;
-        for id in ids {
-            let session = core.get_agent(&id)?;
+        let sessions = core.list_agents_full(&ListFilter::new().running())?;
+        for session in sessions {
             if !live.contains_key(&session.name) {
                 continue;
             }
@@ -182,10 +181,11 @@ impl Verb for PaneLabel {
         };
         let ui = Ui::from_core(core);
         let theme = active();
-        let label = if let Some(remote) = ui.pane_option(pane, REMOTE_OPTION) {
+        let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
+        let label = if let Some(remote) = remote {
             format!("(r) {remote}")
-        } else if let Some(inner) = ui.inner_for_pane(pane) {
-            nested_label(core, &inner)
+        } else if let Some((inner_name, tx_id)) = inner {
+            nested_label(core, theme, &inner_name, tx_id.as_deref())
         } else {
             format!(
                 "#[{}]{}#[default]",
@@ -223,15 +223,22 @@ impl Verb for LabelProgram {
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
 /// The state leads, so it is found at the left of a header however wide the pane is. The raw
 /// tmux name when the session has no record.
-fn nested_label(core: &TxCore, inner: &str) -> String {
-    let theme = active();
-    let session = core.resolve(inner).and_then(|id| core.get_agent(&id)).ok();
+fn nested_label(
+    core: &TxCore,
+    theme: &tx_client::theme::Theme,
+    inner: &str,
+    tx_id: Option<&str>,
+) -> String {
+    let session = tx_id
+        .and_then(|id| id.parse::<AgentId>().ok())
+        .and_then(|id| core.get_agent(&id).ok())
+        .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok());
     let Some(session) = session else {
         return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
     };
     let mut label = format!(
         "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
-        state_mark(&session),
+        state_mark(&session, theme),
         session.name,
         state_age(&session, events::now())
     );
@@ -243,8 +250,7 @@ fn nested_label(core: &TxCore, inner: &str) -> String {
 
 /// The state's glyph and a space: green while the agent works, the signal when it rests on the
 /// operator (an approval, a question, a plan), muted otherwise; nothing after it ended.
-fn state_mark(session: &Agent) -> String {
-    let theme = active();
+fn state_mark(session: &Agent, theme: &tx_client::theme::Theme) -> String {
     let glyphs = theme.glyphs;
     let (glyph, role) = match session.state {
         LlmEngineState::Working => (glyphs.working, Role::Working),

@@ -70,11 +70,26 @@ pub fn draw_frame(
     area: Rect,
     buffer: &mut Buffer,
 ) {
+    let mut text = Buffer::empty(area);
+    draw_frame_with_scratch(home, backdrop, elapsed, area, buffer, &mut text);
+}
+
+/// Variant of [`draw_frame`] that reuses `text` across frames, avoiding a fresh full-screen
+/// `Buffer` allocation (~1.5 MiB on wide panes) at 15 FPS.
+pub fn draw_frame_with_scratch(
+    home: &Home,
+    backdrop: Option<&mut dyn Backdrop>,
+    elapsed: Duration,
+    area: Rect,
+    buffer: &mut Buffer,
+    text: &mut Buffer,
+) {
     let Some(backdrop) = backdrop else {
         return draw(home, area, buffer, false);
     };
     let (logo, content) = layout(area, backdrop.logo_size());
-    let mut text = Buffer::empty(area);
+    text.resize(area);
+    text.reset();
     let theme = active();
     match theme.color(Role::Surface).filter(|_| theme.has_fills()) {
         Some(surface) => {
@@ -84,18 +99,18 @@ pub fn draw_frame(
                 .border_type(BorderType::Rounded)
                 .border_style(role(Role::Rule));
             let inner = block.inner(card);
-            block.render(card, &mut text);
+            block.render(card, text);
             let padded = Rect::new(
                 inner.x + 1,
                 inner.y,
                 inner.width.saturating_sub(2),
                 inner.height,
             );
-            draw(home, padded, &mut text, logo.is_some());
+            draw(home, padded, text, logo.is_some());
         }
-        None => draw(home, content, &mut text, logo.is_some()),
+        None => draw(home, content, text, logo.is_some()),
     }
-    backdrop.paint(elapsed, area, logo, &text, buffer);
+    backdrop.paint(elapsed, area, logo, text, buffer);
     for position in area.positions() {
         let drawn = &text[position];
         if is_text(drawn) {

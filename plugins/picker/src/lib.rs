@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tx_core::events::now;
-use tx_core::{Agent, ListFilter, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 use tx_client::message::compose;
 use tx_client::render::{
@@ -133,9 +133,9 @@ pub fn fzf_args(
 ) -> Vec<String> {
     let namew = namew.max(0) as usize;
     let socket = socket.display();
-    let reload = format!("reload-sync({own} _list)");
+    let reload = format!("reload({own} _list)");
     let edit_tag = format!("{tx} _edit-tag {{1}}");
-    let chips = format!("{own} _roles --chips");
+    let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
     let choose = |choice: Choice| format!("print({})+accept", choice.name());
     let header_cols = format!(
         "{:<namew$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
@@ -265,13 +265,12 @@ struct Listing {
 
 impl Listing {
     fn gather(core: &TxCore, ui: &Ui) -> Result<Self, VerbError> {
-        core.refresh_all()?;
+        let (records, _) = core.refresh_all_records()?;
         views::close_orphans(ui, core).map_err(ui_failed)?;
-        let ids = core.list_agents(&ListFilter::new().running())?;
-        let agents = ids
-            .iter()
-            .map(|id| core.get_agent(id).map_err(VerbError::from))
-            .collect::<Result<_, _>>()?;
+        let agents = records
+            .into_iter()
+            .filter(|agent| agent.state != tx_core::LlmEngineState::Ended)
+            .collect();
         let views = views::list(ui).map_err(ui_failed)?;
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
@@ -299,8 +298,7 @@ impl Listing {
 
     /// The picker feed, newline-terminated.
     fn feed(&self, ui: &Ui, namew: i64) -> String {
-        let targets = ui.live_targets();
-        let attachments = ui.attachment_map();
+        let (targets, attachments) = ui.live_targets_and_attachments();
         let rows: Vec<Row<'_>> = self
             .entries()
             .map(|entry| Row {
@@ -364,16 +362,23 @@ impl Verb for Pick {
             return Ok(2);
         };
         let ui = Ui::from_core(core);
+        let mut initial_listing = Some(Listing::gather(core, &ui)?);
         let namew = picker_namew(
             detect_term_cols(),
-            Listing::gather(core, &ui)?.longest_name(),
+            initial_listing.as_ref().map_or(0, Listing::longest_name),
         );
-        // The two-press kill's arm file; removed on drop.
+        // The two-press kill's arm file and cached role-chips header line; removed on drop.
         let arm_file = tempfile::Builder::new()
             .prefix("tx-kill-arm.")
             .rand_bytes(8)
             .tempfile()
             .map_err(|e| VerbError::Failed(format!("arm file: {e}")))?
+            .into_temp_path();
+        let chips_file = tempfile::Builder::new()
+            .prefix("tx-picker-chips.")
+            .rand_bytes(8)
+            .tempfile()
+            .map_err(|e| VerbError::Failed(format!("chips file: {e}")))?
             .into_temp_path();
         let own = own_command(core)?;
         let tx = tx_command(core);
@@ -392,9 +397,14 @@ impl Verb for Pick {
             width = namew.max(0) as usize,
         );
         loop {
-            let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
-            let text = Listing::gather(core, &ui)?.feed(&ui, namew);
-            let mut args = fzf_args(&own, &tx, core.socket_path(), namew, &query, &hidden, binds);
+            let listing = match initial_listing.take() {
+                Some(listing) => listing,
+                None => Listing::gather(core, &ui)?,
+            };
+            let hidden = &listing.hidden;
+            let _ = std::fs::write(&chips_file, format!("{}\n", chips_line(hidden)));
+            let text = listing.feed(&ui, namew);
+            let mut args = fzf_args(&own, &tx, core.socket_path(), namew, &query, hidden, binds);
             let mut load_actions = Vec::new();
             if start_in_search && query.is_empty() {
                 load_actions.push(format!(
@@ -414,7 +424,7 @@ impl Verb for Pick {
                 load_actions.push("unbind(load)".to_owned());
                 load_actions.push(format!(
                     "change-header:{banner}\n{}\n{header_cols}",
-                    chips_line(&hidden)
+                    chips_line(hidden)
                 ));
             } else if !load_actions.is_empty() {
                 load_actions.push("unbind(load)".to_owned());
@@ -422,7 +432,7 @@ impl Verb for Pick {
             if !load_actions.is_empty() {
                 args.push(format!("--bind=load:{}", load_actions.join("+")));
             }
-            let Some(output) = select(&args, namew, &arm_file, &text)? else {
+            let Some(output) = select(&args, namew, &arm_file, &chips_file, &text)? else {
                 if !ui.inside() {
                     print!("\x1b[2J\x1b[H");
                     let _ = std::io::stdout().flush();
@@ -631,12 +641,14 @@ fn select(
     args: &[String],
     namew: i64,
     arm_file: &Path,
+    chips_file: &Path,
     feed: &str,
 ) -> Result<Option<String>, VerbError> {
     let mut child = Command::new(&args[0])
         .args(&args[1..])
         .env("NAMEW", namew.to_string())
         .env("TX_ARM_FILE", arm_file)
+        .env("TX_CHIPS_FILE", chips_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -758,6 +770,7 @@ impl Verb for ToggleHide {
         let word = match argv {
             [all] if all == "--all" => {
                 picker_filter::toggle_all(&path).map_err(hidden_failed)?;
+                refresh_chips_cache(&path);
                 return Ok(0);
             }
             [click, column, line] if click == "--click" => {
@@ -771,8 +784,17 @@ impl Verb for ToggleHide {
         };
         if let Some(role) = picker_filter::role_named(word) {
             picker_filter::toggle(&path, role).map_err(hidden_failed)?;
+            refresh_chips_cache(&path);
         }
         Ok(0)
+    }
+}
+
+fn refresh_chips_cache(hidden_file: &Path) {
+    if let Ok(chips_file) = std::env::var("TX_CHIPS_FILE")
+        && let Ok(hidden) = read_hidden(hidden_file)
+    {
+        let _ = std::fs::write(chips_file, format!("{}\n", chips_line(&hidden)));
     }
 }
 
@@ -877,8 +899,8 @@ mod tests {
     fn fzf_args_are_exact() {
         let own = "/x/tx-picker --data-dir /s";
         let tx = "/x/tx --data-dir /s";
-        let reload = format!("reload-sync({own} _list)");
-        let chips = format!("{own} _roles --chips");
+        let reload = format!("reload({own} _list)");
+        let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
         let theme = active();
         let accent_ansi = theme.ansi_fg(Role::Accent);
         let fg_ansi = theme.ansi_fg(Role::Text);

@@ -316,17 +316,9 @@ pub fn load_group_order(data_dir: &Path) -> Vec<String> {
     }
 }
 
-/// Every record that loads; one vanishing between the listing and the read is skipped.
+/// Every record that loads in one store pass.
 pub fn load_sessions(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
-    let mut sessions = Vec::new();
-    for id in core.list_agents(&ListFilter::new())? {
-        match core.get_agent(&id) {
-            Ok(session) => sessions.push(session),
-            Err(CoreError::NotFound(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(sessions)
+    core.list_agents_full(&ListFilter::new())
 }
 
 /// Each record's live transcript: the path of its current conversation, as its engine names it.

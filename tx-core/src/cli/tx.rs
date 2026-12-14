@@ -313,8 +313,9 @@ fn write_minimized(
     dropped: usize,
     kept: usize,
 ) -> Result<(), Failure> {
-    let failed =
-        |error: std::io::Error| Failure::Config(ConfigError(format!("{}: {error}", path.display())));
+    let failed = |error: std::io::Error| {
+        Failure::Config(ConfigError(format!("{}: {error}", path.display())))
+    };
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock is after 1970")
@@ -608,8 +609,11 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             json,
         } => {
             // Records whose session vanished without a hook (a crash, a `kill -9`, a reboot)
-            // read `ended` before they are listed.
-            core.refresh_all()?;
+            // read `ended` before they are listed, in one store pass.
+            let (records, skipped) = core.refresh_all_records()?;
+            for (id, reason) in skipped {
+                eprintln!("tx: skipped record {id}: {reason}");
+            }
             let parent = match parent {
                 Some(parent) => Some(core.resolve(&parent)?),
                 None => None,
@@ -626,24 +630,27 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             } else {
                 filter.running()
             };
-            let ids = core.list_agents(&filter)?;
+            let sessions: Vec<_> = records
+                .into_iter()
+                .filter(|session| filter.matches(session))
+                .collect();
             if json {
-                let mut entries = Vec::with_capacity(ids.len());
-                for id in ids {
-                    let session = core.get_agent(&id)?;
-                    entries.push(serde_json::json!({
-                        "id": session.id.as_str(),
-                        "name": session.name,
-                        "state": session.state.as_str(),
-                        "idle_reason": session.idle_reason.map(IdleReason::as_str),
-                        "working_directory": session.working_directory,
-                        "tags": session.tags,
-                    }));
-                }
+                let entries: Vec<_> = sessions
+                    .into_iter()
+                    .map(|session| {
+                        serde_json::json!({
+                            "id": session.id.as_str(),
+                            "name": session.name,
+                            "state": session.state.as_str(),
+                            "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                            "working_directory": session.working_directory,
+                            "tags": session.tags,
+                        })
+                    })
+                    .collect();
                 writeln!(out, "{}", serde_json::Value::Array(entries)).ok();
             } else {
-                for id in ids {
-                    let session = core.get_agent(&id)?;
+                for session in sessions {
                     writeln!(
                         out,
                         "{}\t{}\t{}\t{}",
@@ -728,36 +735,100 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         Verb::Gc {
             older_than,
             dry_run,
+            prune_worktrees,
         } => {
             let build_outputs = load_config(&invocation.global, core.config())?
                 .worktree
                 .build_outputs;
+            let worktrees_dir = core.config().worktrees_dir();
+            let snapshot = crate::cli::gc::GcSnapshot::collect(core, older_than)?;
+            let worktrees = snapshot.ended_worktrees(core);
+            let results = crate::cli::gc::process_worktrees(
+                worktrees,
+                &build_outputs,
+                &worktrees_dir,
+                dry_run,
+                prune_worktrees,
+            );
             let mut total = 0;
             let mut failed = false;
-            for worktree in crate::cli::gc::ended_worktrees(core, older_than)? {
-                let outcome = crate::cli::gc::clean(&worktree.directory, &build_outputs, dry_run);
-                for failure in &outcome.failures {
+            let mut repositories_to_prune = std::collections::HashSet::new();
+            for item in results {
+                let label = if item.worktree.agents.is_empty() {
+                    "(orphan)".to_owned()
+                } else {
+                    item.worktree.agents.join(",")
+                };
+                for failure in &item.clean.failures {
                     eprintln!("tx: gc: {failure}");
                 }
-                failed |= !outcome.failures.is_empty();
-                for refusal in &outcome.refusals {
+                failed |= !item.clean.failures.is_empty();
+                for refusal in &item.clean.refusals {
                     eprintln!(
                         "tx: gc: left {}: {}",
                         refusal.path.display(),
                         refusal.reason
                     );
                 }
-                if outcome.found {
-                    total += outcome.bytes;
+                let mut reported = item.clean.found;
+                let mut bytes = item.clean.bytes;
+                if let Some(prune_result) = item.prune {
+                    match prune_result {
+                        Ok(crate::cli::gc::PruneOutcome::Missing) => {}
+                        Ok(crate::cli::gc::PruneOutcome::Refused(reason)) => {
+                            eprintln!(
+                                "tx: gc: kept worktree {}: {reason}",
+                                item.worktree.directory.display()
+                            );
+                        }
+                        Ok(crate::cli::gc::PruneOutcome::Pruned {
+                            bytes: pruned_bytes,
+                            common_directory,
+                        }) => {
+                            reported = true;
+                            bytes = if dry_run {
+                                // `pruned_bytes` already covers the whole worktree, including any
+                                // build outputs that were only measured on a dry run.
+                                pruned_bytes
+                            } else {
+                                bytes + pruned_bytes
+                            };
+                            repositories_to_prune.insert(common_directory);
+                        }
+                        Err(failure) => {
+                            eprintln!("tx: gc: {failure}");
+                            failed = true;
+                        }
+                    }
+                }
+                if reported {
+                    total += bytes;
                     writeln!(
                         out,
-                        "{}\t{}\t{}",
-                        crate::cli::gc::human_size(outcome.bytes),
-                        worktree.agents.join(","),
-                        worktree.directory.display()
+                        "{}\t{label}\t{}",
+                        crate::cli::gc::human_size(bytes),
+                        item.worktree.directory.display()
                     )
                     .ok();
                 }
+            }
+            if prune_worktrees && !dry_run {
+                for common_directory in repositories_to_prune {
+                    if let Err(failure) = crate::cli::gc::prune_git_metadata(&common_directory) {
+                        eprintln!("tx: gc: {failure}");
+                        failed = true;
+                    }
+                }
+            }
+            crate::cli::gc::prune_stale_locks(core, &snapshot, dry_run)?;
+            crate::cli::gc::prune_stale_profiles(core, &snapshot, dry_run)?;
+            let compressed = crate::cli::gc::compress_ended_archives(core, &snapshot, dry_run);
+            if compressed.files > 0 && !dry_run {
+                eprintln!(
+                    "tx: gc: compressed {} archived transcript(s) ({} saved)",
+                    compressed.files,
+                    crate::cli::gc::human_size(compressed.bytes_saved)
+                );
             }
             let label = if dry_run { "total, dry run" } else { "total" };
             writeln!(out, "{}\t{label}", crate::cli::gc::human_size(total)).ok();

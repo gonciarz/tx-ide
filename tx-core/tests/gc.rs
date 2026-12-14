@@ -233,3 +233,173 @@ fn a_configured_path_leaving_the_worktree_is_a_usage_error() {
     }
     assert!(file.exists());
 }
+
+#[test]
+fn orphaned_worktrees_without_records_are_detected_and_cleaned() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (ended_id, ended_worktree) = ended_agent(&cli, "orphan-maker", TWO_DAYS);
+    let repo_group = ended_worktree.parent().unwrap().to_path_buf();
+    // Create a second linked worktree directly under `<data>/worktrees/<repo-key>/` with no agent record.
+    let orphan = repo_group.join("repo--orphan");
+    git(
+        &ended_worktree,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "-q",
+            orphan.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let orphan_file = build_output(&orphan);
+    let ended_file = build_output(&ended_worktree);
+    // Delete the ended agent's record so both worktrees are orphaned, plus keep a running one safe.
+    let running = cli.create("running");
+    let running_worktree = cwd_of(&cli, &running);
+    let running_file = build_output(&running_worktree);
+    std::fs::remove_dir_all(record_path(&cli, &ended_id).parent().unwrap()).unwrap();
+
+    let dry = cli.ok(&["gc", "--dry-run"]);
+    assert!(dry.contains("\t(orphan)\t"), "{dry}");
+    assert!(orphan_file.exists());
+    assert!(ended_file.exists());
+
+    let real = cli.ok(&["gc"]);
+    assert!(!orphan_file.exists(), "{real}");
+    assert!(!ended_file.exists(), "{real}");
+    assert!(running_file.exists());
+}
+
+#[test]
+fn default_build_outputs_include_node_python_and_js_caches() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (_, worktree) = ended_agent(&cli, "polyglot", TWO_DAYS);
+    let mut created = Vec::new();
+    for directory in ["target", "node_modules", ".venv", "dist", ".next"] {
+        let file = worktree.join(directory).join("cache.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, vec![1u8; 8192]).unwrap();
+        created.push(file);
+    }
+
+    cli.ok(&["gc"]);
+
+    for file in created {
+        assert!(!file.exists(), "{} was not cleaned", file.display());
+    }
+}
+
+#[test]
+fn prune_worktrees_removes_clean_merged_and_refuses_dirty_or_unmerged() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (_, clean_wt) = ended_agent(&cli, "clean-merged", TWO_DAYS);
+    let (_, dirty_wt) = ended_agent(&cli, "dirty", TWO_DAYS);
+    let (_, unmerged_wt) = ended_agent(&cli, "unmerged", TWO_DAYS);
+
+    // Dirty: uncommitted tracked change.
+    std::fs::write(dirty_wt.join("README.md"), "modified\n").unwrap();
+
+    // Unmerged: local commit on a detached HEAD not reachable from any branch.
+    std::fs::write(unmerged_wt.join("local.txt"), "unmerged commit\n").unwrap();
+    git(&unmerged_wt, &["add", "local.txt"]);
+    git(&unmerged_wt, &["commit", "-q", "-m", "unmerged work"]);
+
+    // Dry run deletes nothing.
+    let dry = cli.ok(&["gc", "--dry-run", "--prune-worktrees"]);
+    assert!(clean_wt.is_dir(), "{dry}");
+    assert!(dirty_wt.is_dir(), "{dry}");
+    assert!(unmerged_wt.is_dir(), "{dry}");
+
+    let output = cli.run(&["gc", "--prune-worktrees"], &[], "");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!clean_wt.exists(), "clean merged worktree should be pruned");
+    assert!(dirty_wt.is_dir(), "dirty worktree must not be pruned");
+    assert!(unmerged_wt.is_dir(), "unmerged worktree must not be pruned");
+    assert!(
+        stderr.contains("worktree has uncommitted or untracked changes"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("HEAD has unmerged or unpushed commits"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn gc_prunes_stale_locks_and_keeps_active_and_create_locks() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (ended_id, _) = ended_agent(&cli, "stale-lock", TWO_DAYS);
+    let running_id = cli.create("live-lock");
+    cli.ok(&["tag", &running_id, "live"]);
+    let locks_dir = cli.state().join("locks");
+    let missing_lock = locks_dir.join("00000000-0000-4000-8000-000000000000.lock");
+    std::fs::write(&missing_lock, "").unwrap();
+    let ended_lock = locks_dir.join(format!("{ended_id}.lock"));
+    let running_lock = locks_dir.join(format!("{running_id}.lock"));
+    let create_lock = locks_dir.join("create.lock");
+    assert!(ended_lock.is_file());
+    assert!(running_lock.is_file());
+    assert!(create_lock.is_file());
+
+    cli.ok(&["gc", "--dry-run"]);
+    assert!(missing_lock.is_file());
+    assert!(ended_lock.is_file());
+
+    cli.ok(&["gc"]);
+    assert!(!missing_lock.is_file());
+    assert!(!ended_lock.is_file());
+    assert!(running_lock.is_file());
+    assert!(create_lock.is_file());
+}
+
+#[test]
+fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
+    require_tmux!();
+    let cli = Cli::new();
+    let (ended_id, _) = ended_agent(&cli, "archived-transcript", TWO_DAYS);
+    let archive_dir = cli.state().join(format!("agents/{ended_id}/archive"));
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    let transcript = archive_dir.join(format!("{ended_id}.jsonl"));
+    let payload =
+        "{\"role\":\"assistant\",\"content\":\"hello world repeated prose\"}\n".repeat(400);
+    std::fs::write(&transcript, &payload).unwrap();
+
+    // Dry run leaves the uncompressed transcript intact.
+    cli.ok(&["gc", "--dry-run"]);
+    assert!(transcript.is_file());
+    assert!(!archive_dir.join(format!("{ended_id}.jsonl.gz")).exists());
+
+    // Real gc compresses the ended agent's archived transcript.
+    let output = cli.run(&["gc"], &[], "");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let gz = archive_dir.join(format!("{ended_id}.jsonl.gz"));
+    assert!(!transcript.exists());
+    assert!(gz.is_file());
+    assert!(std::fs::metadata(&gz).unwrap().len() < payload.len() as u64 / 4);
+
+    // Respawn transparently decompresses the archived transcript back to `.jsonl`.
+    let path = cli.fake_claude_path();
+    let respawned = cli.run(&["respawn", &ended_id], &[("PATH", path.as_str())], "");
+    assert!(
+        respawned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&respawned.stderr)
+    );
+    assert!(transcript.is_file());
+    assert!(!gz.exists());
+    assert_eq!(std::fs::read_to_string(&transcript).unwrap(), payload);
+}

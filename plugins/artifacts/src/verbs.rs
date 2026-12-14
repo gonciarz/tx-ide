@@ -19,7 +19,7 @@ use crate::service::{ArtifactError, ArtifactService};
 use crate::views::{self, Opener};
 use crate::{PLUGIN_ID, service};
 
-const HELP_ROWS: [(&str, &str); 13] = [
+const HELP_ROWS: [(&str, &str); 15] = [
     (
         "create <file> [--title T] [--group G] [--kind document]",
         "register a new document from a file",
@@ -58,6 +58,14 @@ const HELP_ROWS: [(&str, &str); 13] = [
         "hide a finished artifact from prefix+a and ls (content kept)",
     ),
     ("unarchive <id>", "bring an archived artifact back"),
+    (
+        "purge --archived [--dry-run]",
+        "permanently delete archived artifacts and reclaim disk space",
+    ),
+    (
+        "compact [--dry-run]",
+        "compress existing uncompressed historical revisions and deduplicate clean working copies",
+    ),
     (
         "close <id>",
         "run a pending close step now (a diff's temp worktree)",
@@ -182,7 +190,7 @@ impl Verb for ArtifactVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|close|doctor   durable versioned artifacts (tx artifact help)"
+        "artifact create|modify|group|ls|show|diff|open|path|archive|unarchive|purge|compact|close|doctor   durable versioned artifacts (tx artifact help)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -211,6 +219,8 @@ impl Verb for ArtifactVerb {
             "path" => ctx.path(rest)?,
             "archive" => ctx.set_archived(rest, true)?,
             "unarchive" => ctx.set_archived(rest, false)?,
+            "purge" => ctx.purge(rest)?,
+            "compact" => ctx.compact(rest)?,
             "close" => ctx.close(rest)?,
             "doctor" => ctx.doctor(rest)?,
             other => Outcome::Usage(format!("unknown subcommand '{other}'\n{}", help())),
@@ -360,6 +370,56 @@ impl Ctx<'_, '_> {
             )
         };
         self.print(&line)?;
+        Ok(Outcome::Code(0))
+    }
+
+    fn purge(&mut self, argv: &[String]) -> Step {
+        let args = try_outcome!(parse(argv, &[], &["archived", "dry-run"]));
+        try_outcome!(positionals(&args, 0, 0));
+        if !args.switch("archived") {
+            return Ok(Outcome::Usage(
+                "pass --archived to permanently delete archived artifacts".into(),
+            ));
+        }
+        let dry_run = args.switch("dry-run");
+        let report = try_outcome!(self.artifacts.purge_archived(dry_run));
+        let count = report.purged_ids.len();
+        if count == 0 {
+            self.print("No archived artifacts to purge.")?;
+        } else if dry_run {
+            self.print(&format!(
+                "Would purge {count} archived artifact(s) ({})",
+                human_size(report.bytes)
+            ))?;
+        } else {
+            self.print(&format!(
+                "Purged {count} archived artifact(s) ({} reclaimed)",
+                human_size(report.bytes)
+            ))?;
+        }
+        Ok(Outcome::Code(0))
+    }
+
+    fn compact(&mut self, argv: &[String]) -> Step {
+        let args = try_outcome!(parse(argv, &[], &["dry-run"]));
+        try_outcome!(positionals(&args, 0, 0));
+        let dry_run = args.switch("dry-run");
+        let report = try_outcome!(self.artifacts.compact(dry_run));
+        if report.revisions_compacted == 0 {
+            self.print("Artifacts are already compact.")?;
+        } else if dry_run {
+            self.print(&format!(
+                "Would compact {} historical revision(s) across {} artifact(s)",
+                report.revisions_compacted, report.artifacts_compacted
+            ))?;
+        } else {
+            self.print(&format!(
+                "Compacted {} historical revision(s) across {} artifact(s) ({} saved)",
+                report.revisions_compacted,
+                report.artifacts_compacted,
+                human_size(report.bytes_saved)
+            ))?;
+        }
         Ok(Outcome::Code(0))
     }
 
@@ -683,6 +743,21 @@ impl Ctx<'_, '_> {
         self.print(&format!("artifacts: {} problem(s)", problems.len()))?;
         Ok(Outcome::Code(1))
     }
+}
+
+/// Decimal units (`1.7 GB`, `312.0 MB`, `4.0 KB`, `0 B`), matching `tx gc`.
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// `<worktree> vs <base7>`, a diff's facts for the create line.

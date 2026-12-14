@@ -154,9 +154,129 @@ pub fn list(ui: &Ui) -> Vec<Mark> {
 
 /// The ids of the sessions the operator is looking at (see [`parse_looked_at`]).
 pub fn looked_at(ui: &Ui) -> Vec<String> {
-    let (_, clients) = ui.quiet(&["list-clients", "-F", CLIENTS_FORMAT]);
-    let (_, panes) = ui.quiet(&["list-panes", "-a", "-F", PANES_FORMAT]);
-    parse_looked_at(&clients, &panes)
+    let (_, sections) = ui.quiet_batch(&[
+        &["list-clients", "-F", CLIENTS_FORMAT],
+        &["list-panes", "-a", "-F", PANES_FORMAT],
+    ]);
+    parse_looked_at(&sections[0], &sections[1])
+}
+
+/// Everything [`crate::Sink::handle`] needs from tmux in a single batched invocation, while
+/// updating [`SWARM_OPTION`] at the same time.
+pub struct EventSnapshot {
+    pub session_target: Option<(String, String, Option<Need>)>,
+    pub marks: Vec<Mark>,
+    pub looked_at: Vec<String>,
+    pub terminals: Vec<crate::notify::Terminal>,
+}
+
+pub fn swarm_rendered(agents: &[Agent]) -> String {
+    let (mut working, mut waiting, mut resting) = (0, 0, 0);
+    for agent in agents {
+        match (agent.state, agent.idle_reason) {
+            (LlmEngineState::Working, _) => working += 1,
+            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => waiting += 1,
+            _ => resting += 1,
+        }
+    }
+    format_swarm(working, waiting, resting)
+}
+
+/// Updates [`SWARM_OPTION`] and reads sessions, marks, focused sessions, and terminal clients in
+/// one batched tmux invocation (replacing 6–8 separate tmux forks on every state change).
+pub fn snapshot_and_update_swarm(ui: &Ui, agent_id: &str, swarm: &str) -> EventSnapshot {
+    const FULL_CLIENTS_FORMAT: &str =
+        "#{client_name}\t#{client_tty}\t#{session_id}\t#{client_flags}\t#{client_termtype}";
+    let swarm_unset = ["set-option", "-gu", SWARM_OPTION];
+    let swarm_set = ["set-option", "-g", SWARM_OPTION, swarm];
+    let swarm_cmd: &[&str] = if swarm.is_empty() {
+        &swarm_unset
+    } else {
+        &swarm_set
+    };
+    let (_, sections) = ui.quiet_batch(&[
+        swarm_cmd,
+        &["list-sessions", "-F", LIST_FORMAT],
+        &["list-clients", "-F", FULL_CLIENTS_FORMAT],
+        &["list-panes", "-a", "-F", PANES_FORMAT],
+    ]);
+
+    let sessions_raw = &sections[1];
+    let clients_raw = &sections[2];
+    let panes_raw = &sections[3];
+
+    let session_target = sessions_raw.lines().find_map(|line| {
+        let mut fields = line.splitn(4, '\t');
+        let (id, session, name, value) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        (id == agent_id).then(|| {
+            (
+                session.to_owned(),
+                name.to_owned(),
+                parse_mark(value).map(|(need, _)| need),
+            )
+        })
+    });
+
+    let marks = parse(sessions_raw);
+
+    // Split the unified clients listing into the two existing pure parsers.
+    let mut looked_clients = String::new();
+    let mut terminal_clients = String::new();
+    for line in clients_raw.lines() {
+        let mut fields = line.splitn(5, '\t');
+        let (Some(name), Some(tty), Some(session), Some(flags), Some(kind)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        looked_clients.push_str(&format!("{tty}\t{session}\t{flags}\n"));
+        terminal_clients.push_str(&format!("{name}\t{tty}\t{kind}\n"));
+    }
+    let pane_ttys: String = panes_raw
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .map(|tty| format!("{tty}\n"))
+        .collect();
+
+    let looked_at = parse_looked_at(&looked_clients, panes_raw);
+    let terminals = crate::notify::parse_terminals(&terminal_clients, &pane_ttys);
+
+    EventSnapshot {
+        session_target,
+        marks,
+        looked_at,
+        terminals,
+    }
+}
+
+/// Applies a mark set or clear together with the updated [`BAR_OPTION`] in one batched tmux call.
+pub fn apply_mark_and_bar(ui: &Ui, session: &str, mark: Option<(Need, f64)>, marks: &[Mark]) {
+    let rendered = format_bar(marks);
+    let bar_unset = ["set-option", "-gu", BAR_OPTION];
+    let bar_set = ["set-option", "-g", BAR_OPTION, &rendered];
+    let bar_cmd: &[&str] = if rendered.is_empty() {
+        &bar_unset
+    } else {
+        &bar_set
+    };
+    match mark {
+        Some((need, since)) => {
+            let value = format!("{} {since}", need.name());
+            ui.quiet_batch(&[&["set-option", "-t", session, MARK_OPTION, &value], bar_cmd]);
+        }
+        None => {
+            ui.quiet_batch(&[&["set-option", "-u", "-t", session, MARK_OPTION], bar_cmd]);
+        }
+    }
 }
 
 /// The mark on the session `session`, if any.
@@ -215,16 +335,8 @@ pub fn format_swarm(working: usize, waiting: usize, resting: usize) -> String {
 
 /// Recomputes [`SWARM_OPTION`] on the tmux server from the records of the running agents.
 pub fn refresh_swarm(core: &TxCore, ui: &Ui) -> Result<(), CoreError> {
-    let (mut working, mut waiting, mut resting) = (0, 0, 0);
-    for id in core.list_agents(&ListFilter::new().running())? {
-        let agent = core.get_agent(&id)?;
-        match (agent.state, agent.idle_reason) {
-            (LlmEngineState::Working, _) => working += 1,
-            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => waiting += 1,
-            _ => resting += 1,
-        }
-    }
-    let rendered = format_swarm(working, waiting, resting);
+    let agents = core.list_agents_full(&ListFilter::new().running())?;
+    let rendered = swarm_rendered(&agents);
     if rendered.is_empty() {
         ui.quiet(&["set-option", "-gu", SWARM_OPTION]);
     } else {

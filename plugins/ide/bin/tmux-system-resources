@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Print compact aggregate CPU and memory use for tmux's one-second status refresh.
-# Linux: procfs plus Bash builtins keep the hot path to one process. CPU needs the
-# previous aggregate-jiffy sample; keep that beside tmux's socket when available.
-# Darwin has no procfs, so it samples top and vm_stat instead.
+# Print compact aggregate CPU and memory use for tmux's status refresh.
+# Fast path: delegate directly to `tx-ide --tx-sysres` (native Mach host_statistics64 on macOS,
+# /proc on Linux; ~2 ms vs ~400 ms for `top -l 1`). Falls back to shell sampling when standalone.
 set -u
+
+if [[ -n "${TX_IDE_BIN:-}" && -x "$TX_IDE_BIN" ]]; then
+  exec "$TX_IDE_BIN" --tx-sysres
+fi
+if [[ -n "${TX_DATA_DIR:-}" && -x "$TX_DATA_DIR/shipped/ide/bin/tx-ide" ]]; then
+  exec "$TX_DATA_DIR/shipped/ide/bin/tx-ide" --tx-sysres
+fi
+script_dir="${0%/*}"
+if [[ -x "$script_dir/../shipped/ide/bin/tx-ide" ]]; then
+  exec "$script_dir/../shipped/ide/bin/tx-ide" --tx-sysres
+fi
 
 if [[ -r /proc/stat ]]; then
   read -r _ user_ticks nice_ticks system_ticks idle_ticks input_output_wait_ticks \

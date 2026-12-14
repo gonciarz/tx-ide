@@ -21,7 +21,7 @@ use tx_client::render::{
 use tx_client::show::Show;
 use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::View;
-use tx_core::{Agent, AgentId, ListFilter, LlmEngineState, TxCore, VerbError, VerbIo};
+use tx_core::{Agent, AgentId, LlmEngineState, TxCore, VerbError, VerbIo};
 
 use crate::artifact::{Artifact, Kind, USER_ACTOR};
 use crate::picker::{self, CHROME_ROWS, HINT, Item, row_label, visible_width};
@@ -209,14 +209,15 @@ impl Nav<'_> {
 
     /// Running records, after a refresh so a vanished session does not show (best effort).
     fn live(&self) -> Vec<Agent> {
-        let _ = self.core.refresh_all();
-        let ids = self
-            .core
-            .list_agents(&ListFilter::new().running())
-            .unwrap_or_default();
-        ids.iter()
-            .filter_map(|id| self.core.get_agent(id).ok())
-            .collect()
+        self.core
+            .refresh_all_records()
+            .map(|(records, _)| {
+                records
+                    .into_iter()
+                    .filter(|agent| agent.state != tx_core::LlmEngineState::Ended)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn views(&self) -> Result<Vec<View>, VerbError> {

@@ -81,7 +81,7 @@ fn conf_text(
     let mut text = format!(
         "{TMUX_CONF_HEADER}, written by `tx update`. Re-run to update.\n\
          set -s exit-empty on\n\
-         set -g history-limit 50000\n\
+         set -g history-limit 10000\n\
          set -g detach-on-destroy on\n\
          set -g @tx-bin \"{exe}\"\n\
          set -g @tx-data \"{data}\"\n\
@@ -958,7 +958,7 @@ mod tests {
             ),
             "# tx-core server config, written by `tx update`. Re-run to update.\n\
              set -s exit-empty on\n\
-             set -g history-limit 50000\n\
+             set -g history-limit 10000\n\
              set -g detach-on-destroy on\n\
              set -g @tx-bin \"/opt/tx\"\n\
              set -g @tx-data \"/s/data\"\n\

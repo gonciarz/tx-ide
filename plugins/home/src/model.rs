@@ -91,6 +91,8 @@ pub struct Context {
     /// Every plugin with whether it is active, manifest order.
     pub plugins: Vec<(String, bool)>,
     pub keys: Vec<KeyHint>,
+    /// The modification time of `<data>/keys` when `keys` was read: re-read only when it differs.
+    pub keys_modified: Option<SystemTime>,
     /// Ages are drawn against this, epoch seconds.
     pub now: f64,
     /// Where `n` starts an agent when the cursor is under no project.
@@ -1070,6 +1072,7 @@ pub(crate) mod tests {
                 keys: vec!["X".into()],
                 text: "stop".into(),
             }],
+            keys_modified: None,
             now: 1000.0,
             home_directory: PathBuf::from("/home/operator"),
             layouts: None,

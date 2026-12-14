@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "tx-artifacts"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1844,7 +1844,7 @@ dependencies = [
 
 [[package]]
 name = "tx-assistant"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "tx-attention"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tx-client",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "tx-board"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "tx-chat"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "regex",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "tx-client"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "libc",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "tx-core"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "tx-edit"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "tx-engine-antigravity"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "tx-engine-claude"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "tx-engine-codex"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "tx-engine-cursor"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "md-5",
  "serde",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "tx-graph"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde_json",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "tx-home"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde_json",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "tx-home-backdrop"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "tx-client",
@@ -2013,7 +2013,7 @@ dependencies = [
 
 [[package]]
 name = "tx-home-themes"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "fastrand",
  "ratatui",
@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "tx-ide"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "tx-keymap"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "tx-client",
@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "tx-kill"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "tx-client",
@@ -2056,7 +2056,7 @@ dependencies = [
 
 [[package]]
 name = "tx-labels"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "tx-client",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "tx-layouts"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_norway",
@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "tx-mockup"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "tx-nuke"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "tx-picker"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "tx-setup"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "tx-spawn"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "tx-switch"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "tempfile",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "tx-timeline"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "ratatui",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "tx-tour"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "tx-tune"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde",
@@ -2179,7 +2179,7 @@ dependencies = [
 
 [[package]]
 name = "tx-tutor"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "tx-usage"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ratatui",
  "serde_json",

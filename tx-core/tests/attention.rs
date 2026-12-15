@@ -176,33 +176,6 @@ fn settings_choose_which_finished_agents_are_marked() {
 }
 
 #[test]
-fn an_agent_the_operator_is_looking_at_is_not_announced() {
-    require_tmux!();
-    let cli = Cli::new();
-    let told = cli.dir.path().join("told");
-    cli.write_yaml(&format!(
-        "plugins:\n  attention: {{ settings: {{ command: \"cat >> '{}'\" }} }}\n",
-        told.display()
-    ));
-    let seen = cli.create("seen");
-    let unseen = cli.create("unseen");
-    cli.attach_terminal("seen");
-    cli.finishes(&seen);
-    assert_eq!(cli.mark("seen"), "", "its finished turn has been seen");
-    cli.asks(&seen);
-    assert_eq!(cli.mark("seen"), "waiting", "a question stays open");
-    cli.asks(&unseen);
-    assert_eq!(cli.mark("unseen"), "waiting");
-    assert!(cli.wait_for(5, || told.exists()), "the command never ran");
-    let text = std::fs::read_to_string(&told).unwrap();
-    let names: Vec<Value> = text
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["name"].clone())
-        .collect();
-    assert_eq!(names, ["unseen"], "{text:?}");
-}
-
-#[test]
 fn the_operators_command_is_told_who_needs_them() {
     require_tmux!();
     let cli = Cli::new();

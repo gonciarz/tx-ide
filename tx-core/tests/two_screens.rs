@@ -130,9 +130,11 @@ fn on_one_screen_only(key: &str, shows_something: bool) {
         press(&cli, pressed, &["C-b", key]);
         settle();
         if shows_something {
-            assert_ne!(
-                (screen(&cli, pressed), status(&cli, pressed)),
-                pressed_before,
+            // Under load a popup can take longer than the settle to draw.
+            assert!(
+                cli.wait_for(10, || {
+                    (screen(&cli, pressed), status(&cli, pressed)) != pressed_before
+                }),
                 "prefix+{key} on {pressed} showed nothing there"
             );
         }

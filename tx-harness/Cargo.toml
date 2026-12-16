@@ -1,0 +1,20 @@
+[package]
+name = "tx-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Standalone agent definitions (agents, roles, skills, MCP servers): layered discovery, resolution, validation, importing, and syncing."
+default-run = "tx-harness"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["tx-core", "plugins/attention", "plugins/engine-claude", "plugins/engine-codex", "plugins/engine-cursor", "plugins/engine-antigravity", "plugins/chat", "plugins/ide", "plugins/labels", "plugins/kill", "plugins/nuke", "plugins/picker", "plugins/edit", "plugins/spawn", "plugins/assistant", "plugins/mockup", "plugins/tutor", "plugins/artifacts", "plugins/tour", "plugins/timeline", "plugins/board", "plugins/switch", "plugins/keymap", "plugins/graph", "plugins/home", "plugins/home-backdrop", "plugins/home-themes", "plugins/layouts", "plugins/setup", "plugins/tune", "plugins/usage", "tx-client"]
+members = ["tx-harness", "tx-core", "plugins/attention", "plugins/engine-claude", "plugins/engine-codex", "plugins/engine-cursor", "plugins/engine-antigravity", "plugins/chat", "plugins/ide", "plugins/labels", "plugins/kill", "plugins/nuke", "plugins/picker", "plugins/edit", "plugins/spawn", "plugins/assistant", "plugins/mockup", "plugins/tutor", "plugins/artifacts", "plugins/tour", "plugins/timeline", "plugins/board", "plugins/switch", "plugins/keymap", "plugins/graph", "plugins/home", "plugins/home-backdrop", "plugins/home-themes", "plugins/layouts", "plugins/setup", "plugins/tune", "plugins/usage", "tx-client"]
 
 [workspace.package]
 version = "0.3.1"
@@ -9,6 +9,7 @@ license = "MIT"
 rust-version = "1.92"
 
 [workspace.dependencies]
+tx-harness = { path = "tx-harness" }
 tx-core = { path = "tx-core" }
 tx-client = { path = "tx-client" }
 serde = { version = "1", features = ["derive"] }

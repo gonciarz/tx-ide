@@ -202,23 +202,22 @@ pub fn absolute(path: PathBuf) -> PathBuf {
         .unwrap_or(path)
 }
 
-/// Without `--profile-dir`: the roles `tx update` materialises, then the user's own, which
-/// override them.
-fn default_profile_dirs(directories: &Directories) -> Vec<PathBuf> {
-    vec![
-        directories.data.join(ROLES_DIR),
-        directories.config.join(ROLES_DIR),
-    ]
-}
-
-/// Without `--skill-dir`: `skills/` under each harness root, the shipped ones and then the
-/// user's.
-fn default_skill_dirs(directories: &Directories) -> Vec<PathBuf> {
-    directories
-        .harness_roots()
-        .into_iter()
-        .map(|dir| dir.join(SKILLS_DIR))
-        .collect()
+/// Expands a leading `~` or `~/` against `$HOME` so `config.yaml` paths such as
+/// `~/team-harness` work as expected.
+fn expand_home(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) else {
+        return path;
+    };
+    if text == "~" {
+        PathBuf::from(home)
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        PathBuf::from(home).join(rest)
+    } else {
+        path
+    }
 }
 
 /// The directories a repeatable flag named, else the ones its variable lists (colon-separated),
@@ -280,15 +279,15 @@ pub fn core_config_in(
 ) -> Result<CoreConfig, Failure> {
     let application = application_name(environment)?;
     let directories = directories(global, &application, environment)?;
-    let profile_dirs = named_dirs(&global.profile_dirs, PROFILE_PATH_ENV, environment)
-        .unwrap_or_else(|| default_profile_dirs(&directories));
-    let skill_dirs = named_dirs(&global.skill_dirs, SKILL_PATH_ENV, environment)
-        .unwrap_or_else(|| default_skill_dirs(&directories));
     let mut config = CoreConfig::new(directories)
-        .profile_dirs(profile_dirs)
-        .skill_dirs(skill_dirs)
         // Every session carries the application name next to the `TX_*_DIR` core exports.
         .env(APPNAME_ENV, application);
+    if let Some(profile_dirs) = named_dirs(&global.profile_dirs, PROFILE_PATH_ENV, environment) {
+        config = config.profile_dirs(profile_dirs);
+    }
+    if let Some(skill_dirs) = named_dirs(&global.skill_dirs, SKILL_PATH_ENV, environment) {
+        config = config.skill_dirs(skill_dirs);
+    }
     if let Some(tx) = sdk::try_tx_bin_in(environment) {
         // The hooks a session's engine wires run `txi hook <Event>`, the `txi` installed next to
         // `tx`. Without a path to it the session still launches; it just stays `starting`. Not
@@ -484,8 +483,11 @@ impl Installation {
     }
 
     /// [`Self::read`] from an already resolved config.
-    pub fn read_with(global: &Global, config: CoreConfig) -> Result<Self, Failure> {
+    pub fn read_with(global: &Global, mut config: CoreConfig) -> Result<Self, Failure> {
         let file = load_config(global, &config)?;
+        config = config
+            .harnesses(file.harnesses.iter().cloned().map(expand_home))
+            .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home));
         let index = Index::read(&config, crate::VERSION);
         let entries = crate::plugin::index::entries_with_defaults(
             &index,
@@ -694,13 +696,8 @@ mod tests {
                 "/home/u/.config/tx-ide/plugins"
             ])
         );
-        assert_eq!(
-            config.profile_dirs,
-            paths(&[
-                "/home/u/.local/share/tx-ide/roles",
-                "/home/u/.config/tx-ide/roles"
-            ])
-        );
+        assert!(config.profile_dirs.is_empty());
+        assert!(config.skill_dirs.is_empty());
         assert_eq!(config.env, [(APPNAME_ENV.to_owned(), "tx-ide".to_owned())]);
         assert!(config.hook_command.is_empty(), "no tx is known");
         assert_eq!(

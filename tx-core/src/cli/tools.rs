@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use crate::Directories;
+use crate::CoreConfig;
 use crate::engine::{EngineTools, ToolsRequest};
-use crate::harness::{Harness, HarnessError, McpServer};
+use crate::harness::{HarnessError, McpServer};
 
 use crate::cli::harness::Engines;
 
@@ -16,19 +16,20 @@ use crate::cli::harness::Engines;
 /// or why there are none. A listing that failed as a whole fails the command, after the
 /// engines' sections.
 pub fn list(
-    directories: &Directories,
+    config: &CoreConfig,
     engines: &Engines,
     out: &mut dyn Write,
 ) -> Result<(), HarnessError> {
-    let failed = |message: String| HarnessError::new(&directories.cache, None, message);
-    let servers: BTreeMap<String, McpServer> = Harness::new(directories.harness_roots())
+    let failed = |message: String| HarnessError::new(&config.directories.cache, None, message);
+    let servers: BTreeMap<String, McpServer> = config
+        .harness(None)
         .mcp_servers()
         .map_err(|error| failed(error.to_string()))?
         .into_iter()
         .map(|(name, (server, _))| (name, server))
         .collect();
     let request = ToolsRequest {
-        cache: &directories.cache,
+        cache: &config.directories.cache,
         mcp_servers: &servers,
     };
     let mut printed = false;

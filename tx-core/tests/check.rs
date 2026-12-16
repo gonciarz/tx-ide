@@ -455,29 +455,35 @@ fn a_setting_the_plugins_defaults_do_not_name_is_a_warning() {
 #[test]
 fn a_resource_that_replaces_the_cores_is_a_warning() {
     let cli = clean();
-    let path = plugin_t(&cli, "resources: [agents/COMMON.md]\n", &[]);
-    std::fs::create_dir_all(path.parent().unwrap().join("agents")).unwrap();
-    std::fs::write(path.parent().unwrap().join("agents/COMMON.md"), "mine\n").unwrap();
+    let path = plugin_t(&cli, "resources: [harness/roles/COMMON.md]\n", &[]);
+    std::fs::create_dir_all(path.parent().unwrap().join("harness/roles")).unwrap();
+    std::fs::write(
+        path.parent().unwrap().join("harness/roles/COMMON.md"),
+        "mine\n",
+    )
+    .unwrap();
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 0);
     assert_eq!(
         outcome.lines()[0],
         format!(
-            "{}: warning: agents/COMMON.md replaces \"tx-core\"'s",
+            "{}: warning: harness/roles/COMMON.md replaces \"tx-core\"'s",
             path.display()
         )
     );
     // A later plugin replaces the earlier plugin's, not the core's.
     let other = cli.plugin(
         "u",
-        "api: 1\nid: u\ndescription: test\nresources: [agents/COMMON.md]\n",
+        "api: 1\nid: u\ndescription: test\nresources: [harness/roles/COMMON.md]\n",
         &[],
     );
-    std::fs::create_dir_all(other.join("agents")).unwrap();
-    std::fs::write(other.join("agents/COMMON.md"), "later\n").unwrap();
+    std::fs::create_dir_all(other.join("harness/roles")).unwrap();
+    std::fs::write(other.join("harness/roles/COMMON.md"), "later\n").unwrap();
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert!(
-        outcome.out.contains("agents/COMMON.md replaces \"t\"'s"),
+        outcome
+            .out
+            .contains("harness/roles/COMMON.md replaces \"t\"'s"),
         "{}",
         outcome.out
     );

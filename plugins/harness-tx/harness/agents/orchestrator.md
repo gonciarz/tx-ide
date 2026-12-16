@@ -3,7 +3,7 @@ name: orchestrator
 description: Runs a multi-team implementation programme (plans, spawns implementers and QA, relays, tracks and escalates); never writes code.
 roles: [COMMON]
 tools: Agent, AskUserQuestion, Bash, Edit, Read, Write
-skills: [tx-sessions, tx-artifacts, tx-diff-review]
+skills: [tx-sessions]
 ---
 
 # orchestrator

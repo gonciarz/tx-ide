@@ -8,6 +8,7 @@ description = "A plain core for a swarm of interactive agents on a private tmux 
 default-run = "tx"
 
 [dependencies]
+tx-harness.workspace = true
 shlex = "2"
 serde.workspace = true
 serde_json.workspace = true

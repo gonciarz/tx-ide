@@ -11,10 +11,9 @@ use crate::engine::{
 };
 use crate::error::CoreError;
 use crate::events::{Event, EventLog, EventSink, EventType, now};
-use crate::harness::Harness;
 use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
-use crate::profile::{Profile, Profiles, ResolvedProfile};
+use crate::profile::{Profile, ResolvedProfile};
 use crate::program;
 use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
@@ -352,8 +351,6 @@ pub struct TxCore {
     tmux: Tmux,
     events: EventLog,
     engines: EngineRegistry,
-    profiles: Profiles,
-    harness: Harness,
     worktrees: WorktreeManager,
     locks: Locks,
     sinks: Vec<Box<dyn EventSink>>,
@@ -573,8 +570,6 @@ impl TxCore {
             tmux: Tmux::new(TMUX_BINARY, config.socket_path(), conf).withholding(&config.given),
             events: EventLog::new(directories.data.join(LOG_FILE)),
             engines: EngineRegistry::new(),
-            profiles: Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone()),
-            harness: Harness::new(config.directories.harness_roots()),
             worktrees: WorktreeManager::new(config.worktrees_dir()),
             locks: Locks::new(directories.state.join(LOCKS_DIR)),
             sinks: Vec::new(),
@@ -805,7 +800,10 @@ impl TxCore {
         if initial_prompt.trim().is_empty() {
             return Err(CoreError::PromptRequired);
         }
-        let engine = (adapter, self.resolve_profile(profile, definition.as_ref())?);
+        let engine = (
+            adapter,
+            self.resolve_profile(profile, definition.as_ref(), Some(&opts.cwd))?,
+        );
         let roles = profile.clone();
 
         let _create = self.locks.create().map_err(CoreError::Lock)?;
@@ -1056,7 +1054,11 @@ impl TxCore {
         if session.definition.is_none() {
             session.definition = self.default_definition();
         }
-        let resolved = self.resolve_profile(&session.roles, session.definition.as_ref())?;
+        let resolved = self.resolve_profile(
+            &session.roles,
+            session.definition.as_ref(),
+            Some(&session.working_directory),
+        )?;
         if session.state != LlmEngineState::Ended || self.tmux.is_live(id)?.is_some() {
             return Err(CoreError::StillRunning(id.clone()));
         }
@@ -1105,16 +1107,12 @@ impl TxCore {
         &self,
         roles: &[String],
         definition: Option<&DefinitionChoice>,
+        project_dir: Option<&Path>,
     ) -> Result<ResolvedProfile, CoreError> {
-        let resolved = match definition {
-            Some(choice) if roles.is_empty() => self
-                .profiles
-                .resolve(&self.harness.agent(&choice.agent)?.roles)?,
-            _ => self.profiles.resolve(roles)?,
-        };
+        let harness = self.config.harness(project_dir);
         Ok(match definition {
-            Some(choice) => self.harness.apply(resolved, choice)?,
-            None => resolved,
+            Some(choice) => harness.resolve_agent(choice, roles)?,
+            None => harness.resolve_roles(roles)?,
         })
     }
 

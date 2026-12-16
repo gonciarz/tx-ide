@@ -3,7 +3,6 @@ name: qa
 description: Verifies one PR the way a person would use the product, in a sandbox, and reports evidence; never edits the repository.
 roles: [COMMON]
 tools: Bash, Edit, Read, Write
-skills: [tx-artifacts]
 ---
 
 # qa

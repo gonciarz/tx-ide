@@ -268,7 +268,7 @@ impl Cli {
             "--profile-dir".into(),
             self.dir.path().join("default-roles").into_os_string(),
             "--profile-dir".into(),
-            self.state().join("roles").into_os_string(),
+            self.state().join("harness/roles").into_os_string(),
         ]
     }
     pub fn state(&self) -> PathBuf {

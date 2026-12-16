@@ -14,3 +14,5 @@ verbs:
 
 resources:
   - keys/tune.tmux
+  - harness/roles/TX-ASSISTANT.d/tune.md
+  - harness/skills/tx-tune/SKILL.md

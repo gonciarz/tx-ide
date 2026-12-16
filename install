@@ -19,10 +19,11 @@
 #      terminal, with no flag that chooses, it shows a checklist of the shipped plugins; it
 #      records the selection in <data>/shipped/.selection. Nothing is written under <config>:
 #      that directory is yours, and tx's defaults come with the binary and the plugins
-#   3. cargo build --release: tx, txi and the program of every selected plugin, into
+#   3. cargo build --release: tx, txi, tx-harness and the program of every selected plugin, into
 #      $CARGO_TARGET_DIR (default <repo>/target)
-#   4. cargo install --path tx-core --locked: tx and txi into $CARGO_INSTALL_ROOT/bin
-#      (default ~/.cargo/bin), from the versions Cargo.lock pins. Nothing else goes on PATH
+#   4. cargo install --path tx-core --locked and --path tx-harness --locked: tx, txi and tx-harness
+#      into $CARGO_INSTALL_ROOT/bin (default ~/.cargo/bin), from the versions Cargo.lock pins.
+#      Nothing else goes on PATH
 #   5. tx update --bundles <repo>/plugins --binaries <target>/release: the selected plugins under
 #      <data>/shipped, the pending update steps, the published resources, each plugin's updater
 #   6. the programs the selected plugins need and PATH does not have: a warning each
@@ -232,7 +233,7 @@ ${B}=== tx-ide install ===${X}$( ((DRY_RUN)) && printf '  %s(dry run: nothing is
 
 repo:       $REPO
 build:      $TARGET
-binaries:   $CARGO_BIN/{tx,txi}
+binaries:   $CARGO_BIN/{tx,txi,tx-harness}
 plugins:    $TX_DATA/shipped
 config:     $TX_CONFIG_FILE
 old home:   $TX_IDE_DIR
@@ -363,31 +364,33 @@ fi
 # Everything is built before `tx` is replaced, so the time in which the new `tx` has no plugins
 # yet is the copy and the update.
 header "Build (cargo build --release, into $TARGET)"
-build_arguments=(build --release --manifest-path "$MANIFEST" -p tx-core)
+build_arguments=(build --release --manifest-path "$MANIFEST" -p tx-core -p tx-harness)
 for id in $SELECTED; do
+  [[ -f "$BUNDLES/$id/plugin.yaml" && ! -f "$BUNDLES/$id/Cargo.toml" ]] && continue
   build_arguments+=(-p "tx-$id")
 done
 if ! ((SELECTION_KNOWN)); then
-  would "tx, txi and the selected plugins" "run: cargo ${build_arguments[*]} and -p tx-<id> for each plugin tx setup selects"
+  would "tx, txi, tx-harness and the selected plugins" "run: cargo ${build_arguments[*]} and -p tx-<id> for each plugin tx setup selects"
 elif ((DRY_RUN)); then
-  would "tx, txi and the selected plugins" "run: cargo ${build_arguments[*]}"
+  would "tx, txi, tx-harness and the selected plugins" "run: cargo ${build_arguments[*]}"
 elif cargo "${build_arguments[@]}" 2>&1 | sed 's/^/    /'; then
-  ok "tx, txi and the selected plugins" "built"
+  ok "tx, txi, tx-harness and the selected plugins" "built"
 else
   fail "cargo build" "failed"
   exit 1
 fi
 
-# === 4: tx and txi ===
+# === 4: tx, txi and tx-harness ===
 # --locked: without it `cargo install --path` ignores Cargo.lock and resolves the dependencies
 # afresh, and tx would be built from other versions than the plugins' programs of step 3. With
 # it the step also reuses what step 3 built.
-header "tx and txi (cargo install --path $REPO/tx-core)"
+header "tx, txi and tx-harness (cargo install --path $REPO/{tx-core,tx-harness})"
 if ((DRY_RUN)); then
-  would "$CARGO_BIN/tx, $CARGO_BIN/txi" "run: cargo install --path $REPO/tx-core --force --locked"
+  would "$CARGO_BIN/tx, $CARGO_BIN/txi, $CARGO_BIN/tx-harness" "run: cargo install --path $REPO/tx-core --force --locked && cargo install --path $REPO/tx-harness --force --locked"
 else
-  if cargo install --path "$REPO/tx-core" --force --locked 2>&1 | sed 's/^/    /'; then
-    ok "$CARGO_BIN/tx, $CARGO_BIN/txi" "installed"
+  if cargo install --path "$REPO/tx-core" --force --locked 2>&1 | sed 's/^/    /' \
+    && cargo install --path "$REPO/tx-harness" --force --locked 2>&1 | sed 's/^/    /'; then
+    ok "$CARGO_BIN/tx, $CARGO_BIN/txi, $CARGO_BIN/tx-harness" "installed"
   else
     fail "cargo install" "failed"
     exit 1
@@ -715,19 +718,19 @@ ${B}Your own config:${X}
       tmux.conf       loaded last by the IDE's tmux server: prefix, bindings, status bar.
                       Without it the IDE's keys are tmux's own, and the prefix is C-b.
       nvim/tx.lua     run last in every nvim view: mappings over tx's own
-      harness/, roles/, layouts/, themes/, presets/, plugins/
-                      your agents, skills, MCP servers, roles, layouts, themes, presets, plugins
+      harness/, layouts/, themes/, presets/, plugins/
+                      your agents, roles, skills, MCP servers, layouts, themes, presets, plugins
 
 ${B}Undo:${X}
 EOF
 if ((OLD_INSTALL)); then
   cat <<EOF
-  ${D}cargo uninstall tx-core; mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx${X};
+  ${D}cargo uninstall tx-core tx-harness; mv $LOCAL_BIN/tx-old $LOCAL_BIN/tx${X};
   remove the @tx-ide-bin line from $OLD_TMUX_CONF;
   restore $CLAUDE_DIR/settings.json and $CODEX_DIR/hooks.json from their .bak.<stamp> copies.
 EOF
 else
   cat <<EOF
-  ${D}cargo uninstall tx-core${X}
+  ${D}cargo uninstall tx-core tx-harness${X}
 EOF
 fi

@@ -231,7 +231,10 @@ fn defaults_are_the_xdg_directories_under_tx_ide() {
         return;
     }
     let sandbox = Sandbox::new();
-    common_cli::stand_in_definition(&sandbox.home().join(".config/tx-ide"));
+    let config = sandbox.home().join(".config/tx-ide");
+    common_cli::stand_in_definition(&config);
+    std::fs::create_dir_all(config.join("harness/roles")).unwrap();
+    std::fs::write(config.join("harness/roles/COMMON.md"), "stand-in role\n").unwrap();
     let id = sandbox.create("a", &[]);
     let home = sandbox.home();
     let socket = sandbox.path().join("tmp/tx-ide.u/tmux.sock");
@@ -256,7 +259,10 @@ fn a_session_carries_every_directory_and_the_application_name() {
         return;
     }
     let sandbox = Sandbox::new();
-    common_cli::stand_in_definition(&sandbox.home().join(".config/tx-qa-13"));
+    let config = sandbox.home().join(".config/tx-qa-13");
+    common_cli::stand_in_definition(&config);
+    std::fs::create_dir_all(config.join("harness/roles")).unwrap();
+    std::fs::write(config.join("harness/roles/COMMON.md"), "stand-in role\n").unwrap();
     let application = [("TX_APPNAME", "tx-qa-13")];
     let environment = sandbox.session_environment(&application);
     let socket = sandbox.path().join("tmp/tx-qa-13.u/tmux.sock");

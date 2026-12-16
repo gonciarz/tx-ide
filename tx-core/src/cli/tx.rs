@@ -14,7 +14,6 @@ use crate::host::args::{Global, UsageError};
 use crate::host::user_config::ConfigError;
 use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
-use crate::profile::RoleError;
 use crate::program::on_path;
 use crate::{
     AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
@@ -288,14 +287,13 @@ fn missing_roles(
     config: &crate::CoreConfig,
     file: &serde_json::Value,
 ) -> BTreeMap<&'static str, String> {
-    let profiles =
-        crate::profile::Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone());
+    let harness = config.harness(None);
     let missing: Vec<&str> = file["agent"]["roles"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(serde_json::Value::as_str)
-        .filter(|role| !profiles.has_role(role))
+        .filter(|role| !harness.has_role(role))
         .collect();
     if missing.is_empty() {
         return BTreeMap::new();
@@ -361,17 +359,8 @@ fn harness_check(
             return Ok(ExitCode::from(1));
         }
         let config = &installation.config;
-        let profiles =
-            crate::profile::Profiles::new(config.profile_dirs.clone(), config.skill_dirs.clone());
-        let checked = crate::cli::harness::check(
-            &config.directories,
-            &profiles,
-            &engines,
-            engine,
-            names,
-            &mut out,
-        )
-        .map_err(Failure::Harness)?;
+        let checked = crate::cli::harness::check(config, &engines, engine, names, &mut out)
+            .map_err(Failure::Harness)?;
         clean = checked.clean;
         summary = Some(checked.summary);
     }
@@ -405,24 +394,40 @@ fn harness_check(
 /// it, agents and tools: those read `config.yaml`, which says which engines are active.
 fn harness_ls(global: &Global, kind: Option<HarnessKind>) -> Result<ExitCode, Failure> {
     let config = core_config(global)?;
-    let directories = config.directories.clone();
     let mut out = std::io::stdout().lock();
     match kind {
-        Some(HarnessKind::Skills | HarnessKind::Mcp) => {
-            crate::cli::harness::list(&directories, kind, &[], &mut out)
+        Some(HarnessKind::Roles | HarnessKind::Skills | HarnessKind::Mcp) => {
+            let installation = crate::host::setup::Installation::read_with(global, config)?;
+            crate::cli::harness::list(&installation.config, kind, &[], &mut out)
         }
         _ => {
             let installation = crate::host::setup::Installation::read_with(global, config)?;
             let engines = Engines::read(global, &installation);
             match kind {
                 Some(HarnessKind::Tools) => {
-                    crate::cli::tools::list(&directories, &engines, &mut out)
+                    crate::cli::tools::list(&installation.config, &engines, &mut out)
                 }
-                _ => crate::cli::harness::list(&directories, kind, &engines.notes(), &mut out),
+                _ => crate::cli::harness::list(
+                    &installation.config,
+                    kind,
+                    &engines.notes(),
+                    &mut out,
+                ),
             }
         }
     }
     .map_err(Failure::Harness)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tx harness show <name> ...`.
+fn harness_show(
+    global: &Global,
+    request: &tx_harness::cli::ShowRequest,
+) -> Result<ExitCode, Failure> {
+    let installation = crate::host::setup::Installation::read_with(global, core_config(global)?)?;
+    let mut out = std::io::stdout().lock();
+    crate::cli::harness::show(&installation.config, request, &mut out).map_err(Failure::Harness)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -447,7 +452,7 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
     // verb needs `config.yaml` for the warning: the index alone holds the shipped stamp.
     if matches!(
         invocation.verb,
-        Verb::HarnessList { .. } | Verb::HarnessCheck { .. }
+        Verb::HarnessList { .. } | Verb::HarnessShow(_) | Verb::HarnessCheck { .. }
     ) {
         let index = Index::read(&config, crate::VERSION);
         warn_if_shipped_differ(&index, &config.directories);
@@ -455,6 +460,9 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
     match &invocation.verb {
         Verb::HarnessList { kind } => {
             return harness_ls(&invocation.global, *kind);
+        }
+        Verb::HarnessShow(request) => {
+            return harness_show(&invocation.global, request);
         }
         Verb::HarnessCheck {
             engine,
@@ -491,6 +499,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         | Verb::Plugins { .. }
         | Verb::Config { .. }
         | Verb::HarnessList { .. }
+        | Verb::HarnessShow(_)
         | Verb::HarnessCheck { .. } => {
             unreachable!()
         }
@@ -532,13 +541,15 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             let directories = &core.config().directories;
             if let Some(choice) = &definition
                 && let Some(launch_engine) = core.engine(engine.unwrap_or(defaults.engine))
-                && let Ok(agent) =
-                    crate::harness::Harness::new(directories.harness_roots()).agent(&choice.agent)
+                && let Ok(agent) = core.config().harness(Some(&cwd)).agent(&choice.agent)
             {
                 let mut summary = agent.summary();
                 summary.skills.extend(choice.skills.iter().cloned());
-                let provided =
-                    crate::cli::harness::provided_skills(directories).map_err(Failure::Harness)?;
+                let provided = core
+                    .config()
+                    .harness(Some(&cwd))
+                    .provided_skills()
+                    .map_err(Failure::Harness)?;
                 let request = crate::engine::DefinitionsRequest {
                     agents: std::slice::from_ref(&summary),
                     provided_skills: &provided,
@@ -564,9 +575,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             }
             let id = match core.create_agent(opts) {
                 // A role nobody named on the command line: the error says where it is from.
-                Err(error @ CoreError::Profile(RoleError::UnknownRole { .. }))
-                    if configured_roles =>
-                {
+                Err(CoreError::Harness(error)) if configured_roles && error.is_unknown_role() => {
                     let file = config_file(&invocation.global, core.config());
                     eprintln!(
                         "tx: {error}: the role is from agent.roles in {}",

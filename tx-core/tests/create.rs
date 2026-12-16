@@ -336,7 +336,7 @@ fn failures_before_launch_leave_nothing_behind() {
         .profile(["missing"]);
     assert!(matches!(
         core.create_agent(opts).unwrap_err(),
-        CoreError::Profile(_)
+        CoreError::Harness(_)
     ));
 
     for launch in [

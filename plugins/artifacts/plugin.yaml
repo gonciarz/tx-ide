@@ -33,3 +33,6 @@ verbs:
 resources:
   - keys/artifacts.tmux
   - bin/tmux-artifact-menu
+  - harness/roles/COMMON.d/artifacts.md
+  - harness/skills/tx-artifacts/SKILL.md
+  - harness/skills/tx-diff-review/SKILL.md

@@ -331,7 +331,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
-             \nskills:"
+             \nroles:\nCOMMON\tstand-in role\nREVIEWER\tstand-in role\n\nskills:"
         ),
         "{out}"
     );
@@ -380,7 +380,7 @@ fn what_the_engines_add_is_what_their_programs_report() {
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
              {mine}:5: warning: bundled skill pdf brings in all bundled skills: pdf, and any \
-             others this Claude version ships\nok: 1 agents, 0 skills, 0 MCP servers\n"
+             others this Claude version ships\nok: 1 agents, 0 roles, 0 skills, 0 MCP servers\n"
         )
     );
 

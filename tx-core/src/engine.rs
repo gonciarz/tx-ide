@@ -234,18 +234,7 @@ pub struct Finding {
 }
 
 /// What an engine needs to know of an agent definition: no prompt, the lines of its keys.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSummary {
-    pub name: String,
-    pub path: PathBuf,
-    pub tools: Vec<String>,
-    pub disallowed_tools: Vec<String>,
-    pub skills: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: Vec<String>,
-    /// The 1-based line of the file on which each frontmatter key starts.
-    pub lines: BTreeMap<String, usize>,
-}
+pub use tx_harness::AgentSummary;
 
 /// What `warnings` and `check` look at: the agent definitions, the skills an engine provides,
 /// and a directory the engine may cache what it learns in.

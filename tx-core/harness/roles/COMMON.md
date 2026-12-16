@@ -1,6 +1,6 @@
 ---
 tx:
-  skills: [tx-sessions, tx-artifacts, tx-mockup]
+  skills: [tx-sessions]
 ---
 
 # COMMON — every agent must follow this
@@ -57,15 +57,3 @@ sent it, so you know which file they are looking at. It may be absent: `<from-us
 
 **Sending:** `tx send <name> -- <text>`, targeting an agent name from `tx ls`. Find your own
 name with `tx whoami`. The message is framed as coming from you automatically.
-
-## Artifacts
-
-Durable deliverables — plans, docs, reports, question sets — are **artifacts**: versioned records
-managed by `tx artifact`, never an engine's own built-in artifact or publish tool. Before creating
-or updating one, follow the `tx-artifacts` skill (shipped at
-`$TX_DATA_DIR/harness/skills/tx-artifacts/SKILL.md`). Never write under
-`$TX_DATA_DIR/plugins/artifacts/` by hand — revisions are immutable, and a direct edit desyncs the
-history from disk.
-
-When brainstorming needs a visual — a screen, layout, or animation — use the `tx-mockup` skill
-instead of the superpowers browser companion.

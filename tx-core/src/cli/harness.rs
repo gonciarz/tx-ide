@@ -1,21 +1,21 @@
-//! `tx harness ls` and `tx harness check`: list and validate the harness: the agent, skill and
-//! MCP definitions, and print what the active engines add to them. Both read only the harness
-//! roots and `config.yaml`, never the core's state; an engine that runs as its own program is
-//! asked over the protocol.
+//! `tx harness ls`, `tx harness show`, and `tx harness check`: thin wrappers over
+//! [`tx_harness`] that layer engine-specific notes, warnings, and checks on top. None opens the
+//! core's state; an engine that runs as its own program is asked over the protocol.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Arc;
 
 use crate::engine::{AgentSummary, DefinitionsRequest, Finding};
-use crate::harness::{AgentDefinition, Harness, HarnessError, McpServer, read_agent, read_skill};
+use crate::harness::{AgentDefinition, HarnessError};
 use crate::plugin::external::{ProcessEngine, engine_proxies};
-use crate::profile::Profiles;
-use crate::{Directories, EngineKind, LlmEngine, SkillProvider};
+use crate::{CoreConfig, EngineKind, LlmEngine};
 
 use crate::cli::args::HarnessKind;
 use crate::host::args::Global;
 use crate::host::setup::{Installation, exec_context};
+
+const INVALID: &str = "(invalid: see `tx harness check`)";
 
 /// The engines a core of this installation would have, without opening one: a proxy for the
 /// engine of every active plugin.
@@ -56,18 +56,6 @@ impl Engines {
     }
 }
 
-/// Every skill of the definition roots that an engine provides, by name, from its reference
-/// `SKILL.md`.
-pub fn provided_skills(
-    directories: &Directories,
-) -> Result<BTreeMap<String, SkillProvider>, HarnessError> {
-    Ok(Harness::new(directories.harness_roots())
-        .skill_directories()?
-        .into_iter()
-        .filter_map(|(name, directory)| Some((name, read_skill(&directory).ok()?.provided_by?)))
-        .collect())
-}
-
 /// `<path>:<line>`, or `<path>` for a finding without a line.
 fn place(finding: &Finding) -> String {
     match finding.line {
@@ -76,22 +64,33 @@ fn place(finding: &Finding) -> String {
     }
 }
 
+fn to_list_kind(kind: HarnessKind) -> tx_harness::cli::ListKind {
+    match kind {
+        HarnessKind::Agents => tx_harness::cli::ListKind::Agents,
+        HarnessKind::Roles => tx_harness::cli::ListKind::Roles,
+        HarnessKind::Skills => tx_harness::cli::ListKind::Skills,
+        HarnessKind::Mcp => tx_harness::cli::ListKind::Mcp,
+        HarnessKind::Tools => unreachable!("listed by crate::cli::tools"),
+    }
+}
+
 /// `name<TAB>description` per definition (for a server: its type and URL or command). One kind
 /// prints bare rows; every kind prints each under a `<kind>:` heading, empty kinds included. An
-/// agent or skill that does not read is listed as invalid; a broken `mcp.json` fails the listing.
+/// agent, role or skill that does not read is listed as invalid; a broken `mcp.json` fails the
+/// listing.
 pub fn list(
-    directories: &Directories,
+    config: &CoreConfig,
     kind: Option<HarnessKind>,
     notes: &[String],
     out: &mut dyn Write,
 ) -> Result<(), HarnessError> {
-    let harness = Harness::new(directories.harness_roots());
+    let harness = config.harness(None);
     let kinds = match kind {
         Some(kind) => vec![kind],
         None => HarnessKind::ALL.to_vec(),
     };
     for (index, kind) in kinds.iter().enumerate() {
-        let rows = rows(&harness, *kind)?;
+        let rows = tx_harness::cli::list_rows(&harness, to_list_kind(*kind), INVALID)?;
         if kinds.len() > 1 {
             if index > 0 {
                 writeln!(out).ok();
@@ -110,74 +109,35 @@ pub fn list(
     Ok(())
 }
 
-fn rows(harness: &Harness, kind: HarnessKind) -> Result<Vec<(String, String)>, HarnessError> {
-    Ok(match kind {
-        HarnessKind::Agents => harness
-            .agent_files()?
-            .into_iter()
-            .map(|(name, path)| {
-                let description = read_agent(&path).map(|agent| agent.description);
-                (name, described(description))
-            })
-            .collect(),
-        HarnessKind::Skills => harness
-            .skill_directories()?
-            .into_iter()
-            .map(|(name, directory)| {
-                let description = read_skill(&directory).map(|skill| skill.description);
-                (name, described(description))
-            })
-            .collect(),
-        HarnessKind::Mcp => harness
-            .mcp_servers()?
-            .into_iter()
-            .map(|(name, (server, _))| {
-                let description = match server {
-                    McpServer::Stdio { command, args, .. } => {
-                        format!("stdio {}", [vec![command], args].concat().join(" "))
-                    }
-                    McpServer::Http { url, .. } => format!("http {url}"),
-                };
-                (name, description)
-            })
-            .collect(),
-        HarnessKind::Tools => unreachable!("listed by crate::cli::tools"),
-    })
+/// `tx harness show <name> ...`: thin wrapper over [`tx_harness::cli::write_show`].
+pub fn show(
+    config: &CoreConfig,
+    request: &tx_harness::cli::ShowRequest,
+    out: &mut dyn Write,
+) -> Result<(), HarnessError> {
+    let harness = config.harness(None);
+    tx_harness::cli::write_show(&harness, request, out)
 }
-
-/// The description on one line; a file that does not read is still listed, pointing at `harness check`.
-fn described(description: Result<String, HarnessError>) -> String {
-    match description {
-        Ok(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
-        Err(_) => INVALID.to_owned(),
-    }
-}
-
-const INVALID: &str = "(invalid: see `tx harness check`)";
 
 /// What [`check`] found: whether there were no problems, and what was checked, for the caller to
 /// close with `ok: <summary>` (and more, when it checked more).
 pub struct Checked {
     pub clean: bool,
-    /// `<a> agents, <s> skills, <m> MCP servers`.
+    /// `<a> agents, <r> roles, <s> skills, <m> MCP servers`.
     pub summary: String,
 }
 
 /// Prints `path:line: message` per problem and returns whether there were none, with what was
-/// checked; the caller prints the closing line. Then what the consulted engines say: every
-/// active engine, or only `engine` (which the caller made sure is active). Their notes, as
-/// `# <note>`, and their warnings; with an engine, what it carries on every launch that no flag
-/// removes, its problems (each fails the check) and per agent what it gets that its file does
-/// not say.
+/// checked; the caller prints the closing line. Then what the consulted engines say.
 pub fn check(
-    directories: &Directories,
-    profiles: &Profiles,
+    config: &CoreConfig,
     engines: &Engines,
     engine: Option<EngineKind>,
     names: &[String],
     out: &mut dyn Write,
 ) -> Result<Checked, HarnessError> {
-    let report = Harness::new(directories.harness_roots()).check(names, profiles)?;
+    let harness = config.harness(None);
+    let report = harness.check(names)?;
     for problem in &report.problems {
         writeln!(out, "{problem}").ok();
     }
@@ -191,11 +151,11 @@ pub fn check(
         .iter()
         .map(AgentDefinition::summary)
         .collect();
-    let provided = provided_skills(directories)?;
+    let provided = harness.provided_skills()?;
     let request = DefinitionsRequest {
         agents: &agents,
         provided_skills: &provided,
-        cache: &directories.cache,
+        cache: &config.directories.cache,
     };
     for (_, consulted) in &consulted {
         for note in consulted.notes() {
@@ -211,9 +171,9 @@ pub fn check(
     if let Some((kind, consulted)) = consulted.first()
         && engine.is_some()
     {
-        let checked = consulted
-            .check(&request)
-            .map_err(|error| HarnessError::new(&directories.cache, None, error.to_string()))?;
+        let checked = consulted.check(&request).map_err(|error| {
+            HarnessError::new(&config.directories.cache, None, error.to_string())
+        })?;
         for item in &checked.always_present {
             writeln!(out, "{kind}: always present: {item}").ok();
         }
@@ -229,8 +189,8 @@ pub fn check(
     Ok(Checked {
         clean,
         summary: format!(
-            "{} agents, {} skills, {} MCP servers",
-            report.agents, report.skills, report.servers
+            "{} agents, {} roles, {} skills, {} MCP servers",
+            report.agents, report.roles, report.skills, report.servers
         ),
     })
 }

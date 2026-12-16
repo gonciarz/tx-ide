@@ -3,7 +3,7 @@ name: developer
 description: Writes code with the operator in conversation; the tx worker toolset (subagents, web, questions, the tx skills) on top of the COMMON role.
 roles: [COMMON]
 tools: Agent, AskUserQuestion, Bash, Edit, Read, WebFetch, WebSearch, Write
-skills: [tx-sessions, tx-artifacts, tx-diff-review, tx-code-tours, tx-mockup, tx-agents]
+skills: [tx-sessions, tx-agents]
 ---
 
 # developer
@@ -42,14 +42,6 @@ worktree of the checkout it was given. Branch as `<type>/<short-description>`, n
 main/master, and keep commits atomic.
 
 **Don't open a GitHub PR, and don't merge, unless the user asks.** Both are theirs to call.
-
-When a change is ready for the user to read, follow the `tx-diff-review` skill — a diff artifact
-opened as an nvim diffview view, rather than pasting diffs into chat.
-
-## Code tours
-
-When the user asks for a tour, follow the `tx-code-tours` skill — your reasoning shown on the
-code, not in chat. Don't offer one unprompted.
 
 ## Don't assume — test it
 

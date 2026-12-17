@@ -74,13 +74,14 @@ fn to_list_kind(kind: HarnessKind) -> tx_harness::cli::ListKind {
     }
 }
 
-/// `name<TAB>description` per definition (for a server: its type and URL or command). One kind
-/// prints bare rows; every kind prints each under a `<kind>:` heading, empty kinds included. An
-/// agent, role or skill that does not read is listed as invalid; a broken `mcp.json` fails the
-/// listing.
+/// `name<TAB>description` (plus `<TAB>origin` when `origin` is true) per definition (for a server:
+/// its type and URL or command). One kind prints bare rows; every kind prints each under a
+/// `<kind>:` heading, empty kinds included. An agent, role or skill that does not read is listed
+/// as invalid; a broken `mcp.json` fails the listing.
 pub fn list(
     config: &CoreConfig,
     kind: Option<HarnessKind>,
+    origin: bool,
     notes: &[String],
     out: &mut dyn Write,
 ) -> Result<(), HarnessError> {
@@ -90,15 +91,22 @@ pub fn list(
         None => HarnessKind::ALL.to_vec(),
     };
     for (index, kind) in kinds.iter().enumerate() {
-        let rows = tx_harness::cli::list_rows(&harness, to_list_kind(*kind), INVALID)?;
         if kinds.len() > 1 {
             if index > 0 {
                 writeln!(out).ok();
             }
             writeln!(out, "{}:", kind.as_str()).ok();
         }
-        for (name, description) in rows {
-            writeln!(out, "{name}\t{description}").ok();
+        if origin {
+            let rows = tx_harness::cli::list_rows_with_origin(&harness, to_list_kind(*kind), INVALID)?;
+            for (name, description, source) in rows {
+                writeln!(out, "{name}\t{description}\t{source}").ok();
+            }
+        } else {
+            let rows = tx_harness::cli::list_rows(&harness, to_list_kind(*kind), INVALID)?;
+            for (name, description) in rows {
+                writeln!(out, "{name}\t{description}").ok();
+            }
         }
         if *kind == HarnessKind::Agents {
             for note in notes {

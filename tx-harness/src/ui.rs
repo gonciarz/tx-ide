@@ -1,0 +1,2841 @@
+//! Standalone interactive capability matrix (`tx-harness ui`).
+//!
+//! Renders agents as columns and roles, tools, MCP servers, and skills as rows. Every toggle
+//! writes directly to plain `agents/<name>.md` files (copy-on-write into `writable_root`), and
+//! `e` drops straight into `$EDITOR` for editing prompts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ratatui::Frame;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+use crate::edit::{self, AgentListField};
+use crate::ui_preview::{NvimBridge, render_markdown};
+use crate::{
+    DefinitionChoice, Harness, HarnessError, MCP_FILE, McpServer, ROLES_DIR, ROLE_SUFFIX,
+    SKILLS_DIR, SKILL_FILE, SkillProvider, is_bare_name, read_agent, read_mcp, read_role,
+    read_skill,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(120);
+const MIN_LABEL_WIDTH: usize = 18;
+const MAX_LABEL_WIDTH: usize = 24;
+const AGENT_COL_WIDTH: usize = 12;
+
+/// Default built-in tool catalog shown immediately on startup before any optional `--tools-cmd`
+/// finishes. Any tool referenced by an agent definition or reported by `--tools-cmd` is merged in.
+const DEFAULT_TOOLS: &[(&str, &str)] = &[
+    ("Bash", "Run shell commands"),
+    ("Read", "Read files"),
+    ("Edit", "Edit existing files"),
+    ("Write", "Create or overwrite files"),
+    ("Glob", "Find files by glob pattern"),
+    ("Grep", "Search file contents"),
+    ("Agent", "Spawn subagents"),
+    ("WebFetch", "Fetch web pages"),
+    ("WebSearch", "Search the web"),
+    ("AskUserQuestion", "Ask the operator structured questions"),
+    ("NotebookEdit", "Edit Jupyter notebooks"),
+    ("TodoWrite", "Maintain a task checklist"),
+];
+
+/// Configuration for [`run`].
+#[derive(Clone, Debug)]
+pub struct UiOptions {
+    pub harness: Harness,
+    pub writable_root: PathBuf,
+    /// Optional shell command (e.g. `tx harness ls tools`) run in the background to enrich the
+    /// built-in tool list and MCP server tool listings without blocking startup.
+    pub tools_command: Option<String>,
+    /// Connect to an existing `nvim --listen <sock>` server for live side-panel previews.
+    pub nvim_server: Option<PathBuf>,
+    /// When true and `$TMUX` is set (and `nvim_server` is `None`), automatically open a right-hand
+    /// `nvim` preview pane in the current tmux window and close it on exit.
+    pub nvim_pane: bool,
+    /// Additional arguments passed to the spawned companion `nvim` (e.g. `-c` runtimepath setup).
+    pub nvim_args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AgentColumn {
+    name: String,
+    description: String,
+    path: PathBuf,
+    in_writable: bool,
+    has_lower: bool,
+    roles: Vec<String>,
+    tools: Vec<String>,
+    mcp_servers: Vec<String>,
+    skills: Vec<String>,
+    /// Skill name -> role name that grants it.
+    inherited_skills: BTreeMap<String, String>,
+    parse_error: Option<String>,
+}
+
+impl AgentColumn {
+    fn origin_tag(&self) -> &'static str {
+        if self.in_writable && self.has_lower {
+            "override"
+        } else if self.in_writable {
+            "custom"
+        } else {
+            "default"
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionKind {
+    Roles,
+    Tools,
+    Mcp,
+    Skills,
+}
+
+impl SectionKind {
+    fn title(self) -> &'static str {
+        match self {
+            SectionKind::Roles => "Roles",
+            SectionKind::Tools => "Tools",
+            SectionKind::Mcp => "MCP",
+            SectionKind::Skills => "Skills",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RowItem {
+    section: SectionKind,
+    name: String,
+    description: String,
+    provided_by: Option<SkillProvider>,
+}
+
+#[derive(Clone, Debug)]
+enum MatrixRow {
+    Section {
+        kind: SectionKind,
+        note: Option<String>,
+    },
+    Item(RowItem),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellState {
+    Direct,
+    Inherited,
+    Off,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ToolsDiscovery {
+    builtin_tools: BTreeMap<String, String>,
+    mcp_tools: BTreeMap<String, Vec<(String, String)>>,
+}
+
+#[derive(Clone, Debug)]
+struct Snapshot {
+    agents: Vec<AgentColumn>,
+    roles: Vec<(String, String)>,
+    mcp_servers: Vec<(String, String)>,
+    skills: Vec<(String, String, Option<SkillProvider>)>,
+    /// Extra tools found across agent definitions beyond `DEFAULT_TOOLS`.
+    discovered_tools: BTreeMap<String, String>,
+    mcp_tools: BTreeMap<String, Vec<(String, String)>>,
+    check_summary: Result<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewTarget {
+    Row,
+    Agent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Filter,
+    NewName(String),
+    NewClone { name: String, base: String },
+    ConfirmReset(String),
+    ConfirmDelete(String),
+    Overlay {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+        preview: Option<PreviewTarget>,
+    },
+}
+
+struct StatusMessage {
+    text: String,
+    is_error: bool,
+}
+
+struct App {
+    options: UiOptions,
+    snapshot: Snapshot,
+    rows: Vec<MatrixRow>,
+    selected_row: usize,
+    selected_agent: usize,
+    row_scroll: usize,
+    col_scroll: usize,
+    filter: String,
+    show_all_skills: bool,
+    mode: Mode,
+    status: Option<StatusMessage>,
+    tools_rx: Option<Receiver<ToolsDiscovery>>,
+    preview_target: PreviewTarget,
+    side_preview: bool,
+    side_scroll: usize,
+    last_terminal_width: u16,
+    nvim: Option<NvimBridge>,
+    should_quit: bool,
+}
+
+impl App {
+    fn new(options: UiOptions) -> Result<Self, HarnessError> {
+        let tools_rx = options.tools_command.clone().map(spawn_tools_discovery);
+        let snapshot = load_snapshot(&options.harness, &options.writable_root, None)?;
+        let mut app = Self {
+            options,
+            snapshot,
+            rows: Vec::new(),
+            selected_row: 0,
+            selected_agent: 0,
+            row_scroll: 0,
+            col_scroll: 0,
+            filter: String::new(),
+            show_all_skills: false,
+            mode: Mode::Normal,
+            status: None,
+            tools_rx,
+            preview_target: PreviewTarget::Row,
+            side_preview: true,
+            side_scroll: 0,
+            last_terminal_width: 0,
+            nvim: None,
+            should_quit: false,
+        };
+        app.rebuild_rows(None);
+        app.start_nvim_bridge();
+        Ok(app)
+    }
+
+    fn start_nvim_bridge(&mut self) {
+        if self.options.nvim_server.is_none() && !self.options.nvim_pane {
+            return;
+        }
+        let initial_path = self.resolve_direct_preview_path(self.preview_target);
+        match NvimBridge::start(
+            self.options.nvim_server.clone(),
+            self.options.nvim_pane,
+            &self.options.nvim_args,
+            initial_path.as_deref(),
+        ) {
+            Ok(Some(bridge)) => {
+                self.nvim = Some(bridge);
+                self.sync_nvim_preview(true);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.set_status(format!("nvim preview unavailable: {error}"), true);
+            }
+        }
+    }
+
+    /// Direct on-disk file path when the focused target already has a clean markdown file (used
+    /// for initial `nvim` startup before `preview_dir` exists).
+    fn resolve_direct_preview_path(&self, target: PreviewTarget) -> Option<PathBuf> {
+        match target {
+            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Row => {
+                let item = self.focused_item()?;
+                match item.section {
+                    SectionKind::Skills => self
+                        .options
+                        .harness
+                        .skill_directories()
+                        .ok()?
+                        .get(&item.name)
+                        .map(|dir| dir.join(SKILL_FILE)),
+                    SectionKind::Roles => {
+                        let role = self.options.harness.role(&item.name).ok()?;
+                        if role.fragment_paths.is_empty() && role.local_paths.is_empty() {
+                            Some(role.path)
+                        } else {
+                            None
+                        }
+                    }
+                    SectionKind::Mcp | SectionKind::Tools => None,
+                }
+            }
+        }
+    }
+
+    /// Updates the companion Neovim preview buffer (if connected) to match the current cursor and
+    /// `preview_target`.
+    fn sync_nvim_preview(&mut self, force: bool) {
+        if self.nvim.is_none() {
+            return;
+        }
+        let target = self.preview_target;
+        let path = match target {
+            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Row => {
+                let Some(item) = self.focused_item().cloned() else {
+                    return;
+                };
+                match item.section {
+                    SectionKind::Skills => self
+                        .options
+                        .harness
+                        .skill_directories()
+                        .ok()
+                        .and_then(|dirs| dirs.get(&item.name).map(|dir| dir.join(SKILL_FILE))),
+                    SectionKind::Roles => match self.options.harness.role(&item.name) {
+                        Ok(role) if role.fragment_paths.is_empty() && role.local_paths.is_empty() => {
+                            Some(role.path)
+                        }
+                        _ => {
+                            let (_, markdown) = self.build_row_markdown();
+                            self.nvim.as_ref().and_then(|bridge| {
+                                bridge.write_preview_file(&format!("role-{}.md", item.name), &markdown)
+                            })
+                        }
+                    },
+                    SectionKind::Mcp => {
+                        let (_, markdown) = self.build_row_markdown();
+                        self.nvim.as_ref().and_then(|bridge| {
+                            bridge.write_preview_file(&format!("mcp-{}.md", item.name), &markdown)
+                        })
+                    }
+                    SectionKind::Tools => {
+                        let (_, markdown) = self.build_row_markdown();
+                        self.nvim.as_ref().and_then(|bridge| {
+                            bridge.write_preview_file(&format!("tool-{}.md", item.name), &markdown)
+                        })
+                    }
+                }
+            }
+        };
+        if let (Some(bridge), Some(path)) = (self.nvim.as_mut(), path) {
+            bridge.show_file(&path, force);
+        }
+    }
+
+    /// Builds `(title, markdown_text)` for the currently focused row (Skill / Role / MCP / Tool).
+    fn build_row_markdown(&self) -> (String, String) {
+        let Some(item) = self.focused_item() else {
+            return self.build_agent_markdown();
+        };
+        let mut out = String::new();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role(&item.name) {
+                Ok(role) => {
+                    out.push_str(&format!("# Role: {}\n\n", item.name));
+                    out.push_str(&format!("- **Source:** `{}`\n", role.path.display()));
+                    if !role.fragment_paths.is_empty() {
+                        let fragments: Vec<String> = role
+                            .fragment_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Drop-in fragments:** {}\n", fragments.join(", ")));
+                    }
+                    if !role.local_paths.is_empty() {
+                        let locals: Vec<String> = role
+                            .local_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Local extensions:** {}\n", locals.join(", ")));
+                    }
+                    out.push_str(&format!(
+                        "- **Granted skills:** {}\n",
+                        if role.skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            role.skills.join(", ")
+                        }
+                    ));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    out.push_str(&format!(
+                        "- **Used by:** {}\n\n---\n\n",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    out.push_str(&role.body);
+                }
+                Err(error) => out.push_str(&format!("# Role: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Skills => match self.options.harness.skill(&item.name) {
+                Ok(skill) => {
+                    let skill_file = skill.directory.join(SKILL_FILE);
+                    match fs::read_to_string(&skill_file) {
+                        Ok(raw) => out.push_str(&raw),
+                        Err(error) => {
+                            out.push_str(&format!("# Skill: {}\n\nRead error: {error}\n", item.name))
+                        }
+                    }
+                }
+                Err(error) => out.push_str(&format!("# Skill: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Mcp => match self.options.harness.mcp_servers() {
+                Ok(servers) => match servers.get(&item.name) {
+                    Some((server, path)) => {
+                        out.push_str(&format!("# MCP Server: {}\n\n", item.name));
+                        out.push_str(&format!("- **Source:** `{}`\n", path.display()));
+                        match server {
+                            McpServer::Http { url, headers } => {
+                                out.push_str("- **Transport:** `http`\n");
+                                out.push_str(&format!("- **URL:** `{url}`\n"));
+                                if !headers.is_empty() {
+                                    let keys: Vec<&str> =
+                                        headers.keys().map(String::as_str).collect();
+                                    out.push_str(&format!("- **Headers:** {}\n", keys.join(", ")));
+                                }
+                            }
+                            McpServer::Stdio { command, args, env } => {
+                                out.push_str("- **Transport:** `stdio`\n");
+                                out.push_str(&format!("- **Command:** `{command}`\n"));
+                                if !args.is_empty() {
+                                    out.push_str(&format!("- **Args:** `{}`\n", args.join(" ")));
+                                }
+                                if !env.is_empty() {
+                                    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                                    out.push_str(&format!("- **Env:** {}\n", keys.join(", ")));
+                                }
+                            }
+                        }
+                        let used_by: Vec<&str> = self
+                            .snapshot
+                            .agents
+                            .iter()
+                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .map(|agent| agent.name.as_str())
+                            .collect();
+                        out.push_str(&format!(
+                            "- **Used by:** {}\n\n## Tools\n\n",
+                            if used_by.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                used_by.join(", ")
+                            }
+                        ));
+                        match self.snapshot.mcp_tools.get(&item.name) {
+                            Some(tools) if !tools.is_empty() => {
+                                for (tool, description) in tools {
+                                    if description.is_empty() {
+                                        out.push_str(&format!("- `{tool}`\n"));
+                                    } else {
+                                        out.push_str(&format!("- `{tool}` — {description}\n"));
+                                    }
+                                }
+                            }
+                            _ if self.tools_rx.is_some() => {
+                                out.push_str("Discovering MCP tools in background…\n");
+                            }
+                            _ => {
+                                out.push_str("(no live tool listing available)\n");
+                            }
+                        }
+                        out.push_str("\n## mcp.json\n\n```json\n");
+                        if let Ok(raw) = fs::read_to_string(path) {
+                            out.push_str(&raw);
+                            if !raw.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
+                        out.push_str("```\n");
+                    }
+                    None => out.push_str(&format!("# MCP Server: {}\n\nNot found.\n", item.name)),
+                },
+                Err(error) => out.push_str(&format!("# MCP Server: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Tools => {
+                out.push_str(&format!("# Built-in Tool: {}\n\n", item.name));
+                out.push_str(&format!("{}\n\n", item.description));
+                let used_by: Vec<&str> = self
+                    .snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                    .map(|agent| agent.name.as_str())
+                    .collect();
+                out.push_str(&format!(
+                    "- **Kind:** Engine built-in tool (defined by Claude/Codex)\n- **Enabled on:** {}\n",
+                    if used_by.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        used_by.join(", ")
+                    }
+                ));
+            }
+        }
+        (format!("{}: {}", item.section.title(), item.name), out)
+    }
+
+    /// Builds `(title, markdown_text)` for the currently focused agent.
+    fn build_agent_markdown(&self) -> (String, String) {
+        let Some(agent) = self.focused_agent() else {
+            return ("Agent".to_owned(), "No agent selected.\n".to_owned());
+        };
+        let mut out = String::new();
+        if let Some(error) = &agent.parse_error {
+            out.push_str(&format!("# Agent: {}\n\nError: {error}\n", agent.name));
+        } else {
+            match fs::read_to_string(&agent.path) {
+                Ok(raw) => out.push_str(&raw),
+                Err(error) => {
+                    out.push_str(&format!("# Agent: {}\n\nRead error: {error}\n", agent.name))
+                }
+            }
+        }
+        (format!("Agent: {} ({})", agent.name, agent.origin_tag()), out)
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            is_error,
+        });
+    }
+
+    fn reload(&mut self, focus_agent: Option<&str>) {
+        let previous_agent = focus_agent
+            .map(str::to_owned)
+            .or_else(|| self.focused_agent().map(|agent| agent.name.clone()));
+        let previous_item = self
+            .focused_item()
+            .map(|item| (item.section, item.name.clone()));
+        let existing_discovery = ToolsDiscovery {
+            builtin_tools: self.snapshot.discovered_tools.clone(),
+            mcp_tools: self.snapshot.mcp_tools.clone(),
+        };
+        match load_snapshot(
+            &self.options.harness,
+            &self.options.writable_root,
+            Some(&existing_discovery),
+        ) {
+            Ok(snapshot) => {
+                self.snapshot = snapshot;
+                if let Some(name) = previous_agent
+                    && let Some(index) = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .position(|agent| agent.name == name)
+                {
+                    self.selected_agent = index;
+                } else if !self.snapshot.agents.is_empty()
+                    && self.selected_agent >= self.snapshot.agents.len()
+                {
+                    self.selected_agent = self.snapshot.agents.len() - 1;
+                } else if self.snapshot.agents.is_empty() {
+                    self.selected_agent = 0;
+                }
+                self.rebuild_rows(previous_item.as_ref().map(|(section, name)| (*section, name.as_str())));
+                self.side_scroll = 0;
+                self.sync_nvim_preview(true);
+            }
+            Err(error) => self.set_status(error.to_string(), true),
+        }
+    }
+
+    fn poll_tools_discovery(&mut self) {
+        let Some(receiver) = &self.tools_rx else {
+            return;
+        };
+        if let Ok(discovery) = receiver.try_recv() {
+            self.tools_rx = None;
+            let previous_item = self
+                .focused_item()
+                .map(|item| (item.section, item.name.clone()));
+            for (name, description) in discovery.builtin_tools {
+                self.snapshot.discovered_tools.insert(name, description);
+            }
+            self.snapshot.mcp_tools = discovery.mcp_tools;
+            self.rebuild_rows(
+                previous_item
+                    .as_ref()
+                    .map(|(section, name)| (*section, name.as_str())),
+            );
+            self.sync_nvim_preview(true);
+        }
+    }
+
+    fn rebuild_rows(&mut self, keep_selection: Option<(SectionKind, &str)>) {
+        let filter_lower = self.filter.trim().to_ascii_lowercase();
+        let filtering = !filter_lower.is_empty();
+        let matches_filter = |name: &str, description: &str| -> bool {
+            if !filtering {
+                return true;
+            }
+            name.to_ascii_lowercase().contains(&filter_lower)
+                || description.to_ascii_lowercase().contains(&filter_lower)
+        };
+
+        let mut rows = Vec::new();
+
+        // Roles
+        let roles: Vec<RowItem> = self
+            .snapshot
+            .roles
+            .iter()
+            .filter(|(name, description)| matches_filter(name, description))
+            .map(|(name, description)| RowItem {
+                section: SectionKind::Roles,
+                name: name.clone(),
+                description: description.clone(),
+                provided_by: None,
+            })
+            .collect();
+        if !roles.is_empty() {
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Roles,
+                note: None,
+            });
+            rows.extend(roles.into_iter().map(MatrixRow::Item));
+        }
+
+        // Tools
+        let tools: Vec<RowItem> = self
+            .snapshot
+            .discovered_tools
+            .iter()
+            .filter(|(name, description)| matches_filter(name, description))
+            .map(|(name, description)| RowItem {
+                section: SectionKind::Tools,
+                name: name.clone(),
+                description: description.clone(),
+                provided_by: None,
+            })
+            .collect();
+        if !tools.is_empty() {
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Tools,
+                note: None,
+            });
+            rows.extend(tools.into_iter().map(MatrixRow::Item));
+        }
+
+        // MCP servers
+        let mcps: Vec<RowItem> = self
+            .snapshot
+            .mcp_servers
+            .iter()
+            .filter(|(name, description)| matches_filter(name, description))
+            .map(|(name, description)| RowItem {
+                section: SectionKind::Mcp,
+                name: name.clone(),
+                description: description.clone(),
+                provided_by: None,
+            })
+            .collect();
+        if !mcps.is_empty() {
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Mcp,
+                note: None,
+            });
+            rows.extend(mcps.into_iter().map(MatrixRow::Item));
+        }
+
+        // Skills (hide unused engine-provided reference stubs unless `show_all_skills` or filtering)
+        let used_skills: BTreeSet<&str> = self
+            .snapshot
+            .agents
+            .iter()
+            .flat_map(|agent| {
+                agent
+                    .skills
+                    .iter()
+                    .map(String::as_str)
+                    .chain(agent.inherited_skills.keys().map(String::as_str))
+            })
+            .collect();
+        let total_skills = self.snapshot.skills.len();
+        let skills: Vec<RowItem> = self
+            .snapshot
+            .skills
+            .iter()
+            .filter(|(name, description, provided_by)| {
+                let visible_by_default =
+                    provided_by.is_none() || used_skills.contains(name.as_str());
+                (self.show_all_skills || filtering || visible_by_default)
+                    && matches_filter(name, description)
+            })
+            .map(|(name, description, provided_by)| RowItem {
+                section: SectionKind::Skills,
+                name: name.clone(),
+                description: description.clone(),
+                provided_by: *provided_by,
+            })
+            .collect();
+        if !skills.is_empty() {
+            let note = if !filtering && !self.show_all_skills && skills.len() < total_skills {
+                Some(format!(
+                    "{} of {} · press a for all",
+                    skills.len(),
+                    total_skills
+                ))
+            } else {
+                Some(format!("{total_skills}"))
+            };
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Skills,
+                note,
+            });
+            rows.extend(skills.into_iter().map(MatrixRow::Item));
+        }
+
+        self.rows = rows;
+
+        if let Some((target_section, target_name)) = keep_selection
+            && let Some(index) = self.rows.iter().position(|row| match row {
+                MatrixRow::Item(item) => item.section == target_section && item.name == target_name,
+                MatrixRow::Section { .. } => false,
+            })
+        {
+            self.selected_row = index;
+            return;
+        }
+        self.selected_row = self.first_item_row().unwrap_or(0);
+    }
+
+    fn first_item_row(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row, MatrixRow::Item(_)))
+    }
+
+    fn last_item_row(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .rposition(|row| matches!(row, MatrixRow::Item(_)))
+    }
+
+    fn focused_item(&self) -> Option<&RowItem> {
+        match self.rows.get(self.selected_row)? {
+            MatrixRow::Item(item) => Some(item),
+            MatrixRow::Section { .. } => None,
+        }
+    }
+
+    fn focused_agent(&self) -> Option<&AgentColumn> {
+        self.snapshot.agents.get(self.selected_agent)
+    }
+
+    fn cell_state(&self, agent: &AgentColumn, item: &RowItem) -> CellState {
+        match item.section {
+            SectionKind::Roles => {
+                if agent.roles.iter().any(|name| name == &item.name) {
+                    CellState::Direct
+                } else {
+                    CellState::Off
+                }
+            }
+            SectionKind::Tools => {
+                if agent.tools.iter().any(|name| name == &item.name) {
+                    CellState::Direct
+                } else {
+                    CellState::Off
+                }
+            }
+            SectionKind::Mcp => {
+                if agent.mcp_servers.iter().any(|name| name == &item.name) {
+                    CellState::Direct
+                } else {
+                    CellState::Off
+                }
+            }
+            SectionKind::Skills => {
+                if agent.skills.iter().any(|name| name == &item.name) {
+                    CellState::Direct
+                } else if agent.inherited_skills.contains_key(&item.name) {
+                    CellState::Inherited
+                } else {
+                    CellState::Off
+                }
+            }
+        }
+    }
+
+    fn move_row(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut cursor = self.selected_row as isize;
+        let step = if delta >= 0 { 1 } else { -1 };
+        let mut remaining = delta.abs();
+        while remaining > 0 {
+            let next = cursor + step;
+            if next < 0 || next >= self.rows.len() as isize {
+                break;
+            }
+            cursor = next;
+            if matches!(self.rows[cursor as usize], MatrixRow::Item(_)) {
+                self.selected_row = cursor as usize;
+                remaining -= 1;
+            }
+        }
+    }
+
+    fn move_section(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let section_starts: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                MatrixRow::Section { .. } => self
+                    .rows
+                    .get(index + 1)
+                    .filter(|next| matches!(next, MatrixRow::Item(_)))
+                    .map(|_| index + 1),
+                MatrixRow::Item(_) => None,
+            })
+            .collect();
+        if section_starts.is_empty() {
+            return;
+        }
+        let current_section = section_starts
+            .iter()
+            .rposition(|&start| start <= self.selected_row)
+            .unwrap_or(0);
+        let len = section_starts.len() as isize;
+        let next = ((current_section as isize + delta).rem_euclid(len)) as usize;
+        self.selected_row = section_starts[next];
+    }
+
+    fn move_agent(&mut self, delta: isize) {
+        if self.snapshot.agents.is_empty() {
+            return;
+        }
+        let last = self.snapshot.agents.len().saturating_sub(1) as isize;
+        let next = (self.selected_agent as isize + delta).clamp(0, last) as usize;
+        self.selected_agent = next;
+    }
+
+    fn toggle_focused_cell(&mut self) {
+        let Some(agent) = self.focused_agent().cloned() else {
+            return;
+        };
+        let Some(item) = self.focused_item().cloned() else {
+            return;
+        };
+        if let Some(error) = &agent.parse_error {
+            self.set_status(
+                format!("cannot toggle {}: file has error ({error}) — press e to fix", agent.name),
+                true,
+            );
+            return;
+        }
+
+        if item.section == SectionKind::Skills
+            && !agent.skills.iter().any(|name| name == &item.name)
+            && let Some(role) = agent.inherited_skills.get(&item.name)
+        {
+            self.set_status(
+                format!(
+                    "{} is inherited from role {role} — toggle {role} above to change it",
+                    item.name
+                ),
+                false,
+            );
+            return;
+        }
+
+        let (field, mut values) = match item.section {
+            SectionKind::Roles => (AgentListField::Roles, agent.roles.clone()),
+            SectionKind::Tools => (AgentListField::Tools, agent.tools.clone()),
+            SectionKind::Mcp => (AgentListField::McpServers, agent.mcp_servers.clone()),
+            SectionKind::Skills => (AgentListField::Skills, agent.skills.clone()),
+        };
+
+        let enabled;
+        if let Some(position) = values.iter().position(|name| name == &item.name) {
+            values.remove(position);
+            enabled = false;
+        } else {
+            values.push(item.name.clone());
+            enabled = true;
+        }
+
+        match edit::set_agent_list(
+            &self.options.harness,
+            &self.options.writable_root,
+            &agent.name,
+            field,
+            &values,
+        ) {
+            Ok(written) => {
+                let action = if enabled { "enabled" } else { "disabled" };
+                self.reload(Some(&agent.name));
+                self.set_status(
+                    format!(
+                        "{action} {} on {} → {}",
+                        item.name,
+                        agent.name,
+                        compact_path(&written)
+                    ),
+                    false,
+                );
+            }
+            Err(error) => self.set_status(error.to_string(), true),
+        }
+    }
+
+    fn open_preview(&mut self, target: PreviewTarget) {
+        match target {
+            PreviewTarget::Row => self.open_row_preview(),
+            PreviewTarget::Agent => self.open_agent_preview(),
+        }
+    }
+
+    fn open_row_preview(&mut self) {
+        let Some(item) = self.focused_item().cloned() else {
+            self.open_agent_preview();
+            return;
+        };
+        let mut lines = Vec::new();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role(&item.name) {
+                Ok(role) => {
+                    lines.push(format!("source:     {}", role.path.display()));
+                    if !role.fragment_paths.is_empty() {
+                        let fragments: Vec<String> = role
+                            .fragment_paths
+                            .iter()
+                            .map(|path| compact_path(path))
+                            .collect();
+                        lines.push(format!("fragments:  {}", fragments.join(", ")));
+                    }
+                    if !role.local_paths.is_empty() {
+                        let locals: Vec<String> = role
+                            .local_paths
+                            .iter()
+                            .map(|path| compact_path(path))
+                            .collect();
+                        lines.push(format!("local:      {}", locals.join(", ")));
+                    }
+                    lines.push(format!(
+                        "skills:     {}",
+                        if role.skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            role.skills.join(", ")
+                        }
+                    ));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    lines.push(format!(
+                        "used by:    {}",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push("── role content ────────────────────────────────────────────".to_owned());
+                    lines.extend(role.body.lines().map(str::to_owned));
+                }
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Skills => match self.options.harness.skill(&item.name) {
+                Ok(skill) => {
+                    let skill_file = skill.directory.join(SKILL_FILE);
+                    lines.push(format!("source:     {}", skill_file.display()));
+                    lines.push(format!("desc:       {}", skill.description));
+                    if let Some(provider) = skill.provided_by {
+                        lines.push(format!("provider:   {} (engine reference stub)", provider.as_str()));
+                    }
+                    if let Ok(entries) = fs::read_dir(&skill.directory) {
+                        let mut siblings: Vec<String> = entries
+                            .flatten()
+                            .filter_map(|entry| {
+                                let file_name = entry.file_name().to_string_lossy().into_owned();
+                                (file_name != SKILL_FILE).then_some(file_name)
+                            })
+                            .collect();
+                        siblings.sort();
+                        if !siblings.is_empty() {
+                            lines.push(format!("files:      {}", siblings.join(", ")));
+                        }
+                    }
+                    let used_by: Vec<String> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter_map(|agent| {
+                            if agent.skills.iter().any(|name| name == &item.name) {
+                                Some(agent.name.clone())
+                            } else {
+                                agent
+                                    .inherited_skills
+                                    .get(&item.name)
+                                    .map(|role| format!("{} (via {role})", agent.name))
+                            }
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "used by:    {}",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push("── SKILL.md ────────────────────────────────────────────────".to_owned());
+                    match fs::read_to_string(&skill_file) {
+                        Ok(raw) => lines.extend(raw.lines().map(str::to_owned)),
+                        Err(error) => lines.push(format!("read error: {error}")),
+                    }
+                }
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Mcp => match self.options.harness.mcp_servers() {
+                Ok(servers) => match servers.get(&item.name) {
+                    Some((server, path)) => {
+                        lines.push(format!("source:     {}", path.display()));
+                        match server {
+                            McpServer::Http { url, headers } => {
+                                lines.push("transport:  http".to_owned());
+                                lines.push(format!("url:        {url}"));
+                                if !headers.is_empty() {
+                                    let keys: Vec<&str> =
+                                        headers.keys().map(String::as_str).collect();
+                                    lines.push(format!("headers:    {}", keys.join(", ")));
+                                }
+                            }
+                            McpServer::Stdio { command, args, env } => {
+                                lines.push("transport:  stdio".to_owned());
+                                lines.push(format!("command:    {command}"));
+                                if !args.is_empty() {
+                                    lines.push(format!("args:       {}", args.join(" ")));
+                                }
+                                if !env.is_empty() {
+                                    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                                    lines.push(format!("env:        {}", keys.join(", ")));
+                                }
+                            }
+                        }
+                        let used_by: Vec<&str> = self
+                            .snapshot
+                            .agents
+                            .iter()
+                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .map(|agent| agent.name.as_str())
+                            .collect();
+                        lines.push(format!(
+                            "used by:    {}",
+                            if used_by.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                used_by.join(", ")
+                            }
+                        ));
+                        lines.push(String::new());
+                        lines.push("── server tools ────────────────────────────────────────────".to_owned());
+                        match self.snapshot.mcp_tools.get(&item.name) {
+                            Some(tools) if !tools.is_empty() => {
+                                for (tool, description) in tools {
+                                    if description.is_empty() {
+                                        lines.push(format!("  {tool}"));
+                                    } else {
+                                        lines.push(format!("  {tool} — {description}"));
+                                    }
+                                }
+                            }
+                            _ if self.tools_rx.is_some() => {
+                                lines.push("  (discovering MCP tools in background…)".to_owned());
+                            }
+                            _ => {
+                                lines.push("  (no live tool listing available)".to_owned());
+                            }
+                        }
+                        lines.push(String::new());
+                        lines.push("── mcp.json ────────────────────────────────────────────────".to_owned());
+                        match fs::read_to_string(path) {
+                            Ok(raw) => lines.extend(raw.lines().map(str::to_owned)),
+                            Err(error) => lines.push(format!("read error: {error}")),
+                        }
+                    }
+                    None => lines.push(format!("MCP server {:?} not found", item.name)),
+                },
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Tools => {
+                lines.push(format!("tool:       {}", item.name));
+                lines.push("kind:       Engine built-in tool (defined by Claude/Codex)".to_owned());
+                lines.push(format!("desc:       {}", item.description));
+                let used_by: Vec<&str> = self
+                    .snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                    .map(|agent| agent.name.as_str())
+                    .collect();
+                lines.push(format!(
+                    "enabled on: {}",
+                    if used_by.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        used_by.join(", ")
+                    }
+                ));
+                lines.push(String::new());
+                lines.push(
+                    "Tip: press Esc and Space to toggle this tool on any agent, or Tab to preview the focused agent."
+                        .to_owned(),
+                );
+            }
+        }
+        let agent_hint = self
+            .focused_agent()
+            .map(|agent| format!("Tab: {} · ", agent.name))
+            .unwrap_or_default();
+        let edit_hint = if item.section == SectionKind::Tools {
+            ""
+        } else {
+            "e: edit · "
+        };
+        self.mode = Mode::Overlay {
+            title: format!(
+                "{}: {}  ({agent_hint}{edit_hint}↑↓ scroll · Esc close)",
+                item.section.title(),
+                item.name
+            ),
+            lines,
+            scroll: 0,
+            preview: Some(PreviewTarget::Row),
+        };
+    }
+
+    fn open_agent_preview(&mut self) {
+        let Some(agent) = self.focused_agent().cloned() else {
+            return;
+        };
+        let mut lines = Vec::new();
+        lines.push(format!("source:  {} ({})", agent.path.display(), agent.origin_tag()));
+        lines.push(format!("desc:    {}", agent.description));
+        lines.push(String::new());
+        if let Some(error) = &agent.parse_error {
+            lines.push(format!("ERROR: {error}"));
+        } else {
+            let choice = DefinitionChoice::new(&agent.name);
+            match self.options.harness.resolve_agent(&choice, &[]) {
+                Ok(resolved) => {
+                    lines.push(format!(
+                        "roles:   {}",
+                        if agent.roles.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            agent.roles.join(", ")
+                        }
+                    ));
+                    lines.push(format!(
+                        "tools:   {}",
+                        resolved
+                            .tools
+                            .as_deref()
+                            .map(|tools| {
+                                if tools.is_empty() {
+                                    "(none)".to_owned()
+                                } else {
+                                    tools.join(", ")
+                                }
+                            })
+                            .unwrap_or_else(|| "(all)".to_owned())
+                    ));
+                    let mut all_skills: Vec<String> = resolved
+                        .skill_dirs
+                        .iter()
+                        .filter_map(|dir| dir.file_name().map(|name| name.to_string_lossy().into_owned()))
+                        .collect();
+                    for (name, provider) in &resolved.provided_skills {
+                        all_skills.push(format!("{name} ({})", provider.as_str()));
+                    }
+                    lines.push(format!(
+                        "skills:  {}",
+                        if all_skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            all_skills.join(", ")
+                        }
+                    ));
+                    let mcp_names: Vec<&str> =
+                        resolved.mcp_servers.keys().map(String::as_str).collect();
+                    lines.push(format!(
+                        "mcp:     {}",
+                        if mcp_names.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            mcp_names.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push("── resolved prompt ─────────────────────────────────────────".to_owned());
+                    lines.extend(resolved.text.lines().map(str::to_owned));
+                }
+                Err(error) => {
+                    lines.push(format!("resolve error: {error}"));
+                }
+            }
+        }
+        let row_hint = self
+            .focused_item()
+            .map(|item| format!("Tab: {} · ", item.name))
+            .unwrap_or_default();
+        self.mode = Mode::Overlay {
+            title: format!("Agent: {}  ({row_hint}e: edit · ↑↓ scroll · Esc close)", agent.name),
+            lines,
+            scroll: 0,
+            preview: Some(PreviewTarget::Agent),
+        };
+    }
+
+    fn edit_action_for_focused_row(&mut self) -> Option<EditAction> {
+        let item = self.focused_item()?.clone();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role_files() {
+                Ok(files) => match files.get(&item.name) {
+                    Some(path) => Some(EditAction::Role {
+                        name: item.name,
+                        source_path: path.clone(),
+                    }),
+                    None => {
+                        self.set_status(format!("role {:?} file not found", item.name), true);
+                        None
+                    }
+                },
+                Err(error) => {
+                    self.set_status(error.to_string(), true);
+                    None
+                }
+            },
+            SectionKind::Skills => match self.options.harness.skill_directories() {
+                Ok(directories) => match directories.get(&item.name) {
+                    Some(directory) => Some(EditAction::Skill {
+                        name: item.name,
+                        source_dir: directory.clone(),
+                    }),
+                    None => {
+                        self.set_status(format!("skill {:?} directory not found", item.name), true);
+                        None
+                    }
+                },
+                Err(error) => {
+                    self.set_status(error.to_string(), true);
+                    None
+                }
+            },
+            SectionKind::Mcp => {
+                let writable_mcp = self.options.writable_root.join(MCP_FILE);
+                let source_path = if writable_mcp.is_file() {
+                    writable_mcp
+                } else {
+                    match self.options.harness.mcp_servers() {
+                        Ok(servers) => match servers.get(&item.name) {
+                            Some((_, path)) => path.clone(),
+                            None => writable_mcp,
+                        },
+                        Err(error) => {
+                            self.set_status(error.to_string(), true);
+                            return None;
+                        }
+                    }
+                };
+                Some(EditAction::Mcp {
+                    name: item.name,
+                    source_path,
+                })
+            }
+            SectionKind::Tools => {
+                let agent_hint = self
+                    .focused_agent()
+                    .map(|agent| format!(" or e to edit {}", agent.name))
+                    .unwrap_or_default();
+                self.set_status(
+                    format!(
+                        "{} is a built-in engine tool — press Space to toggle{agent_hint}",
+                        item.name
+                    ),
+                    false,
+                );
+                None
+            }
+        }
+    }
+
+    fn run_check_overlay(&mut self) {
+        self.reload(None);
+        match &self.snapshot.check_summary {
+            Ok(summary) => self.set_status(format!("✓ {summary}"), false),
+            Err(problems) => {
+                self.mode = Mode::Overlay {
+                    title: format!("Check errors ({}) · Esc close", problems.len()),
+                    lines: problems.clone(),
+                    scroll: 0,
+                    preview: None,
+                };
+            }
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Option<EditAction> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return None;
+        }
+
+        match &mut self.mode {
+            Mode::Overlay {
+                scroll,
+                lines,
+                preview,
+                ..
+            } => {
+                let max_scroll = lines.len().saturating_sub(1);
+                let preview_kind = *preview;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') | KeyCode::Char('V') => {
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if let Some(current) = preview_kind {
+                            let next = match current {
+                                PreviewTarget::Row => PreviewTarget::Agent,
+                                PreviewTarget::Agent => PreviewTarget::Row,
+                            };
+                            self.open_preview(next);
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(current) = preview_kind {
+                            self.mode = Mode::Normal;
+                            return match current {
+                                PreviewTarget::Row => self.edit_action_for_focused_row(),
+                                PreviewTarget::Agent => self.focused_agent().map(|agent| {
+                                    EditAction::Agent {
+                                        name: agent.name.clone(),
+                                        source_path: agent.path.clone(),
+                                    }
+                                }),
+                            };
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = (*scroll + 1).min(max_scroll);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        *scroll = (*scroll + 15).min(max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(15);
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::End | KeyCode::Char('G') => *scroll = max_scroll,
+                    _ => {}
+                }
+                return None;
+            }
+            Mode::Filter => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.filter.clear();
+                        self.mode = Mode::Normal;
+                        self.rebuild_rows(None);
+                    }
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Up => self.move_row(-1),
+                    KeyCode::Down => self.move_row(1),
+                    KeyCode::Left => self.move_agent(-1),
+                    KeyCode::Right => self.move_agent(1),
+                    KeyCode::Backspace => {
+                        self.filter.pop();
+                        self.rebuild_rows(None);
+                    }
+                    KeyCode::Char(character) => {
+                        self.filter.push(character);
+                        self.rebuild_rows(None);
+                    }
+                    _ => {}
+                }
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+                return None;
+            }
+            Mode::NewName(buffer) => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                    }
+                    KeyCode::Backspace => {
+                        buffer.pop();
+                    }
+                    KeyCode::Enter => {
+                        let name = buffer.trim().to_owned();
+                        if !is_bare_name(&name) {
+                            self.set_status(
+                                format!("invalid agent name {name:?} (use letters, digits, -, _)"),
+                                true,
+                            );
+                            return None;
+                        }
+                        if let Some(base) = self.focused_agent().map(|agent| agent.name.clone()) {
+                            self.mode = Mode::NewClone { name, base };
+                        } else {
+                            self.mode = Mode::Normal;
+                            self.finish_create_agent(&name, None);
+                        }
+                    }
+                    KeyCode::Char(character)
+                        if character.is_ascii_alphanumeric()
+                            || character == '-'
+                            || character == '_' =>
+                    {
+                        buffer.push(character);
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            Mode::NewClone { name, base } => {
+                let name = name.clone();
+                let base = base.clone();
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.mode = Mode::Normal;
+                        self.finish_create_agent(&name, Some(&base));
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        self.finish_create_agent(&name, None);
+                    }
+                    KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            Mode::ConfirmReset(name) => {
+                let name = name.clone();
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.mode = Mode::Normal;
+                        match edit::reset_agent(
+                            &self.options.harness,
+                            &self.options.writable_root,
+                            &name,
+                        ) {
+                            Ok(()) => {
+                                self.reload(Some(&name));
+                                self.set_status(format!("reset {name} to default"), false);
+                            }
+                            Err(error) => self.set_status(error.to_string(), true),
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            Mode::ConfirmDelete(name) => {
+                let name = name.clone();
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        self.mode = Mode::Normal;
+                        match edit::delete_agent(&self.options.writable_root, &name) {
+                            Ok(()) => {
+                                self.reload(None);
+                                self.set_status(format!("deleted {name}"), false);
+                            }
+                            Err(error) => self.set_status(error.to_string(), true),
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.mode = Mode::Normal;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            Mode::Normal => {}
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
+                    self.filter.clear();
+                    self.rebuild_rows(None);
+                    self.set_status("cleared filter", false);
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_row(-1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_row(1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.move_agent(-1);
+                if self.preview_target == PreviewTarget::Agent {
+                    self.side_scroll = 0;
+                }
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.move_agent(1);
+                if self.preview_target == PreviewTarget::Agent {
+                    self.side_scroll = 0;
+                }
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Tab => {
+                self.move_section(1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::BackTab => {
+                self.move_section(-1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::PageUp => {
+                self.move_row(-10);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::PageDown => {
+                self.move_row(10);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Char('[') => {
+                self.side_scroll = self.side_scroll.saturating_sub(5);
+            }
+            KeyCode::Char(']') => {
+                self.side_scroll = self.side_scroll.saturating_add(5);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.side_scroll = self.side_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.side_scroll = self.side_scroll.saturating_add(10);
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                if let Some(first) = self.first_item_row() {
+                    self.selected_row = first;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                if let Some(last) = self.last_item_row() {
+                    self.selected_row = last;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_focused_cell(),
+            KeyCode::Char('/') => {
+                self.mode = Mode::Filter;
+            }
+            KeyCode::Char('a') => {
+                let keep = self
+                    .focused_item()
+                    .map(|item| (item.section, item.name.clone()));
+                self.show_all_skills = !self.show_all_skills;
+                self.rebuild_rows(keep.as_ref().map(|(section, name)| (*section, name.as_str())));
+                let label = if self.show_all_skills {
+                    "showing all skills"
+                } else {
+                    "showing active & local skills"
+                };
+                self.set_status(label, false);
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Char('v') => {
+                let next = match self.preview_target {
+                    PreviewTarget::Row => PreviewTarget::Agent,
+                    PreviewTarget::Agent => PreviewTarget::Row,
+                };
+                if self.nvim.is_some() {
+                    self.preview_target = next;
+                    self.sync_nvim_preview(true);
+                    let label = match next {
+                        PreviewTarget::Row => "nvim preview: following focused row",
+                        PreviewTarget::Agent => "nvim preview: following focused agent",
+                    };
+                    self.set_status(label, false);
+                } else if self.last_terminal_width >= 100 {
+                    if !self.side_preview {
+                        self.side_preview = true;
+                    } else {
+                        self.preview_target = next;
+                    }
+                    self.side_scroll = 0;
+                } else {
+                    self.open_preview(self.preview_target);
+                }
+            }
+            KeyCode::Char('V') => {
+                if self.nvim.is_none() && self.last_terminal_width >= 100 {
+                    self.side_preview = !self.side_preview;
+                } else {
+                    let next = match self.preview_target {
+                        PreviewTarget::Row => PreviewTarget::Agent,
+                        PreviewTarget::Agent => PreviewTarget::Row,
+                    };
+                    self.preview_target = next;
+                    if self.nvim.is_some() {
+                        self.sync_nvim_preview(true);
+                    } else {
+                        self.open_preview(next);
+                    }
+                }
+            }
+            KeyCode::Char('c') => self.run_check_overlay(),
+            KeyCode::Char('n') => {
+                self.mode = Mode::NewName(String::new());
+            }
+            KeyCode::Char('r') => {
+                if let Some(agent) = self.focused_agent() {
+                    if agent.in_writable && agent.has_lower {
+                        self.mode = Mode::ConfirmReset(agent.name.clone());
+                    } else if agent.in_writable {
+                        self.set_status(
+                            format!("{} is a custom agent (press d to delete)", agent.name),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("{} is already at its default", agent.name), false);
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(agent) = self.focused_agent() {
+                    if agent.in_writable && !agent.has_lower {
+                        self.mode = Mode::ConfirmDelete(agent.name.clone());
+                    } else if agent.in_writable {
+                        self.set_status(
+                            format!("{} overrides a default (press r to reset)", agent.name),
+                            false,
+                        );
+                    } else {
+                        self.set_status(
+                            format!("{} is a shipped default (cannot delete)", agent.name),
+                            false,
+                        );
+                    }
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(agent) = self.focused_agent() {
+                    return Some(EditAction::Agent {
+                        name: agent.name.clone(),
+                        source_path: agent.path.clone(),
+                    });
+                }
+            }
+            KeyCode::Char('E') => {
+                return self.edit_action_for_focused_row();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn finish_create_agent(&mut self, name: &str, from: Option<&str>) {
+        match edit::create_agent(
+            &self.options.harness,
+            &self.options.writable_root,
+            name,
+            from,
+            false,
+        ) {
+            Ok(path) => {
+                self.reload(Some(name));
+                self.set_status(
+                    format!(
+                        "created {} → {} (press e to edit prompt)",
+                        name,
+                        compact_path(&path)
+                    ),
+                    false,
+                );
+            }
+            Err(error) => self.set_status(error.to_string(), true),
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame) {
+        let area = frame.area();
+        self.last_terminal_width = area.width;
+        if let Mode::Overlay {
+            title,
+            lines,
+            scroll,
+            ..
+        } = &self.mode
+        {
+            let joined = lines.join("\n");
+            let rendered = render_markdown(&joined);
+            let content: Vec<Line> = rendered.into_iter().skip(*scroll).collect();
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {title} "))
+                .border_style(Style::default().fg(Color::Cyan));
+            let paragraph = Paragraph::new(content)
+                .block(block)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(paragraph, area);
+            return;
+        }
+
+        let chunks = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(2),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+        self.draw_header(frame, chunks[0]);
+        if self.nvim.is_none() && self.side_preview && area.width >= 100 {
+            let main = Layout::horizontal([
+                Constraint::Percentage(55),
+                Constraint::Percentage(45),
+            ])
+            .split(chunks[1]);
+            self.draw_matrix(frame, main[0]);
+            self.draw_side_preview(frame, main[1]);
+        } else {
+            self.draw_matrix(frame, chunks[1]);
+        }
+        self.draw_info(frame, chunks[2]);
+        self.draw_footer(frame, chunks[3]);
+    }
+
+    fn draw_side_preview(&self, frame: &mut Frame, area: Rect) {
+        let (title, markdown) = match self.preview_target {
+            PreviewTarget::Row => self.build_row_markdown(),
+            PreviewTarget::Agent => self.build_agent_markdown(),
+        };
+        let rendered = render_markdown(&markdown);
+        let max_scroll = rendered.len().saturating_sub(1);
+        let scroll = self.side_scroll.min(max_scroll);
+        let visible: Vec<Line> = rendered.into_iter().skip(scroll).collect();
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {title}  ([/] scroll · v toggle) "))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let paragraph = Paragraph::new(visible)
+            .block(block)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, area);
+    }
+
+    fn draw_header(&self, frame: &mut Frame, area: Rect) {
+        let mut spans = vec![
+            Span::styled(
+                " tx-harness ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+        ];
+
+        if self.mode == Mode::Filter || !self.filter.is_empty() {
+            spans.push(Span::styled(
+                "filter: ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::raw(&self.filter));
+            if self.mode == Mode::Filter {
+                spans.push(Span::styled("█", Style::default().fg(Color::Yellow)));
+            }
+            spans.push(Span::styled(
+                "  (Esc clear)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(
+                    "{} agents · {} roles · {} skills · {} mcp",
+                    self.snapshot.agents.len(),
+                    self.snapshot.roles.len(),
+                    self.snapshot.skills.len(),
+                    self.snapshot.mcp_servers.len(),
+                ),
+                Style::default().fg(Color::DarkGray),
+            ));
+            spans.push(Span::raw("   "));
+            match &self.snapshot.check_summary {
+                Ok(_) => spans.push(Span::styled("✓ ok", Style::default().fg(Color::Green))),
+                Err(problems) => spans.push(Span::styled(
+                    format!("✗ {} error(s) (press c)", problems.len()),
+                    Style::default().fg(Color::Red),
+                )),
+            }
+            if self.nvim.is_some() {
+                let tracking = match self.preview_target {
+                    PreviewTarget::Row => "row",
+                    PreviewTarget::Agent => "agent",
+                };
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    format!("nvim:{tracking}"),
+                    Style::default().fg(Color::Cyan),
+                ));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
+    fn draw_matrix(&mut self, frame: &mut Frame, area: Rect) {
+        let block = Block::default()
+            .borders(Borders::TOP | Borders::BOTTOM)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        if inner.height < 3 || inner.width < 24 {
+            return;
+        }
+
+        let label_width = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                MatrixRow::Item(item) => Some(item.name.len() + 4),
+                MatrixRow::Section { .. } => None,
+            })
+            .max()
+            .unwrap_or(MIN_LABEL_WIDTH)
+            .clamp(MIN_LABEL_WIDTH, MAX_LABEL_WIDTH)
+            .min((inner.width as usize).saturating_sub(AGENT_COL_WIDTH + 2).max(12));
+
+        let remaining_width = (inner.width as usize).saturating_sub(label_width + 2);
+        let visible_cols = (remaining_width / AGENT_COL_WIDTH).max(1);
+        let agent_count = self.snapshot.agents.len();
+
+        if agent_count == 0 {
+            let empty = Paragraph::new(Line::from(Span::styled(
+                "  No agents found. Press n to create your first agent.",
+                Style::default().fg(Color::DarkGray),
+            )));
+            frame.render_widget(empty, inner);
+            return;
+        }
+
+        if self.selected_agent < self.col_scroll {
+            self.col_scroll = self.selected_agent;
+        } else if self.selected_agent >= self.col_scroll + visible_cols {
+            self.col_scroll = self.selected_agent + 1 - visible_cols;
+        }
+        let col_end = (self.col_scroll + visible_cols).min(agent_count);
+
+        // Header line (agent names) + divider + scrollable body.
+        let mut header_spans = Vec::new();
+        let left_arrow = if self.col_scroll > 0 { "◀ " } else { "  " };
+        header_spans.push(Span::styled(
+            format!("{left_arrow:<width$}", width = label_width),
+            Style::default().fg(Color::DarkGray),
+        ));
+        for index in self.col_scroll..col_end {
+            let agent = &self.snapshot.agents[index];
+            let marker = if agent.parse_error.is_some() {
+                "!"
+            } else if agent.in_writable {
+                "*"
+            } else {
+                ""
+            };
+            let title = truncate(&format!("{}{marker}", agent.name), AGENT_COL_WIDTH - 1);
+            let centered = format!("{title:^width$}", width = AGENT_COL_WIDTH);
+            let style = if index == self.selected_agent {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else if agent.parse_error.is_some() {
+                Style::default().fg(Color::Red)
+            } else {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            };
+            header_spans.push(Span::styled(centered, style));
+        }
+        if col_end < agent_count {
+            header_spans.push(Span::styled("▶", Style::default().fg(Color::DarkGray)));
+        }
+
+        let divider = Line::from(Span::styled(
+            "─".repeat(inner.width as usize),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        let body_height = (inner.height as usize).saturating_sub(2);
+        if self.rows.is_empty() {
+            let lines = vec![
+                Line::from(header_spans),
+                divider,
+                Line::from(Span::styled(
+                    "  No rows match filter.",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+            return;
+        }
+
+        // Keep selected row (and its section header when moving up) in view.
+        if self.selected_row < self.row_scroll {
+            self.row_scroll = self.selected_row;
+            if self.row_scroll > 0
+                && matches!(self.rows[self.row_scroll - 1], MatrixRow::Section { .. })
+            {
+                self.row_scroll -= 1;
+            }
+        } else if self.selected_row >= self.row_scroll + body_height {
+            self.row_scroll = self.selected_row + 1 - body_height;
+        }
+
+        let mut lines = Vec::with_capacity(body_height + 2);
+        lines.push(Line::from(header_spans));
+        lines.push(divider);
+
+        let row_end = (self.row_scroll + body_height).min(self.rows.len());
+        for row_index in self.row_scroll..row_end {
+            match &self.rows[row_index] {
+                MatrixRow::Section { kind, note } => {
+                    let mut spans = vec![Span::styled(
+                        format!("  {}", kind.title()),
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    if let Some(note) = note {
+                        spans.push(Span::styled(
+                            format!("  ({note})"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                MatrixRow::Item(item) => {
+                    let is_selected_row = row_index == self.selected_row;
+                    let label_text = truncate(&item.name, label_width.saturating_sub(4));
+                    let prefix = if is_selected_row { "  ▸ " } else { "    " };
+                    let label_style = if is_selected_row {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else if item.provided_by.is_some() {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    let mut spans = vec![Span::styled(
+                        format!(
+                            "{prefix}{label_text:<width$}",
+                            width = label_width.saturating_sub(4)
+                        ),
+                        label_style,
+                    )];
+
+                    for col_index in self.col_scroll..col_end {
+                        let agent = &self.snapshot.agents[col_index];
+                        let state = self.cell_state(agent, item);
+                        let is_focused = is_selected_row && col_index == self.selected_agent;
+                        let symbol = match state {
+                            CellState::Direct => "●",
+                            CellState::Inherited => "○",
+                            CellState::Off => "·",
+                        };
+                        if is_focused {
+                            let pad_left = (AGENT_COL_WIDTH.saturating_sub(3)) / 2;
+                            let pad_right = AGENT_COL_WIDTH.saturating_sub(3 + pad_left);
+                            spans.push(Span::raw(" ".repeat(pad_left)));
+                            spans.push(Span::styled(
+                                format!(" {symbol} "),
+                                Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            spans.push(Span::raw(" ".repeat(pad_right)));
+                        } else {
+                            let cell_style = match state {
+                                CellState::Direct => Style::default().fg(Color::Green),
+                                CellState::Inherited => Style::default().fg(Color::Cyan),
+                                CellState::Off => Style::default().fg(Color::DarkGray),
+                            };
+                            spans.push(Span::styled(
+                                format!("{symbol:^width$}", width = AGENT_COL_WIDTH),
+                                cell_style,
+                            ));
+                        }
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+        }
+
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_info(&self, frame: &mut Frame, area: Rect) {
+        let mut lines = Vec::with_capacity(2);
+
+        // Line 1: focused row description (or inline prompt for new/confirm modes).
+        match &self.mode {
+            Mode::NewName(buffer) => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  new agent name: ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(buffer.as_str()),
+                    Span::styled("█", Style::default().fg(Color::Yellow)),
+                    Span::styled(
+                        "   (Enter next · Esc cancel)",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]));
+            }
+            Mode::NewClone { name, base } => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  create \"{name}\" — clone from \"{base}\"? "),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("[y] clone   [n] blank starter   [Esc] cancel"),
+                ]));
+            }
+            Mode::ConfirmReset(name) => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  reset \"{name}\" to shipped default? "),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("[y] reset   [n] cancel"),
+                ]));
+            }
+            Mode::ConfirmDelete(name) => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  delete custom agent \"{name}\"? "),
+                        Style::default()
+                            .fg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("[y] delete   [n] cancel"),
+                ]));
+            }
+            _ => {
+                if let Some(item) = self.focused_item() {
+                    let mut extra = String::new();
+                    if item.section == SectionKind::Skills
+                        && let Some(agent) = self.focused_agent()
+                        && let Some(role) = agent.inherited_skills.get(&item.name)
+                    {
+                        extra = format!(" [from {role}]");
+                    } else if item.section == SectionKind::Mcp
+                        && let Some(tools) = self.snapshot.mcp_tools.get(&item.name)
+                    {
+                        extra = format!(" ({} tools)", tools.len());
+                    }
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  {} · {}", item.section.title(), item.name),
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(extra, Style::default().fg(Color::Cyan)),
+                        Span::styled(
+                            format!(" — {}", item.description),
+                            Style::default().fg(Color::Gray),
+                        ),
+                    ]));
+                } else {
+                    lines.push(Line::from(""));
+                }
+            }
+        }
+
+        // Line 2: status toast OR focused agent summary.
+        if let Some(status) = &self.status {
+            let color = if status.is_error {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {}", status.text),
+                Style::default().fg(color),
+            )));
+        } else if let Some(agent) = self.focused_agent() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {} ", agent.name),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("({}) ", agent.origin_tag()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("— {}", agent.description),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(""));
+        }
+
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
+    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
+        let hints = [
+            ("↑↓←→", "move"),
+            ("Space", "toggle"),
+            ("Tab", "section"),
+            ("v", "view"),
+            ("e/E", "edit"),
+            ("n", "new"),
+            ("/", "filter"),
+            ("q", "quit"),
+        ];
+        let mut spans = vec![Span::raw(" ")];
+        for (index, (key, label)) in hints.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(
+                *key,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+}
+
+enum EditAction {
+    Agent { name: String, source_path: PathBuf },
+    Role { name: String, source_path: PathBuf },
+    Skill { name: String, source_dir: PathBuf },
+    Mcp { name: String, source_path: PathBuf },
+}
+
+/// Runs the interactive capability matrix until the user quits (`q` / `Esc` / `Ctrl-C`).
+pub fn run(options: UiOptions) -> Result<(), HarnessError> {
+    let mut app = App::new(options)?;
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, &mut app);
+    ratatui::restore();
+    result.map_err(|error| HarnessError::new(Path::new(""), None, error.to_string()))
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.should_quit {
+        app.poll_tools_discovery();
+        terminal.draw(|frame| app.draw(frame))?;
+
+        if !event::poll(POLL_INTERVAL)? {
+            continue;
+        }
+        if let Event::Key(key) = event::read()?
+            && let Some(action) = app.handle_key(key)
+        {
+            ratatui::restore();
+            run_external_action(app, action);
+            *terminal = ratatui::init();
+        }
+    }
+    Ok(())
+}
+
+fn run_external_action(app: &mut App, action: EditAction) {
+    match action {
+        EditAction::Agent { name, source_path } => {
+            let destination = edit::agent_path(&app.options.writable_root, &name);
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                &format!("{name}.md"),
+                |draft| read_agent(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, Some(&name), outcome);
+        }
+        EditAction::Role { name, source_path } => {
+            let destination = app
+                .options
+                .writable_root
+                .join(ROLES_DIR)
+                .join(format!("{name}{ROLE_SUFFIX}"));
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                &format!("{name}{ROLE_SUFFIX}"),
+                |draft| read_role(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, None, outcome);
+        }
+        EditAction::Skill { name, source_dir } => {
+            let source_file = source_dir.join(SKILL_FILE);
+            let destination_dir = app.options.writable_root.join(SKILLS_DIR).join(&name);
+            let destination = destination_dir.join(SKILL_FILE);
+            let outcome = edit_skill_in_editor(&name, &source_dir, &source_file, &destination_dir, &destination);
+            report_edit_outcome(app, &name, None, outcome);
+        }
+        EditAction::Mcp { name, source_path } => {
+            let destination = app.options.writable_root.join(MCP_FILE);
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                MCP_FILE,
+                |draft| read_mcp(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, None, outcome);
+        }
+    }
+}
+
+fn report_edit_outcome(
+    app: &mut App,
+    label: &str,
+    focus_agent: Option<&str>,
+    outcome: Result<EditOutcome, HarnessError>,
+) {
+    match outcome {
+        Ok(EditOutcome::Unchanged) => {
+            app.set_status(format!("{label}: no changes"), false);
+        }
+        Ok(EditOutcome::Saved(path)) => {
+            app.reload(focus_agent);
+            app.set_status(format!("saved {label} → {}", compact_path(&path)), false);
+        }
+        Err(error) => {
+            app.set_status(format!("edit failed: {error}"), true);
+        }
+    }
+}
+
+enum EditOutcome {
+    Unchanged,
+    Saved(PathBuf),
+}
+
+fn edit_file_in_editor<F>(
+    source_path: &Path,
+    destination: &Path,
+    draft_name: &str,
+    validate: F,
+) -> Result<EditOutcome, HarnessError>
+where
+    F: Fn(&Path) -> Result<(), HarnessError>,
+{
+    let original = if source_path.is_file() {
+        fs::read_to_string(source_path)
+            .map_err(|error| HarnessError::new(source_path, None, error.to_string()))?
+    } else {
+        "{\n  \"mcpServers\": {}\n}\n".to_owned()
+    };
+
+    let staging_dir = make_staging_dir()?;
+    let draft = staging_dir.join(draft_name);
+    if let Some(parent) = draft.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| HarnessError::new(parent, None, error.to_string()))?;
+    }
+    fs::write(&draft, &original)
+        .map_err(|error| HarnessError::new(&draft, None, error.to_string()))?;
+
+    let result = run_editor_loop(&draft, &original, validate, |edited| {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| HarnessError::new(parent, None, error.to_string()))?;
+        }
+        fs::write(destination, edited)
+            .map_err(|error| HarnessError::new(destination, None, error.to_string()))?;
+        Ok(destination.to_path_buf())
+    });
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    result
+}
+
+fn edit_skill_in_editor(
+    name: &str,
+    source_dir: &Path,
+    source_file: &Path,
+    destination_dir: &Path,
+    destination_file: &Path,
+) -> Result<EditOutcome, HarnessError> {
+    let original = fs::read_to_string(source_file)
+        .map_err(|error| HarnessError::new(source_file, None, error.to_string()))?;
+
+    let staging_dir = make_staging_dir()?;
+    let staged_skill_dir = staging_dir.join(name);
+    fs::create_dir_all(&staged_skill_dir)
+        .map_err(|error| HarnessError::new(&staged_skill_dir, None, error.to_string()))?;
+    let draft = staged_skill_dir.join(SKILL_FILE);
+    fs::write(&draft, &original)
+        .map_err(|error| HarnessError::new(&draft, None, error.to_string()))?;
+
+    let result = run_editor_loop(
+        &draft,
+        &original,
+        |draft_path| read_skill(draft_path.parent().unwrap()).map(|_| ()),
+        |edited| {
+            // Preserve sibling scripts/templates when copying a shipped skill into the writable root.
+            if source_dir != destination_dir && !destination_dir.exists() {
+                copy_dir_recursive(source_dir, destination_dir)?;
+            } else {
+                fs::create_dir_all(destination_dir)
+                    .map_err(|error| HarnessError::new(destination_dir, None, error.to_string()))?;
+            }
+            fs::write(destination_file, edited)
+                .map_err(|error| HarnessError::new(destination_file, None, error.to_string()))?;
+            Ok(destination_file.to_path_buf())
+        },
+    );
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    result
+}
+
+fn make_staging_dir() -> Result<PathBuf, HarnessError> {
+    let staging_dir = std::env::temp_dir().join(format!(
+        "tx-harness-edit-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&staging_dir)
+        .map_err(|error| HarnessError::new(&staging_dir, None, error.to_string()))?;
+    Ok(staging_dir)
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), HarnessError> {
+    fs::create_dir_all(destination)
+        .map_err(|error| HarnessError::new(destination, None, error.to_string()))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| HarnessError::new(source, None, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| HarnessError::new(source, None, error.to_string()))?;
+        let source_child = entry.path();
+        let target_child = destination.join(entry.file_name());
+        if source_child.is_dir() {
+            copy_dir_recursive(&source_child, &target_child)?;
+        } else {
+            fs::copy(&source_child, &target_child)
+                .map_err(|error| HarnessError::new(&target_child, None, error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_editor_loop<V, S>(
+    draft: &Path,
+    original: &str,
+    validate: V,
+    save: S,
+) -> Result<EditOutcome, HarnessError>
+where
+    V: Fn(&Path) -> Result<(), HarnessError>,
+    S: Fn(&str) -> Result<PathBuf, HarnessError>,
+{
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "nvim".to_owned());
+
+    loop {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("{editor} \"$1\""))
+            .arg("tx-harness-editor")
+            .arg(draft)
+            .status()
+            .map_err(|error| HarnessError::new(draft, None, format!("editor {editor:?}: {error}")))?;
+        let edited = fs::read_to_string(draft)
+            .map_err(|error| HarnessError::new(draft, None, error.to_string()))?;
+        if edited == original {
+            return Ok(EditOutcome::Unchanged);
+        }
+        match validate(draft) {
+            Ok(()) => {
+                let path = save(&edited)?;
+                return Ok(EditOutcome::Saved(path));
+            }
+            Err(error) => {
+                eprintln!("\ntx-harness: {error}");
+                eprint!("[e]dit again / [d]iscard? ");
+                let _ = io::Write::flush(&mut io::stderr());
+                let mut answer = String::new();
+                if io::stdin().read_line(&mut answer).is_err()
+                    || !answer.trim().eq_ignore_ascii_case("e")
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn load_snapshot(
+    harness: &Harness,
+    writable_root: &Path,
+    previous_discovery: Option<&ToolsDiscovery>,
+) -> Result<Snapshot, HarnessError> {
+    let origins = harness.agent_origins()?;
+    let mut role_skills_cache: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    let mut roles = Vec::new();
+    for name in harness.role_files()?.keys() {
+        let summary = match harness.role(name) {
+            Ok(role) => {
+                role_skills_cache.insert(name.clone(), role.skills.clone());
+                role.summary_line()
+            }
+            Err(_) => "(invalid)".to_owned(),
+        };
+        roles.push((name.clone(), summary));
+    }
+
+    let mut discovered_tools: BTreeMap<String, String> = DEFAULT_TOOLS
+        .iter()
+        .map(|(name, description)| ((*name).to_owned(), (*description).to_owned()))
+        .collect();
+    if let Some(previous) = previous_discovery {
+        for (name, description) in &previous.builtin_tools {
+            discovered_tools.insert(name.clone(), description.clone());
+        }
+    }
+
+    let mut agents = Vec::new();
+    for (name, paths) in origins {
+        let winning = paths.last().cloned().unwrap_or_default();
+        let expected_writable = edit::agent_path(writable_root, &name);
+        let in_writable = winning == expected_writable;
+        let has_lower = paths.iter().any(|path| path != &expected_writable);
+        match read_agent(&winning) {
+            Ok(definition) => {
+                for tool in &definition.tools {
+                    discovered_tools
+                        .entry(tool.clone())
+                        .or_insert_with(|| "Tool referenced by agent definition".to_owned());
+                }
+                let mut inherited_skills = BTreeMap::new();
+                for role_name in &definition.roles {
+                    if let Some(granted) = role_skills_cache.get(role_name) {
+                        for skill in granted {
+                            inherited_skills
+                                .entry(skill.clone())
+                                .or_insert_with(|| role_name.clone());
+                        }
+                    }
+                }
+                agents.push(AgentColumn {
+                    name,
+                    description: definition.description,
+                    path: winning,
+                    in_writable,
+                    has_lower,
+                    roles: definition.roles,
+                    tools: definition.tools,
+                    mcp_servers: definition.mcp_servers,
+                    skills: definition.skills,
+                    inherited_skills,
+                    parse_error: None,
+                });
+            }
+            Err(error) => {
+                agents.push(AgentColumn {
+                    name,
+                    description: "(invalid — press e to fix)".to_owned(),
+                    path: winning,
+                    in_writable,
+                    has_lower,
+                    roles: Vec::new(),
+                    tools: Vec::new(),
+                    mcp_servers: Vec::new(),
+                    skills: Vec::new(),
+                    inherited_skills: BTreeMap::new(),
+                    parse_error: Some(error.message),
+                });
+            }
+        }
+    }
+
+    let mut mcp_servers = Vec::new();
+    for (name, (server, _)) in harness.mcp_servers()? {
+        let description = match server {
+            McpServer::Http { url, .. } => format!("http {url}"),
+            McpServer::Stdio { command, args, .. } => {
+                if args.is_empty() {
+                    format!("stdio {command}")
+                } else {
+                    format!("stdio {command} {}", args.join(" "))
+                }
+            }
+        };
+        mcp_servers.push((name, description));
+    }
+
+    let mut skills = Vec::new();
+    for (name, directory) in harness.skill_directories()? {
+        match read_skill(&directory) {
+            Ok(skill) => skills.push((name, skill.description, skill.provided_by)),
+            Err(_) => skills.push((name, "(invalid)".to_owned(), None)),
+        }
+    }
+
+    let check_summary = match harness.check(&[]) {
+        Ok(report) if report.problems.is_empty() => Ok(format!(
+            "ok: {} agents, {} roles, {} skills, {} MCP servers",
+            report.agents, report.roles, report.skills, report.servers
+        )),
+        Ok(report) => Err(report
+            .problems
+            .into_iter()
+            .map(|problem| problem.to_string())
+            .collect()),
+        Err(error) => Err(vec![error.to_string()]),
+    };
+
+    Ok(Snapshot {
+        agents,
+        roles,
+        mcp_servers,
+        skills,
+        discovered_tools,
+        mcp_tools: previous_discovery
+            .map(|discovery| discovery.mcp_tools.clone())
+            .unwrap_or_default(),
+        check_summary,
+    })
+}
+
+fn spawn_tools_discovery(command: String) -> Receiver<ToolsDiscovery> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok(output) = Command::new("sh").arg("-c").arg(&command).output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed = parse_tools_listing(&stdout);
+        let _ = sender.send(parsed);
+    });
+    receiver
+}
+
+/// Parses `tx harness ls tools` output into built-in tools and per-MCP-server tool lists.
+fn parse_tools_listing(output: &str) -> ToolsDiscovery {
+    let mut discovery = ToolsDiscovery::default();
+    let mut current_mcp: Option<String> = None;
+    for raw in output.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(heading) = line.strip_suffix(':') {
+            if let Some(server) = heading.strip_prefix("mcp ") {
+                current_mcp = Some(server.trim().to_owned());
+            } else {
+                current_mcp = None;
+            }
+            continue;
+        }
+        if let Some((name, description)) = line.split_once('\t') {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(server) = &current_mcp {
+                discovery
+                    .mcp_tools
+                    .entry(server.clone())
+                    .or_default()
+                    .push((name.to_owned(), description.trim().to_owned()));
+            } else {
+                let note = description.trim();
+                let note = if note.is_empty() {
+                    "Engine built-in tool"
+                } else {
+                    note
+                };
+                discovery
+                    .builtin_tools
+                    .entry(name.to_owned())
+                    .or_insert_with(|| note.to_owned());
+            }
+        }
+    }
+    discovery
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn compact_path(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Ok(stripped) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", stripped.display());
+    }
+    path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write_file(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn parses_tx_harness_ls_tools_output() {
+        let sample = "\
+claude:
+Bash\tShell execution
+Read\tRead files
+# note
+
+mcp linear:
+list_issues\tList Linear issues
+create_issue\tCreate an issue
+";
+        let parsed = parse_tools_listing(sample);
+        assert_eq!(
+            parsed.builtin_tools.get("Bash").map(String::as_str),
+            Some("Shell execution")
+        );
+        assert_eq!(
+            parsed.mcp_tools.get("linear"),
+            Some(&vec![
+                ("list_issues".to_owned(), "List Linear issues".to_owned()),
+                ("create_issue".to_owned(), "Create an issue".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn app_toggles_tool_and_role_and_tracks_inherited_skills() {
+        let shipped = TempDir::new().unwrap();
+        let user = TempDir::new().unwrap();
+        write_file(
+            &shipped.path().join("roles/COMMON.md"),
+            "---\nskills: [tx-artifacts]\n---\nCommon rules.\n",
+        );
+        write_file(
+            &shipped.path().join("skills/tx-artifacts/SKILL.md"),
+            "---\nname: tx-artifacts\ndescription: Artifacts skill\n---\nBody.\n",
+        );
+        write_file(
+            &shipped.path().join("agents/developer.md"),
+            "---\nname: developer\ndescription: Dev\ntools: [Bash, Read]\nroles: [COMMON]\n---\nPrompt.\n",
+        );
+
+        let harness = Harness::new([shipped.path().to_path_buf(), user.path().to_path_buf()]);
+        let mut app = App::new(UiOptions {
+            harness,
+            writable_root: user.path().to_path_buf(),
+            tools_command: None,
+            nvim_server: None,
+            nvim_pane: false,
+            nvim_args: Vec::new(),
+        })
+        .unwrap();
+
+        assert_eq!(app.snapshot.agents.len(), 1);
+        assert_eq!(
+            app.snapshot.agents[0].inherited_skills.get("tx-artifacts"),
+            Some(&"COMMON".to_owned())
+        );
+
+        // Select Bash tool row and toggle it off -> copy-on-write into user root.
+        let bash_index = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, MatrixRow::Item(item) if item.section == SectionKind::Tools && item.name == "Bash"))
+            .unwrap();
+        app.selected_row = bash_index;
+        app.toggle_focused_cell();
+
+        assert!(user.path().join("agents/developer.md").is_file());
+        assert!(!app.snapshot.agents[0].tools.contains(&"Bash".to_owned()));
+        assert_eq!(app.snapshot.agents[0].origin_tag(), "override");
+    }
+
+    #[test]
+    fn row_preview_shows_skill_content_and_tab_flips_to_agent_and_edit_targets_row() {
+        let shipped = TempDir::new().unwrap();
+        let user = TempDir::new().unwrap();
+        write_file(
+            &shipped.path().join("roles/COMMON.md"),
+            "---\nskills: [tx-artifacts]\n---\nCommon rules.\n",
+        );
+        write_file(
+            &shipped.path().join("skills/tx-artifacts/SKILL.md"),
+            "---\nname: tx-artifacts\ndescription: Artifacts skill\n---\nDetailed artifact instructions.\n",
+        );
+        write_file(
+            &shipped.path().join("mcp.json"),
+            r#"{"mcpServers":{"linear":{"type":"http","url":"https://mcp.linear.app/mcp"}}}"#,
+        );
+        write_file(
+            &shipped.path().join("agents/developer.md"),
+            "---\nname: developer\ndescription: Dev\ntools: [Bash, Read]\nroles: [COMMON]\nmcpServers: [linear]\n---\nDev prompt.\n",
+        );
+
+        let harness = Harness::new([shipped.path().to_path_buf(), user.path().to_path_buf()]);
+        let mut app = App::new(UiOptions {
+            harness,
+            writable_root: user.path().to_path_buf(),
+            tools_command: None,
+            nvim_server: None,
+            nvim_pane: false,
+            nvim_args: Vec::new(),
+        })
+        .unwrap();
+
+        let skill_index = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, MatrixRow::Item(item) if item.section == SectionKind::Skills && item.name == "tx-artifacts"))
+            .unwrap();
+        app.selected_row = skill_index;
+
+        // `v` previews the skill's SKILL.md content.
+        app.open_preview(PreviewTarget::Row);
+        match &app.mode {
+            Mode::Overlay {
+                title,
+                lines,
+                preview,
+                ..
+            } => {
+                assert_eq!(*preview, Some(PreviewTarget::Row));
+                assert!(title.contains("tx-artifacts"), "{title}");
+                assert!(
+                    lines.iter().any(|line| line.contains("Detailed artifact instructions.")),
+                    "{lines:?}"
+                );
+            }
+            other => panic!("expected overlay, got {other:?}"),
+        }
+
+        // `Tab` inside preview flips to the focused agent.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        match &app.mode {
+            Mode::Overlay {
+                title,
+                lines,
+                preview,
+                ..
+            } => {
+                assert_eq!(*preview, Some(PreviewTarget::Agent));
+                assert!(title.contains("developer"), "{title}");
+                assert!(lines.iter().any(|line| line.contains("Dev prompt.")), "{lines:?}");
+            }
+            other => panic!("expected agent overlay, got {other:?}"),
+        }
+
+        // `Esc` returns to matrix, `E` returns EditSkill for the focused skill row.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(matches!(
+            action,
+            Some(EditAction::Skill { ref name, .. }) if name == "tx-artifacts"
+        ));
+    }
+}

@@ -70,16 +70,22 @@ verbs:
                                                                     --dry-run: the same, nothing deleted
   engines                                                           the kinds of the active engines, one per line;
                                                                     `(not installed)` after one whose CLI is not on PATH
-  harness ls [agents|roles|skills|mcp|tools]                        name and description of each agent, role, skill and
+  harness ls [agents|roles|skills|mcp|tools] [--origin]             name and description of each agent, role, skill and
                                                                     MCP server of the harness, every kind or one; yours
                                                                     (<config>/harness) win by name over the shipped ones
-                                                                    (<data>/harness). tools (only when asked): the names
-                                                                    `tools` can use, from the engines, and each MCP
-                                                                    server's tools
+                                                                    (<data>/harness). --origin adds the winning path.
+                                                                    tools (only when asked): the names `tools` can use,
+                                                                    from the engines, and each MCP server's tools
   harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]
                                                                     inspect an agent, role, skill or MCP server; with
                                                                     --resolved (or any override flag), resolve the agent
                                                                     with its roles, skills, tools, MCP servers and prompt
+  harness path NAME                                                 print the winning file path for NAME
+  harness new agent NAME [--from BASE] [--project] [--force]        create a starter agents/NAME.md (or clone BASE) in
+                                                                    <config>/harness (or <repo>/.harness with --project)
+  harness ui [--project] [--no-nvim]                                open the standalone `tx-harness ui` capability matrix
+                                                                    with a live Neovim preview pane (inside tmux, with
+                                                                    tx-ask `<leader>aq` support) and engine tools
   harness check [--engine ENGINE | --plugins] [NAME|ID]...          validate the harness (agents, roles, skills, MCP servers),
                                                                     all of it or those named, and with no name the
                                                                     installed plugins too; path:line per problem, exit 1;
@@ -251,12 +257,29 @@ pub enum Verb {
     Update {
         arguments: Vec<String>,
     },
-    /// `harness ls [agents|roles|skills|mcp|tools]`: list the harness, every kind or one.
+    /// `harness ls [agents|roles|skills|mcp|tools] [--origin]`: list the harness, every kind or one.
     HarnessList {
         kind: Option<HarnessKind>,
+        origin: bool,
     },
     /// `harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]`.
     HarnessShow(Box<tx_harness::cli::ShowRequest>),
+    /// `harness path NAME`: print the winning file path for a harness definition.
+    HarnessPath {
+        name: String,
+    },
+    /// `harness new agent NAME [--from BASE] [--project] [--force]`.
+    HarnessNewAgent {
+        name: String,
+        from: Option<String>,
+        project: bool,
+        force: bool,
+    },
+    /// `harness ui [--project] [--no-nvim]`: open the standalone `tx-harness ui` matrix over tx's roots.
+    HarnessUi {
+        project: bool,
+        no_nvim: bool,
+    },
     /// `harness check [--engine E | --plugins] [NAME]...`: validate the harness, all of it or
     /// the entries named, and with no name the plugins too; with an engine, also what it adds or
     /// cannot remove. With `--plugins`, only the plugins, and `names` are plugin ids.
@@ -488,27 +511,20 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
         },
         Some("gc") => parse_gc(&mut cursor)?,
         Some("harness") => match cursor.next() {
-            Some("ls") => Verb::HarnessList {
-                kind: match cursor.next() {
-                    None => None,
-                    Some(text) => Some(
-                        HarnessKind::ALL
-                            .into_iter()
-                            .chain([HarnessKind::Tools])
-                            .find(|kind| kind.as_str() == text)
-                            .ok_or_else(|| {
-                                usage(format!(
-                                    "harness ls lists agents, roles, skills, mcp or tools, got {text:?}"
-                                ))
-                            })?,
-                    ),
-                },
-            },
+            Some("ls") => parse_harness_ls(&mut cursor)?,
             Some("show") => parse_harness_show(&mut cursor)?,
+            Some("path") => Verb::HarnessPath {
+                name: cursor
+                    .next()
+                    .map(str::to_owned)
+                    .ok_or_else(|| usage("harness path needs a definition name"))?,
+            },
+            Some("new") => parse_harness_new(&mut cursor)?,
+            Some("ui") => parse_harness_ui(&mut cursor)?,
             Some("check") => parse_check(&mut cursor)?,
             other => {
                 return Err(usage(format!(
-                    "harness takes ls, show or check, got {}",
+                    "harness takes ls, show, path, new, ui or check, got {}",
                     other.map_or("nothing".to_owned(), |text| format!("{text:?}"))
                 )));
             }
@@ -529,6 +545,88 @@ fn target(cursor: &mut Cursor<'_>, verb: &str) -> Result<String, UsageError> {
         .next()
         .map(str::to_owned)
         .ok_or_else(|| usage(format!("{verb} needs a session id or name")))
+}
+
+/// `harness ls [agents|roles|skills|mcp|tools] [--origin]`.
+fn parse_harness_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
+    let mut kind = None;
+    let mut origin = false;
+    while let Some(word) = cursor.next() {
+        match word {
+            "--origin" => origin = true,
+            other if other.starts_with('-') => {
+                return Err(usage(format!("harness ls: unexpected flag {other:?}")));
+            }
+            other => {
+                if kind.is_some() {
+                    return Err(usage(format!("harness ls: unexpected argument {other:?}")));
+                }
+                kind = Some(
+                    HarnessKind::ALL
+                        .into_iter()
+                        .chain([HarnessKind::Tools])
+                        .find(|candidate| candidate.as_str() == other)
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "harness ls lists agents, roles, skills, mcp or tools, got {other:?}"
+                            ))
+                        })?,
+                );
+            }
+        }
+    }
+    Ok(Verb::HarnessList { kind, origin })
+}
+
+/// `harness new agent NAME [--from BASE] [--project] [--force]`.
+fn parse_harness_new(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
+    match cursor.next() {
+        Some("agent") => {}
+        Some(other) => return Err(usage(format!("harness new supports `agent`, got {other:?}"))),
+        None => return Err(usage("harness new needs `agent <name>`")),
+    }
+    let mut name = None;
+    let mut from = None;
+    let mut project = false;
+    let mut force = false;
+    while let Some(word) = cursor.next() {
+        match word {
+            "--from" => from = Some(cursor.value(word)?.to_owned()),
+            "--project" => project = true,
+            "--force" => force = true,
+            other if other.starts_with('-') => {
+                return Err(usage(format!("harness new agent: unexpected flag {other:?}")));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(usage(format!(
+                        "harness new agent: unexpected argument {other:?}"
+                    )));
+                }
+                name = Some(other.to_owned());
+            }
+        }
+    }
+    Ok(Verb::HarnessNewAgent {
+        name: name.ok_or_else(|| usage("harness new agent needs a name"))?,
+        from,
+        project,
+        force,
+    })
+}
+
+/// `harness ui [--project] [--no-nvim]`.
+fn parse_harness_ui(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
+    let mut project = false;
+    let mut no_nvim = false;
+    while let Some(word) = cursor.next() {
+        match word {
+            "--project" => project = true,
+            "--no-nvim" => no_nvim = true,
+            other => return Err(usage(format!("harness ui: unexpected argument {other:?}"))),
+        }
+    }
+    Ok(Verb::HarnessUi { project, no_nvim })
 }
 
 /// `harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]`.
@@ -1264,17 +1362,60 @@ mod tests {
         assert_eq!(
             parse_str("harness ls mcp").unwrap().verb,
             Verb::HarnessList {
-                kind: Some(HarnessKind::Mcp)
+                kind: Some(HarnessKind::Mcp),
+                origin: false,
+            }
+        );
+        assert_eq!(
+            parse_str("harness ls --origin").unwrap().verb,
+            Verb::HarnessList {
+                kind: None,
+                origin: true,
             }
         );
         assert_eq!(
             parse_str("harness ls").unwrap().verb,
-            Verb::HarnessList { kind: None }
+            Verb::HarnessList {
+                kind: None,
+                origin: false,
+            }
         );
         assert_eq!(
             parse_str("harness ls roles").unwrap().verb,
             Verb::HarnessList {
-                kind: Some(HarnessKind::Roles)
+                kind: Some(HarnessKind::Roles),
+                origin: false,
+            }
+        );
+        assert_eq!(
+            parse_str("harness path developer").unwrap().verb,
+            Verb::HarnessPath {
+                name: "developer".into(),
+            }
+        );
+        assert_eq!(
+            parse_str("harness new agent researcher --from developer --project --force")
+                .unwrap()
+                .verb,
+            Verb::HarnessNewAgent {
+                name: "researcher".into(),
+                from: Some("developer".into()),
+                project: true,
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_str("harness ui --project").unwrap().verb,
+            Verb::HarnessUi {
+                project: true,
+                no_nvim: false,
+            }
+        );
+        assert_eq!(
+            parse_str("harness ui --no-nvim").unwrap().verb,
+            Verb::HarnessUi {
+                project: false,
+                no_nvim: true,
             }
         );
         assert!(parse_str("harness ls bogus").is_err());
@@ -1293,7 +1434,7 @@ mod tests {
             parse_str("harness")
                 .unwrap_err()
                 .0
-                .contains("ls, show or check")
+                .contains("ls, show, path, new, ui or check")
         );
         assert!(
             parse_str("harness list")

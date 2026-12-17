@@ -390,15 +390,19 @@ fn harness_check(
     })
 }
 
-/// `tx harness ls [KIND]`. What the active engines add is read only for the kinds that show
-/// it, agents and tools: those read `config.yaml`, which says which engines are active.
-fn harness_ls(global: &Global, kind: Option<HarnessKind>) -> Result<ExitCode, Failure> {
+/// `tx harness ls [KIND] [--origin]`. What the active engines add is read only for the kinds that
+/// show it, agents and tools: those read `config.yaml`, which says which engines are active.
+fn harness_ls(
+    global: &Global,
+    kind: Option<HarnessKind>,
+    origin: bool,
+) -> Result<ExitCode, Failure> {
     let config = core_config(global)?;
     let mut out = std::io::stdout().lock();
     match kind {
         Some(HarnessKind::Roles | HarnessKind::Skills | HarnessKind::Mcp) => {
             let installation = crate::host::setup::Installation::read_with(global, config)?;
-            crate::cli::harness::list(&installation.config, kind, &[], &mut out)
+            crate::cli::harness::list(&installation.config, kind, origin, &[], &mut out)
         }
         _ => {
             let installation = crate::host::setup::Installation::read_with(global, config)?;
@@ -410,6 +414,7 @@ fn harness_ls(global: &Global, kind: Option<HarnessKind>) -> Result<ExitCode, Fa
                 _ => crate::cli::harness::list(
                     &installation.config,
                     kind,
+                    origin,
                     &engines.notes(),
                     &mut out,
                 ),
@@ -418,6 +423,123 @@ fn harness_ls(global: &Global, kind: Option<HarnessKind>) -> Result<ExitCode, Fa
     }
     .map_err(Failure::Harness)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `tx harness path <name>`: print the winning file path for a harness definition.
+fn harness_path(global: &Global, name: &str) -> Result<ExitCode, Failure> {
+    let installation = crate::host::setup::Installation::read_with(global, core_config(global)?)?;
+    let cwd = std::env::current_dir().ok();
+    let harness = installation.config.harness(cwd.as_deref());
+    let path = harness.path_of(name).map_err(Failure::Harness)?;
+    println!("{}", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tx harness new agent <name> [--from BASE] [--project] [--force]`.
+fn harness_new_agent(
+    global: &Global,
+    name: &str,
+    from: Option<&str>,
+    project: bool,
+    force: bool,
+) -> Result<ExitCode, Failure> {
+    let installation = crate::host::setup::Installation::read_with(global, core_config(global)?)?;
+    let cwd = std::env::current_dir().ok();
+    let harness = installation.config.harness(cwd.as_deref());
+    let writable_root = if project {
+        project_harness_target(cwd.as_deref())?
+    } else {
+        installation.config.directories.user_harness_dir()
+    };
+    let written = tx_harness::edit::create_agent(&harness, &writable_root, name, from, force)
+        .map_err(Failure::Harness)?;
+    println!("{}", written.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `tx harness ui [--project] [--no-nvim]`: launches the standalone `tx-harness ui` binary
+/// pre-wired with `tx`'s layered roots, live Neovim preview (with `tx-ask.lua` loaded when inside
+/// tmux), and engine tools discovery.
+fn harness_ui(global: &Global, project: bool, no_nvim: bool) -> Result<ExitCode, Failure> {
+    let installation = crate::host::setup::Installation::read_with(global, core_config(global)?)?;
+    let cwd = std::env::current_dir().ok();
+    let harness = installation.config.harness(cwd.as_deref());
+    let writable_root = if project {
+        project_harness_target(cwd.as_deref())?
+    } else {
+        installation.config.directories.user_harness_dir()
+    };
+
+    let binary = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tx-harness")))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("tx-harness"));
+
+    let mut command = Command::new(&binary);
+    command.arg("ui");
+    for root in harness.harness_roots() {
+        command.arg("--root").arg(&root.path);
+    }
+    if project && !harness.harness_roots().iter().any(|root| root.path == writable_root) {
+        command.arg("--root").arg(&writable_root);
+    }
+    command.arg("--writable").arg(&writable_root);
+
+    let tx_exe = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "tx".to_owned());
+    let tools_cmd = format!("'{}' harness ls tools", tx_exe.replace('\'', "'\\''"));
+    command.arg("--tools-cmd").arg(tools_cmd);
+
+    if !no_nvim && std::env::var_os("TMUX").is_some() {
+        command.arg("--nvim");
+        let nvim_runtime = installation.config.directories.data.join("nvim");
+        let nvim_user_file = installation.config.directories.config.join("nvim/tx.lua");
+        if nvim_runtime.is_dir() {
+            let runtime = nvim_runtime
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace(',', "\\,")
+                .replace(' ', "\\ ");
+            let user_file = nvim_user_file.to_string_lossy().replace('\'', "''");
+            let setup_cmd = format!(
+                "let g:tx_user_file = '{user_file}' | set rtp^={runtime} | runtime plugin/tx.lua"
+            );
+            command.args(["--nvim-arg", "-c", "--nvim-arg", &setup_cmd]);
+        }
+    }
+
+    let status = command.status().map_err(|error| {
+        Failure::Harness(tx_harness::HarnessError::new(
+            &binary,
+            None,
+            format!("failed to launch `{}`: {error}", binary.display()),
+        ))
+    })?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+fn project_harness_target(cwd: Option<&Path>) -> Result<std::path::PathBuf, Failure> {
+    let dir = cwd.ok_or_else(|| {
+        Failure::Harness(tx_harness::HarnessError::new(
+            Path::new(""),
+            None,
+            "cannot determine current working directory for --project",
+        ))
+    })?;
+    // Walk up to the enclosing `.git` root if present, else use `cwd`.
+    let mut cursor = dir;
+    let base = loop {
+        if cursor.join(".git").exists() {
+            break cursor;
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => break dir,
+        }
+    };
+    Ok(base.join(tx_harness::PROJECT_HARNESS_DIR))
 }
 
 /// `tx harness show <name> ...`.
@@ -452,17 +574,42 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
     // verb needs `config.yaml` for the warning: the index alone holds the shipped stamp.
     if matches!(
         invocation.verb,
-        Verb::HarnessList { .. } | Verb::HarnessShow(_) | Verb::HarnessCheck { .. }
+        Verb::HarnessList { .. }
+            | Verb::HarnessShow(_)
+            | Verb::HarnessPath { .. }
+            | Verb::HarnessNewAgent { .. }
+            | Verb::HarnessUi { .. }
+            | Verb::HarnessCheck { .. }
     ) {
         let index = Index::read(&config, crate::VERSION);
         warn_if_shipped_differ(&index, &config.directories);
     }
     match &invocation.verb {
-        Verb::HarnessList { kind } => {
-            return harness_ls(&invocation.global, *kind);
+        Verb::HarnessList { kind, origin } => {
+            return harness_ls(&invocation.global, *kind, *origin);
         }
         Verb::HarnessShow(request) => {
             return harness_show(&invocation.global, request);
+        }
+        Verb::HarnessPath { name } => {
+            return harness_path(&invocation.global, name);
+        }
+        Verb::HarnessNewAgent {
+            name,
+            from,
+            project,
+            force,
+        } => {
+            return harness_new_agent(
+                &invocation.global,
+                name,
+                from.as_deref(),
+                *project,
+                *force,
+            );
+        }
+        Verb::HarnessUi { project, no_nvim } => {
+            return harness_ui(&invocation.global, *project, *no_nvim);
         }
         Verb::HarnessCheck {
             engine,
@@ -500,6 +647,9 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         | Verb::Config { .. }
         | Verb::HarnessList { .. }
         | Verb::HarnessShow(_)
+        | Verb::HarnessPath { .. }
+        | Verb::HarnessNewAgent { .. }
+        | Verb::HarnessUi { .. }
         | Verb::HarnessCheck { .. } => {
             unreachable!()
         }

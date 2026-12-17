@@ -1993,6 +1993,7 @@ dependencies = [
 name = "tx-harness"
 version = "0.3.1"
 dependencies = [
+ "ratatui",
  "serde",
  "serde_json",
  "serde_norway",

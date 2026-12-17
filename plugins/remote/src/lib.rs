@@ -9,7 +9,8 @@ pub mod verbs;
 
 use std::sync::Arc;
 
-use tx_core::{Plugin, PluginError, Registry, validate_remote_name};
+pub use tx_client::remote::{parse_target, proxy_session_name};
+use tx_core::{Plugin, PluginError, Registry};
 
 pub const PLUGIN_ID: &str = "remote";
 
@@ -24,32 +25,9 @@ impl Plugin for RemotePlugin {
     fn register(&self, registry: &mut Registry) -> Result<(), PluginError> {
         registry.verb(Arc::new(verbs::RemoteVerb));
         registry.verb(Arc::new(verbs::RemoteProxyVerb));
+        registry.verb(Arc::new(verbs::RemoteSyncVerb));
         Ok(())
     }
-}
-
-/// Parses a `<host>:<agent>` target token.
-pub fn parse_target(token: &str) -> Result<(&str, &str), String> {
-    let Some((host, agent)) = token.split_once(':') else {
-        return Err(format!(
-            "remote target {token:?} must have the form <host>:<agent> (e.g. studio:tx-assistant)"
-        ));
-    };
-    validate_remote_name(host)?;
-    if agent.is_empty()
-        || agent.contains(':')
-        || agent
-            .chars()
-            .any(|character| character.is_whitespace() || character.is_control())
-    {
-        return Err(format!("invalid remote agent name in {token:?}"));
-    }
-    Ok((host, agent))
-}
-
-/// tmux-safe local proxy session name for `<host>:<agent>` (tmux forbids `:` in session names).
-pub fn proxy_session_name(host: &str, agent: &str) -> String {
-    format!("remote--{host}--{agent}")
 }
 
 #[cfg(test)]

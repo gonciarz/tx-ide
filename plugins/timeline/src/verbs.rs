@@ -228,10 +228,33 @@ fn tx_command(core: &TxCore, arguments: &[&str]) -> String {
         .join(" ")
 }
 
-/// Starts the resident view unless it is running, and sizes its window to the popup's inside
-/// on every attach (a resident started by an older build keeps a stale size otherwise). Callers
-/// hold the popup lock.
+const BUILD_OPTION: &str = "@tx_timeline_build";
+
+fn build_stamp() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return String::new();
+    };
+    let Ok(meta) = std::fs::metadata(exe) else {
+        return String::new();
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs());
+    format!("{}:{modified}", meta.len())
+}
+
+/// Starts the resident view unless it is running with the current binary, and sizes its window to
+/// the popup's inside on every attach (a resident started by an older build keeps a stale size
+/// otherwise). Callers hold the popup lock.
 fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
+    let stamp = build_stamp();
+    if ui.has_session(POPUP_SESSION)
+        && ui.session_option(POPUP_SESSION, BUILD_OPTION).as_deref() != Some(stamp.as_str())
+    {
+        let _ = views::close(ui, POPUP_SESSION);
+    }
     if !ui.has_session(POPUP_SESSION) {
         let argv = tx_argv(core, &[RESIDENT_VERB]);
         views::open(
@@ -248,8 +271,10 @@ fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
             },
         )
         .map_err(failed)?;
-        ui.set_session_option(POPUP_SESSION, "status", "off")
-            .map_err(failed)?;
+        for (option, value) in [("status", "off"), (BUILD_OPTION, stamp.as_str())] {
+            ui.set_session_option(POPUP_SESSION, option, value)
+                .map_err(failed)?;
+        }
     }
     let window = format!("={POPUP_SESSION}:");
     ui.run(&[
@@ -390,7 +415,18 @@ impl Verb for TimelineAttach {
             let client = attached_client.ok_or_else(|| failed("not inside tmux"))?;
             let show = Show::parse(show)
                 .ok_or_else(|| failed(format!("{}: {pick:?}", run::GOTO_OPTION)))?;
-            if let Err(reason) = ui.show_session(&client, show, name, pane) {
+            let target_session = if tx_client::remote::split_target(name).is_some() {
+                match tx_client::remote::ensure_proxy(core, &ui, name) {
+                    Ok(session) => session,
+                    Err(reason) => {
+                        ui.display_status(&client, &format!("timeline: {name}: {reason}"));
+                        return Ok(1);
+                    }
+                }
+            } else {
+                name.to_owned()
+            };
+            if let Err(reason) = ui.show_session(&client, show, &target_session, pane) {
                 ui.display_status(&client, &format!("timeline: {name}: {reason}"));
             }
         }
@@ -421,7 +457,7 @@ impl Verb for TimelineJson {
             }
         };
         let now = options.now.unwrap_or_else(tx_core::events::now);
-        let payload = run::payload(core, &mut builder(core), options.days, now).map_err(failed)?;
+        let payload = run::local_payload(core, &mut builder(core), options.days, now).map_err(failed)?;
         let text = serde_json::to_string_pretty(&payload.to_json()).map_err(failed)?;
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)

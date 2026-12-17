@@ -1,6 +1,10 @@
 //! `tx remote` and `tx _remote-proxy` CLI verbs.
 
 use serde_json::json;
+use tx_client::remote::{
+    CachedRemoteAgent, HostCache, cache_directory, remove_host_cache, write_host_cache,
+    write_host_timeline_cache,
+};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_client::views::{
@@ -90,6 +94,74 @@ impl Verb for RemoteProxyVerb {
     }
 }
 
+pub struct RemoteSyncVerb;
+
+impl Verb for RemoteSyncVerb {
+    fn name(&self) -> &'static str {
+        "_remote-sync"
+    }
+
+    fn usage(&self) -> &'static str {
+        "_remote-sync [--host <host>]   refresh local cache of remote agents (internal)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        let filter_host = match argv {
+            [] => None,
+            [flag, host] if flag == "--host" => Some(host.as_str()),
+            _ => {
+                let _ = writeln!(io.stderr, "usage: tx _remote-sync [--host <host>]");
+                return Ok(2);
+            }
+        };
+        let directory = cache_directory(core);
+        let run_directory = &core.config().directories.run;
+        let mut had_error = false;
+        for (host_name, host) in &core.config().remotes {
+            if filter_host.is_some_and(|only| only != host_name) {
+                continue;
+            }
+            if !host.enabled {
+                remove_host_cache(&directory, host_name);
+                continue;
+            }
+            match ssh::list_full_agents(run_directory, host_name, host) {
+                Ok(records) => {
+                    let remote_tag = host.effective_tag(host_name);
+                    let agents = records
+                        .into_iter()
+                        .map(|agent| CachedRemoteAgent {
+                            host: host_name.clone(),
+                            target: format!("{host_name}:{}", agent.name),
+                            remote_tag: remote_tag.clone(),
+                            agent,
+                        })
+                        .collect();
+                    let cache = HostCache {
+                        host: host_name.clone(),
+                        ssh: host.ssh.clone(),
+                        fetched_at: tx_core::events::now(),
+                        agents,
+                    };
+                    if let Err(error) = write_host_cache(&directory, &cache) {
+                        had_error = true;
+                        let _ = writeln!(io.stderr, "tx _remote-sync: {host_name}: {error}");
+                    }
+                    // Best-effort: hosts without the timeline plugin keep working for agent sync.
+                    if let Ok(timeline) = ssh::fetch_timeline_json(run_directory, host_name, host, 14) {
+                        let _ = write_host_timeline_cache(&directory, host_name, &timeline);
+                    }
+                }
+                Err(error) => {
+                    had_error = true;
+                    let _ = writeln!(io.stderr, "tx _remote-sync: {error}");
+                }
+            }
+        }
+        Ok(if had_error { 1 } else { 0 })
+    }
+}
+
 fn resolve_host<'a>(core: &'a TxCore, host_name: &str) -> Result<&'a RemoteHost, VerbError> {
     core.config().remotes.get(host_name).ok_or_else(|| {
         VerbError::Failed(format!(
@@ -152,6 +224,7 @@ fn set_host_enabled(
         .map_err(VerbError::Failed)?;
     if !new_enabled {
         let _ = ssh::disconnect(&core.config().directories.run, host_name, host);
+        remove_host_cache(&cache_directory(core), host_name);
     }
     let label = if new_enabled { "enabled" } else { "disabled" };
     let _ = writeln!(io.stdout, "{host_name}: {label}");

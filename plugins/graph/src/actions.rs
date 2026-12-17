@@ -54,7 +54,13 @@ impl Tx {
 /// need tmux (focus, artifacts).
 pub fn words(request: &Request) -> Option<Vec<String>> {
     let words: Vec<&str> = match request {
-        Request::Send { id, text, .. } => vec!["send", id.as_str(), "--", text],
+        Request::Send { id, name, text } => {
+            if tx_client::remote::split_target(name).is_some() {
+                vec!["remote", "send", name.as_str(), "--", text]
+            } else {
+                vec!["send", id.as_str(), "--", text]
+            }
+        }
         Request::Fork {
             id,
             name,
@@ -72,7 +78,13 @@ pub fn words(request: &Request) -> Option<Vec<String>> {
             }
             return Some(words);
         }
-        Request::Stop { id, .. } => vec!["stop", id.as_str()],
+        Request::Stop { id, name } => {
+            if tx_client::remote::split_target(name).is_some() {
+                vec!["remote", "stop", name.as_str()]
+            } else {
+                vec!["stop", id.as_str()]
+            }
+        }
         Request::Respawn { id, .. } => vec!["respawn", id.as_str()],
         Request::Focus { .. } | Request::Artifacts { .. } => return None,
     };

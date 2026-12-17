@@ -256,7 +256,11 @@ fn tag_style(tag: &str) -> Style {
 
 fn draw_group_header(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
     let group = &app.payload.groups[index];
-    let style = tag_style(&group.key).add_modifier(Modifier::BOLD);
+    let style = if group.key.starts_with("⇄ ") {
+        active().bold(Role::Info)
+    } else {
+        tag_style(&group.key).add_modifier(Modifier::BOLD)
+    };
     let count = app
         .visible_lanes()
         .into_iter()
@@ -277,7 +281,11 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
     let glyphs = theme.glyphs;
     let lane = &app.payload.lanes[index];
     let canvas = app.geometry.canvas;
-    let group_style = tag_style(&lane.group);
+    let group_style = if lane.group.starts_with("⇄ ") {
+        theme.style(Role::Info)
+    } else {
+        tag_style(&lane.group)
+    };
     let selected = app.cursor == Some(index);
     let muted = !app.lane_matches(lane) || app.lane_dim(lane);
     let dim = if muted {
@@ -319,7 +327,25 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
     let engine = lane.meta.split(" · ").next().unwrap_or("");
     let name_room = label_width.saturating_sub(3);
     let name: String = lane.name.chars().take(name_room).collect();
-    buffer.set_stringn(app.geometry.lanes.x + 2, y, &name, name_room, name_style);
+    if let Some((host, _)) = tx_client::remote::split_target(&lane.name) {
+        let prefix = format!("{host}:");
+        let host_style = theme.bold(Role::Info).add_modifier(dim);
+        if let Some(rest) = name.strip_prefix(&prefix) {
+            let prefix_width = prefix.chars().count();
+            buffer.set_stringn(app.geometry.lanes.x + 2, y, &prefix, name_room, host_style);
+            buffer.set_stringn(
+                app.geometry.lanes.x + 2 + prefix_width as u16,
+                y,
+                rest,
+                name_room.saturating_sub(prefix_width),
+                name_style,
+            );
+        } else {
+            buffer.set_stringn(app.geometry.lanes.x + 2, y, &name, name_room, host_style);
+        }
+    } else {
+        buffer.set_stringn(app.geometry.lanes.x + 2, y, &name, name_room, name_style);
+    }
     let after_name = name.chars().count() + 3;
     if label_width > after_name + engine.len() + 1 {
         buffer.set_stringn(

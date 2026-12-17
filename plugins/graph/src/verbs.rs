@@ -175,10 +175,32 @@ impl Verb for GraphVerb {
     }
 }
 
-/// Starts the resident graph unless it is running. Callers hold the popup lock.
+const BUILD_OPTION: &str = "@tx_graph_build";
+
+fn build_stamp() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return String::new();
+    };
+    let Ok(meta) = std::fs::metadata(exe) else {
+        return String::new();
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_secs());
+    format!("{}:{modified}", meta.len())
+}
+
+/// Starts the resident graph unless it is running with the current binary. Callers hold the
+/// popup lock.
 fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
+    let stamp = build_stamp();
     if ui.has_session(POPUP_SESSION) {
-        return Ok(());
+        if ui.session_option(POPUP_SESSION, BUILD_OPTION).as_deref() == Some(stamp.as_str()) {
+            return Ok(());
+        }
+        let _ = views::close(ui, POPUP_SESSION);
     }
     let program = tx_core::sdk::tx_bin();
     let mut arguments = core.config().cli_arguments().to_vec();
@@ -197,8 +219,10 @@ fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
         },
     )
     .map_err(failed)?;
-    ui.set_session_option(POPUP_SESSION, "status", "off")
-        .map_err(failed)?;
+    for (option, value) in [("status", "off"), (BUILD_OPTION, stamp.as_str())] {
+        ui.set_session_option(POPUP_SESSION, option, value)
+            .map_err(failed)?;
+    }
     Ok(())
 }
 

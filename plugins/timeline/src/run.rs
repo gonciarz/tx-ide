@@ -53,11 +53,35 @@ pub fn detach_session(tmux: &Ui, session: &str) -> io::Result<()> {
     tmux.detach_latest_client(session).map_err(io::Error::other)
 }
 
-/// A payload over the current records; a store error becomes an I/O error for the loop.
-pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io::Result<Payload> {
+/// A payload over this host's own local records (used by `_timeline-json` so remote caches are
+/// never re-exported across hosts).
+pub fn local_payload(
+    core: &TxCore,
+    builder: &mut Builder,
+    days: f64,
+    now: f64,
+) -> io::Result<Payload> {
     let sessions = load_sessions(core).map_err(|error: CoreError| io::Error::other(error))?;
     let transcripts = transcripts(core, &sessions);
     Ok(builder.build(&sessions, &transcripts, days, now))
+}
+
+/// A payload over the current records plus any cached remote host timelines.
+pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io::Result<Payload> {
+    let mut built = local_payload(core, builder, days, now)?;
+    tx_client::remote::trigger_refresh(core);
+    let waiting_targets: std::collections::HashSet<String> = tx_client::remote::cached_agents(core)
+        .into_iter()
+        .filter(|entry| {
+            entry.agent.state == tx_core::LlmEngineState::Idle
+                && entry.agent.idle_reason == Some(tx_core::IdleReason::Waiting)
+        })
+        .map(|entry| entry.target)
+        .collect();
+    for (host_name, remote_tag, raw) in tx_client::remote::cached_timelines(core) {
+        built.merge_remote_json(&host_name, &remote_tag, &raw, &waiting_targets);
+    }
+    Ok(built)
 }
 
 /// The minimum `days` of history the payload needs for a window of `window` minutes.
@@ -162,12 +186,17 @@ fn event_loop(
             }
         }
         if let Some((sid, name, text)) = app.send_message.take() {
-            match core
-                .resolve(&sid)
-                .and_then(|id| send_as_operator(core, &id, &text, resolve_via(core)))
-            {
-                Ok(_) => app.status = Some(sent_confirmation(&name)),
-                Err(error) => app.notice = Some(error.to_string()),
+            let outcome = if tx_client::remote::split_target(&name).is_some() {
+                tx_client::remote::send_message(core, &name, &text)
+            } else {
+                core.resolve(&sid)
+                    .and_then(|id| send_as_operator(core, &id, &text, resolve_via(core)))
+                    .map(drop)
+                    .map_err(|error| error.to_string())
+            };
+            match outcome {
+                Ok(()) => app.status = Some(sent_confirmation(&name)),
+                Err(error) => app.notice = Some(error),
             }
         }
         if let Some((key, value)) = app.save.take() {
@@ -195,7 +224,7 @@ fn event_loop(
             }
         }
         if let Some(pick) = app.goto.take() {
-            jump(app, pick, tmux, resident)?;
+            jump(app, pick, core, tmux, resident)?;
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
@@ -271,6 +300,7 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
 fn jump(
     app: &mut App,
     (show, index): (Show, usize),
+    core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
 ) -> io::Result<()> {
@@ -287,7 +317,7 @@ fn jump(
                 )
                 .map_err(|error| error.to_string())
                 .and_then(|()| detach_session(tmux, session).map_err(|e| e.to_string())),
-            None => show_here(tmux, show, &lane.name),
+            None => show_here(core, tmux, show, &lane.name),
         }
     };
     if let Err(reason) = outcome {
@@ -297,12 +327,17 @@ fn jump(
 }
 
 /// Shows session `name` from the pane this timeline runs in.
-fn show_here(tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
+fn show_here(core: &TxCore, tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
+    let session = if tx_client::remote::split_target(name).is_some() {
+        tx_client::remote::ensure_proxy(core, tmux, name)?
+    } else {
+        name.to_owned()
+    };
     let client = tmux
         .display_message("#{client_name}", None)
         .ok_or_else(|| "not inside tmux".to_owned())?;
     let pane = tmux.current_pane_id();
-    tmux.show_session(&client, show, name, pane.as_deref())
+    tmux.show_session(&client, show, &session, pane.as_deref())
 }
 
 /// Opens the highlighted lane's artifact list as a centered modal over the timeline (works for

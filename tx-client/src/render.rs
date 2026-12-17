@@ -210,6 +210,24 @@ fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
     let role = role_of(entry);
     let name_disp = trunc(entry.name(), namew);
     let pad = " ".repeat((namew - name_disp.chars().count() as i64).max(0) as usize);
+    let remote = crate::remote::split_target(entry.name());
+    let styled_name = match remote {
+        Some((host, _)) => {
+            let remote_tag = entry
+                .tags()
+                .first()
+                .map(String::as_str)
+                .unwrap_or(host);
+            let host_color = tag_ansi(remote_tag);
+            let prefix = format!("{host}:");
+            if let Some(rest) = name_disp.strip_prefix(&prefix) {
+                format!("{host_color}{BOLD}{prefix}{RESET}{rest}")
+            } else {
+                format!("{host_color}{BOLD}{name_disp}{RESET}")
+            }
+        }
+        None => name_disp,
+    };
     let colored_chips: String = entry
         .tags()
         .iter()
@@ -218,9 +236,21 @@ fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
     let started = reltime(Some(entry.created_at()), now);
     let idle = idle_cell(entry, now);
     let role_cell = format!("{}{role:<ROLE_W$}{RESET_FG}", tag_ansi(role));
-    let location = location_text(row.attached);
+    let location_cell = match (row.attached.is_empty(), remote) {
+        (true, Some((host, _))) => {
+            let remote_tag = entry
+                .tags()
+                .first()
+                .map(String::as_str)
+                .unwrap_or(host);
+            let label = trunc(&format!("⇄ {host}"), LOCATION_W as i64);
+            let loc_pad = " ".repeat(LOCATION_W.saturating_sub(label.chars().count()));
+            format!("{}{label}{RESET_FG}{loc_pad}", tag_ansi(remote_tag))
+        }
+        _ => format!("{:<LOCATION_W$}", location_text(row.attached)),
+    };
     let visual = format!(
-        "{name_disp}{pad}   {location:<LOCATION_W$} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
+        "{styled_name}{pad}   {location_cell} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
     );
     [entry.name(), &chips(entry.tags()), "L", row.target, &visual].join("\t")
 }

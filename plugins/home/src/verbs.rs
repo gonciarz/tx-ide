@@ -606,14 +606,25 @@ impl Performer<'_> {
     /// Session `name`: nested into the floor's pane alone (its end brings the TUI back, on that
     /// row), or the popup's client switched to it.
     fn show(&self, name: &str) {
+        let session = if tx_client::remote::split_target(name).is_some() {
+            match tx_client::remote::ensure_proxy(self.core, self.ui, name) {
+                Ok(proxy_session) => proxy_session,
+                Err(error) => {
+                    self.status(&format!("tx home: {name}: {error}"));
+                    return self.back(Some(name));
+                }
+            }
+        } else {
+            name.to_owned()
+        };
         let Place::Floor {
             pane, directory, ..
         } = &self.place
         else {
-            return self.switch(name);
+            return self.switch(&session);
         };
-        let Some(target) = self.ui.live_targets().remove(name) else {
-            self.status(&format!("tx home: no session {name}"));
+        let Some(target) = self.ui.live_targets().remove(&session) else {
+            self.status(&format!("tx home: no session {session}"));
             return self.back(None);
         };
         // Before the attach: a nested attach that ends at once reads it straight away.

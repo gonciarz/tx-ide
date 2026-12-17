@@ -115,10 +115,64 @@ pub fn context(
             is_assistant: is_assistant(agent),
         });
     }
+    tx_client::remote::trigger_refresh(core);
+    let remote_entries = tx_client::remote::cached_agents(core);
+    let remote_targets: std::collections::HashSet<String> = remote_entries
+        .iter()
+        .map(|entry| entry.target.clone())
+        .collect();
+    for entry in &remote_entries {
+        if entry.agent.state == LlmEngineState::Ended {
+            continue;
+        }
+        let display = entry.to_display_agent();
+        let remote_project_path = PathBuf::from(format!("remote://{}/", entry.host));
+        let project = match projects
+            .iter()
+            .position(|project| project.path == remote_project_path)
+        {
+            Some(index) => index,
+            None => {
+                projects.push(Project {
+                    name: entry.remote_tag.clone(),
+                    path: remote_project_path,
+                });
+                projects.len() - 1
+            }
+        };
+        let remote_directory_name = entry
+            .agent
+            .working_directory
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty());
+        rows.push(AgentRow {
+            id: display.id.to_string(),
+            name: entry.target.clone(),
+            tag: entry.remote_tag.clone(),
+            state: entry.agent.state,
+            waiting: entry.agent.idle_reason == Some(IdleReason::Waiting),
+            age_at: entry
+                .agent
+                .last_activity_at
+                .unwrap_or(entry.agent.created_at),
+            branch: remote_directory_name,
+            chats: 0,
+            project,
+            is_assistant: false,
+        });
+    }
     let views = tx_client::views::list(ui)
         .unwrap_or_default()
         .into_iter()
-        .filter(|view| view.kind != ViewKind::Home)
+        .filter(|view| {
+            view.kind != ViewKind::Home
+                && !(view.kind == ViewKind::Remote
+                    && view
+                        .bound
+                        .as_deref()
+                        .is_some_and(|bound| remote_targets.contains(bound)))
+        })
         .map(|view| ViewRow {
             project: project_of(&projects, &view.working_directory),
             parent: view.parent_id.map(|parent| parent.to_string()),

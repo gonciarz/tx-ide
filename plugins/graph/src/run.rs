@@ -290,7 +290,19 @@ pub fn perform_after(
     after: &str,
 ) -> Result<(), String> {
     match after.split_once(' ') {
-        Some(("focus", name)) => tmux.show_session(client, Show::Focus, name, pane),
+        Some(("focus", name)) => {
+            let session = if tx_client::remote::split_target(name).is_some() {
+                tx_client::remote::ensure_proxy_via(
+                    tmux,
+                    std::path::Path::new(&tx.program()),
+                    tx.arguments(),
+                    name,
+                )?
+            } else {
+                name.to_owned()
+            };
+            tmux.show_session(client, Show::Focus, &session, pane)
+        }
         Some(("artifacts", id)) => artifact_menu(tx, id, client),
         _ => Err(format!("unknown request {after:?}")),
     }

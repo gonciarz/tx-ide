@@ -224,6 +224,27 @@ fn current(core: &TxCore, ui: &Ui) -> Result<Vec<Mark>, VerbError> {
             marks::clear(ui, &mark.session);
         }
     }
+    tx_client::remote::trigger_refresh(core);
+    for entry in tx_client::remote::cached_agents(core) {
+        if need_of(&entry.agent) == Some(Need::Waiting) {
+            let display = entry.to_display_agent();
+            current.push(Mark {
+                session: entry.proxy_session(),
+                id: display.id.to_string(),
+                name: entry.target,
+                need: Need::Waiting,
+                since: entry
+                    .agent
+                    .last_activity_at
+                    .unwrap_or(entry.agent.last_modified_at),
+            });
+        }
+    }
+    current.sort_by(|left, right| {
+        (left.need, left.since)
+            .partial_cmp(&(right.need, right.since))
+            .expect("a finite timestamp")
+    });
     Ok(current)
 }
 
@@ -250,9 +271,14 @@ impl Attention {
         if mark.need == Need::Finished {
             marks::clear(ui, &mark.session);
         }
+        let target_session = if tx_client::remote::split_target(&mark.name).is_some() {
+            tx_client::remote::ensure_proxy(core, ui, &mark.name).map_err(failed)?
+        } else {
+            mark.name.clone()
+        };
         // Only the pane already showing it: focus's fallback would switch the whole terminal.
-        ui.focus_session(client, &mark.name)
-            .or_else(|_| ui.show_session(client, Show::Popup, &mark.name, None))
+        ui.focus_session(client, &target_session)
+            .or_else(|_| ui.show_session(client, Show::Popup, &target_session, None))
             .map_err(failed)?;
         Ok(0)
     }

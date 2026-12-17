@@ -178,7 +178,14 @@ impl Graph {
 }
 
 pub fn load_agents(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
-    core.list_agents_full(&ListFilter::new())
+    let mut agents = core.list_agents_full(&ListFilter::new())?;
+    tx_client::remote::trigger_refresh(core);
+    agents.extend(
+        tx_client::remote::cached_agents(core)
+            .into_iter()
+            .map(|entry| entry.to_display_agent()),
+    );
+    Ok(agents)
 }
 
 /// The agent's context use, from its current transcript; `None` when nothing is known.

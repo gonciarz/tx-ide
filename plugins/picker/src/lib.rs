@@ -267,11 +267,33 @@ impl Listing {
     fn gather(core: &TxCore, ui: &Ui) -> Result<Self, VerbError> {
         let (records, _) = core.refresh_all_records()?;
         views::close_orphans(ui, core).map_err(ui_failed)?;
-        let agents = records
+        tx_client::remote::trigger_refresh(core);
+        let remote_entries = tx_client::remote::cached_agents(core);
+        let remote_targets: std::collections::HashSet<String> = remote_entries
+            .iter()
+            .map(|entry| entry.target.clone())
+            .collect();
+        let mut agents: Vec<Agent> = records
             .into_iter()
             .filter(|agent| agent.state != tx_core::LlmEngineState::Ended)
             .collect();
-        let views = views::list(ui).map_err(ui_failed)?;
+        agents.extend(
+            remote_entries
+                .into_iter()
+                .filter(|entry| entry.agent.state != tx_core::LlmEngineState::Ended)
+                .map(|entry| entry.to_display_agent()),
+        );
+        let views: Vec<View> = views::list(ui)
+            .map_err(ui_failed)?
+            .into_iter()
+            .filter(|view| {
+                !(view.kind == views::ViewKind::Remote
+                    && view
+                        .bound
+                        .as_deref()
+                        .is_some_and(|bound| remote_targets.contains(bound)))
+            })
+            .collect();
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
             agents,
@@ -301,13 +323,18 @@ impl Listing {
         let (targets, attachments) = ui.live_targets_and_attachments();
         let rows: Vec<Row<'_>> = self
             .entries()
-            .map(|entry| Row {
-                entry,
-                target: targets.get(entry.name()).map_or("", String::as_str),
-                attached: attachments
-                    .iter()
-                    .find(|(name, _)| name == entry.name())
-                    .map_or(&[][..], |(_, locations)| locations.as_slice()),
+            .map(|entry| {
+                let tmux_name = tx_client::remote::split_target(entry.name())
+                    .map(|(host, agent)| tx_client::remote::proxy_session_name(host, agent));
+                let lookup = tmux_name.as_deref().unwrap_or(entry.name());
+                Row {
+                    entry,
+                    target: targets.get(lookup).map_or("", String::as_str),
+                    attached: attachments
+                        .iter()
+                        .find(|(name, _)| name == lookup)
+                        .map_or(&[][..], |(_, locations)| locations.as_slice()),
+                }
             })
             .collect();
         format!("{}\n", picker_rows(&rows, namew, now()))
@@ -503,13 +530,30 @@ impl Verb for Pick {
                     }
                 }
             }
-            if !ui.has_session(name) {
-                eprintln!("tx: session '{name}' does not exist");
-                std::thread::sleep(RETRY_PAUSE);
-                continue;
-            }
+            let session_name = if tx_client::remote::split_target(name).is_some() {
+                match tx_client::remote::ensure_proxy(core, &ui, name) {
+                    Ok(proxy_session) => proxy_session,
+                    Err(reason) => {
+                        query = returned_query.to_owned();
+                        focus_target = Some(name.to_owned());
+                        status_banner = Some(format!(
+                            "{}{BOLD} {}  {reason}{RESET}",
+                            active().ansi_fg(Role::Signal),
+                            active().glyphs.needs_you
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                if !ui.has_session(name) {
+                    eprintln!("tx: session '{name}' does not exist");
+                    std::thread::sleep(RETRY_PAUSE);
+                    continue;
+                }
+                name.to_owned()
+            };
             drop(arm_file);
-            return show_pick(&ui, choice, name);
+            return show_pick(&ui, choice, &session_name);
         }
     }
 }

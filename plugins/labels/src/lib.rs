@@ -13,6 +13,9 @@ use tx_core::{
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
 use tx_client::tmux::Ui;
+use tx_client::views::{
+    REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
+};
 
 pub const PLUGIN_ID: &str = "labels";
 
@@ -185,7 +188,7 @@ impl Verb for PaneLabel {
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            nested_label(core, theme, &inner_name, tx_id.as_deref())
+            nested_label(core, &ui, theme, &inner_name, tx_id.as_deref())
         } else {
             format!(
                 "#[{}]{}#[default]",
@@ -225,6 +228,7 @@ impl Verb for LabelProgram {
 /// tmux name when the session has no record.
 fn nested_label(
     core: &TxCore,
+    ui: &Ui,
     theme: &tx_client::theme::Theme,
     inner: &str,
     tx_id: Option<&str>,
@@ -234,6 +238,9 @@ fn nested_label(
         .and_then(|id| core.get_agent(&id).ok())
         .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok());
     let Some(session) = session else {
+        if let Some(remote_label) = remote_proxy_label(ui, theme, inner) {
+            return remote_label;
+        }
         return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
     };
     let mut label = format!(
@@ -246,6 +253,38 @@ fn nested_label(
         label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
     }
     label
+}
+
+/// Pane header for a local tmux proxy session showing a remote agent: connection mark,
+/// `<host>:<agent>`, status when not connected, and the distinct remote tag.
+fn remote_proxy_label(ui: &Ui, theme: &tx_client::theme::Theme, inner: &str) -> Option<String> {
+    let host = ui.session_option(inner, REMOTE_HOST_OPTION)?;
+    let agent = ui.session_option(inner, REMOTE_AGENT_OPTION)?;
+    let state = ui
+        .session_option(inner, REMOTE_STATE_OPTION)
+        .unwrap_or_else(|| "connecting".to_owned());
+    let tag = ui
+        .session_option(inner, REMOTE_TAG_OPTION)
+        .unwrap_or_else(|| format!("remote:{host}"));
+    let glyphs = theme.glyphs;
+    let (glyph, role, status_suffix) = match state.as_str() {
+        "connected" => (glyphs.working, Role::Working, ""),
+        "connecting" => (glyphs.starting, Role::Muted, "  connecting"),
+        "ended" => (glyphs.idle, Role::Muted, "  ended"),
+        _ => (glyphs.needs_you, Role::Signal, "  disconnected"),
+    };
+    let mut label = format!(
+        "#[{}]{glyph}#[default] #[#{{?pane_active,bold,nobold}}]{host}:{agent}#[default]",
+        theme.tmux_fg_style(role)
+    );
+    if !status_suffix.is_empty() {
+        label.push_str(&format!(
+            "#[{}]{status_suffix}#[default]",
+            theme.tmux_fg_style(role)
+        ));
+    }
+    label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(&tag)));
+    Some(label)
 }
 
 /// The state's glyph and a space: green while the agent works, the signal when it rests on the

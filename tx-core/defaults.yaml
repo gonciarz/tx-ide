@@ -22,3 +22,6 @@ harnesses: []
 
 # Project directories whose <repo>/.harness/mcp.json may declare stdio MCP servers.
 trusted_projects: []
+
+# Remote hosts carrying their own tx (`<name>: <ssh-target>` or `{ ssh, enabled, tx, tag }`).
+remotes: {}

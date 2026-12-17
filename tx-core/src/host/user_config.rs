@@ -30,7 +30,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-pub use crate::AgentDefaults;
+pub use crate::{AgentDefaults, RemoteHost};
+use crate::config::validate_remote_name;
 use serde::Deserialize;
 
 pub const FILE_NAME: &str = "config.yaml";
@@ -57,6 +58,8 @@ pub struct Config {
     pub harnesses: Vec<PathBuf>,
     #[serde(default)]
     pub trusted_projects: Vec<PathBuf>,
+    #[serde(default)]
+    pub remotes: BTreeMap<String, RemoteHost>,
     #[serde(default)]
     pub plugins: BTreeMap<String, Entry>,
 }
@@ -207,7 +210,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
     }) {
         return Ok(Config::default());
     }
-    serde_norway::from_str(text).map_err(|error| {
+    let parsed: Config = serde_norway::from_str(text).map_err(|error| {
         // Text that is no YAML at all, where the same text with other values would load: most
         // often a key such as `?` written bare.
         let hint = match serde_norway::from_str::<serde_json::Value>(text) {
@@ -215,7 +218,12 @@ pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
             Ok(_) => "",
         };
         ConfigError(format!("{}: {error}{hint}", path.display()))
-    })
+    })?;
+    for name in parsed.remotes.keys() {
+        validate_remote_name(name)
+            .map_err(|error| ConfigError(format!("{}: {error}", path.display())))?;
+    }
+    Ok(parsed)
 }
 
 /// Ids of plugins that no longer exist. Their `config.yaml` entries are ignored like any entry

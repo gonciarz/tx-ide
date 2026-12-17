@@ -48,7 +48,10 @@ pub mod worktree;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use agent::{Agent, AgentId, DefinitionChoice, RecordError, validate_name};
-pub use config::{AgentDefaults, CoreConfig, Directories, MAX_SOCKET_PATH_BYTES};
+pub use config::{
+    AgentDefaults, CoreConfig, Directories, MAX_SOCKET_PATH_BYTES, RemoteHost,
+    validate_remote_name,
+};
 pub use core::{
     CreateOptions, DeliveryReceipt, ExecutionLocation, ForkOptions, LaunchOptions, ListFilter,
     RefreshResult, SendOptions, Sender, TxCore,

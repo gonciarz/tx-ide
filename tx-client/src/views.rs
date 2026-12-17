@@ -18,6 +18,14 @@ pub const KIND_OPTION: &str = "@tx-view-kind";
 pub const HOME_FLOOR_OPTION: &str = "@tx-home-floor";
 /// RPC socket passed to `nvim --listen` by [`open`], used by [`close`] to send `:qa!`.
 pub const NVIM_SOCKET_OPTION: &str = "@tx-nvim-socket";
+/// Remote host short name (e.g. `studio`) on a [`ViewKind::Remote`] proxy session.
+pub const REMOTE_HOST_OPTION: &str = "@tx-remote-host";
+/// Remote agent name (e.g. `tx-assistant`) on a [`ViewKind::Remote`] proxy session.
+pub const REMOTE_AGENT_OPTION: &str = "@tx-remote-agent";
+/// Connection state (`connecting`, `connected`, `disconnected`, `ended`) on a remote proxy.
+pub const REMOTE_STATE_OPTION: &str = "@tx-remote-state";
+/// Display tag (e.g. `remote:studio`) on a remote proxy session.
+pub const REMOTE_TAG_OPTION: &str = "@tx-remote-tag";
 const PARENT_OPTION: &str = "@tx-view-parent";
 const BOUND_OPTION: &str = "@tx-view-bound";
 const TAGS_OPTION: &str = "@tx-view-tags";
@@ -48,10 +56,12 @@ pub enum ViewKind {
     Mockup,
     /// The resident GitHub issue board behind prefix+b.
     Board,
+    /// Local tmux proxy rendering a remote host's agent session over stdio-over-SSH.
+    Remote,
 }
 
 impl ViewKind {
-    pub const ALL: [ViewKind; 10] = [
+    pub const ALL: [ViewKind; 11] = [
         ViewKind::Home,
         ViewKind::Editor,
         ViewKind::Diff,
@@ -62,6 +72,7 @@ impl ViewKind {
         ViewKind::Tutor,
         ViewKind::Mockup,
         ViewKind::Board,
+        ViewKind::Remote,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -76,6 +87,7 @@ impl ViewKind {
             ViewKind::Tutor => "tutor",
             ViewKind::Mockup => "mockup",
             ViewKind::Board => "board",
+            ViewKind::Remote => "remote",
         }
     }
 
@@ -90,7 +102,7 @@ impl ViewKind {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "unknown view kind {0:?} (expected home, editor, diff, tour, shell, timeline, graph, tutor, mockup or board)"
+    "unknown view kind {0:?} (expected home, editor, diff, tour, shell, timeline, graph, tutor, mockup, board or remote)"
 )]
 pub struct InvalidViewKind(pub String);
 
@@ -706,6 +718,7 @@ mod tests {
             ViewKind::Timeline,
             ViewKind::Graph,
             ViewKind::Board,
+            ViewKind::Remote,
         ] {
             assert!(!kind.hosts_nested_attaches(), "{kind}");
         }

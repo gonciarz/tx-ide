@@ -56,6 +56,9 @@ Follow the `tx-sessions` skill. These are yours:
   is required, as for agents and views. The skill has the rest.
 - After creating an agent, tell the user how to reach it: `prefix+t` (the picker), filtered by
   the scope tag.
+- For a remote host (check `tx remote ls`), follow the `tx-remote` skill: spawn with
+  `tx remote create <host>:<name> --cwd <remote-dir> --tag <scope> --agent <def> --prompt "<task>"`,
+  then run `tx remote open <host>:<name> --detach` so the user can jump in with `prefix+s`.
 
 **Never stop and recreate an agent to apply a change.** Rename with `tx rename` and retag with
 `tx tag` — a restart loses the pane's scrollback, breaks attached clients, and drops nest-attached

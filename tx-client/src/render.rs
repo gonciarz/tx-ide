@@ -153,6 +153,7 @@ pub fn role_of(entry: PickerEntry<'_>) -> &'static str {
         PickerEntry::View(view) => match view.kind {
             ViewKind::Editor | ViewKind::Diff | ViewKind::Tour => "nvim",
             ViewKind::Shell => "shell",
+            ViewKind::Remote => "llm",
             ViewKind::Home
             | ViewKind::Timeline
             | ViewKind::Graph
@@ -541,6 +542,7 @@ mod tests {
             (ViewKind::Tutor, "other"),
             (ViewKind::Mockup, "other"),
             (ViewKind::Board, "other"),
+            (ViewKind::Remote, "llm"),
         ];
         assert_eq!(roles.map(|(kind, _)| kind), ViewKind::ALL);
         for (kind, role) in roles {

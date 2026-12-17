@@ -1,0 +1,290 @@
+//! SSH transport over a shared ControlMaster socket (`Compression=yes`, login-shell `PATH`
+//! bootstrap for macOS and Linux hosts).
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+
+use serde::{Deserialize, Serialize};
+use tx_core::RemoteHost;
+
+/// Keep Unix domain socket paths safely below macOS's 104-byte `sun_path` limit.
+const MAX_SOCKET_PATH_BYTES: usize = 96;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    #[error("cannot run ssh: {0}")]
+    Spawn(#[source] io::Error),
+    #[error("remote {host}: {message}")]
+    Remote { host: String, message: String },
+    #[error("remote {host}: malformed response: {detail}")]
+    Malformed { host: String, detail: String },
+}
+
+/// Server-local tmux targets of a running agent on a remote host (`tx where <agent>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLocation {
+    pub socket: String,
+    pub session_target: String,
+    pub pane_target: String,
+}
+
+/// One agent returned by remote `tx ls --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteAgent {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    #[serde(default)]
+    pub idle_reason: Option<String>,
+    pub working_directory: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// POSIX single-quoting safe for arbitrary arguments (spaces, quotes, `$`, `;`, `=`).
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Wraps `command` so the remote user's login shell loads Homebrew / `~/.local/bin` on `$PATH`.
+pub fn login_shell_command(command: &str) -> String {
+    format!("exec \"${{SHELL:-/bin/sh}}\" -lc {}", shell_quote(command))
+}
+
+/// Builds a shell-quoted remote `tx` invocation (`<host.tx> <args...>`).
+pub fn remote_tx_command(host: &RemoteHost, arguments: &[&str]) -> String {
+    let mut words = Vec::with_capacity(1 + arguments.len());
+    words.push(shell_quote(&host.tx));
+    for argument in arguments {
+        words.push(shell_quote(argument));
+    }
+    words.join(" ")
+}
+
+/// Path of the SSH ControlMaster socket for `host_name` under `run_directory`, always kept under
+/// [`MAX_SOCKET_PATH_BYTES`].
+pub fn control_socket_path(run_directory: &Path, host_name: &str) -> PathBuf {
+    let direct = run_directory.join(format!("ssh-{host_name}.sock"));
+    if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
+        return direct;
+    }
+    let hash = fnv1a_64(host_name.as_bytes());
+    run_directory.join(format!("ssh-{hash:016x}.sock"))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Common `ssh -T` flags shared across RPCs and live `tmux -C` streams.
+fn base_ssh_command(control_socket: &Path, ssh_target: &str) -> Command {
+    let mut command = Command::new("ssh");
+    command
+        .arg("-T")
+        .args(["-o", "BatchMode=yes"])
+        .args(["-o", "Compression=yes"])
+        .args(["-o", "ControlMaster=auto"])
+        .args(["-o", "ControlPersist=10m"])
+        .arg("-o")
+        .arg(format!("ControlPath={}", control_socket.display()))
+        .args(["-o", "ServerAliveInterval=15"])
+        .args(["-o", "ServerAliveCountMax=3"])
+        .args(["-o", "ConnectTimeout=10"])
+        .arg("--")
+        .arg(ssh_target);
+    command
+}
+
+/// Whether the ControlMaster socket for `host` is currently alive (local check, zero network RTT).
+pub fn is_connected(run_directory: &Path, host_name: &str, host: &RemoteHost) -> bool {
+    let socket = control_socket_path(run_directory, host_name);
+    if !socket.exists() {
+        return false;
+    }
+    Command::new("ssh")
+        .args(["-O", "check", "-S"])
+        .arg(&socket)
+        .arg("--")
+        .arg(&host.ssh)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Closes the ControlMaster connection for `host`, if active. Returns `true` if a live master was
+/// closed.
+pub fn disconnect(run_directory: &Path, host_name: &str, host: &RemoteHost) -> Result<bool, SshError> {
+    let socket = control_socket_path(run_directory, host_name);
+    if !socket.exists() {
+        return Ok(false);
+    }
+    let output = Command::new("ssh")
+        .args(["-O", "exit", "-S"])
+        .arg(&socket)
+        .arg("--")
+        .arg(&host.ssh)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(SshError::Spawn)?;
+    Ok(output.status.success())
+}
+
+/// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection.
+pub fn run_tx(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    arguments: &[&str],
+) -> Result<Output, SshError> {
+    let _ = std::fs::create_dir_all(run_directory);
+    let socket = control_socket_path(run_directory, host_name);
+    let remote_command = login_shell_command(&remote_tx_command(host, arguments));
+    base_ssh_command(&socket, &host.ssh)
+        .arg(remote_command)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(SshError::Spawn)
+}
+
+/// Runs `<host.tx> <arguments...>` and returns trimmed stdout or a descriptive error.
+pub fn run_tx_checked(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    arguments: &[&str],
+) -> Result<String, SshError> {
+    let output = run_tx(run_directory, host_name, host, arguments)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let message = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("ssh/remote command exited with {}", output.status)
+        };
+        return Err(SshError::Remote {
+            host: host_name.to_owned(),
+            message,
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Resolves a running agent's tmux targets on `host` via `tx where <agent>`.
+pub fn where_agent(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+) -> Result<RemoteLocation, SshError> {
+    let stdout = run_tx_checked(run_directory, host_name, host, &["where", agent])?;
+    parse_where_output(host_name, &stdout)
+}
+
+pub fn parse_where_output(host_name: &str, stdout: &str) -> Result<RemoteLocation, SshError> {
+    let line = stdout.lines().next().unwrap_or("").trim();
+    let mut fields = line.split('\t');
+    let (Some(socket), Some(session_target), Some(pane_target), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("unexpected `tx where` line: {line:?}"),
+        });
+    };
+    Ok(RemoteLocation {
+        socket: socket.to_owned(),
+        session_target: session_target.to_owned(),
+        pane_target: pane_target.to_owned(),
+    })
+}
+
+/// Lists agents on `host` via `tx ls [--ended] --json`.
+pub fn list_agents(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    ended: bool,
+) -> Result<Vec<RemoteAgent>, SshError> {
+    let arguments: &[&str] = if ended {
+        &["ls", "--ended", "--json"]
+    } else {
+        &["ls", "--json"]
+    };
+    let stdout = run_tx_checked(run_directory, host_name, host, arguments)?;
+    serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
+        host: host_name.to_owned(),
+        detail: format!("`tx ls --json`: {error}"),
+    })
+}
+
+/// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control
+/// mode (`tmux -C`), starting with `-f no-output` so the proxy can hydrate cleanly first.
+pub fn spawn_tmux_control(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    location: &RemoteLocation,
+) -> Result<Child, SshError> {
+    let _ = std::fs::create_dir_all(run_directory);
+    let socket = control_socket_path(run_directory, host_name);
+    let tmux_command = format!(
+        "exec tmux -S {} -C attach-session -f no-output -t {}",
+        shell_quote(&location.socket),
+        shell_quote(&location.session_target),
+    );
+    base_ssh_command(&socket, &host.ssh)
+        .arg(login_shell_command(&tmux_command))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(SshError::Spawn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_handles_metacharacters_and_single_quotes() {
+        assert_eq!(shell_quote("studio:tx-assistant"), "'studio:tx-assistant'");
+        assert_eq!(shell_quote("it's $HOME; =a"), "'it'\\''s $HOME; =a'");
+    }
+
+    #[test]
+    fn control_socket_stays_under_sun_path_limit() {
+        let short_dir = Path::new("/tmp/tx");
+        assert_eq!(
+            control_socket_path(short_dir, "studio"),
+            PathBuf::from("/tmp/tx/ssh-studio.sock")
+        );
+        let long_name = "a".repeat(80);
+        let path = control_socket_path(Path::new("/tmp/very/deep/runtime/directory"), &long_name);
+        assert!(path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+    }
+
+    #[test]
+    fn parses_tx_where_output() {
+        let location = parse_where_output("studio", "/tmp/tx/tmux.sock\t$4\t%11\n").unwrap();
+        assert_eq!(
+            location,
+            RemoteLocation {
+                socket: "/tmp/tx/tmux.sock".to_owned(),
+                session_target: "$4".to_owned(),
+                pane_target: "%11".to_owned(),
+            }
+        );
+        assert!(parse_where_output("studio", "garbage").is_err());
+    }
+}

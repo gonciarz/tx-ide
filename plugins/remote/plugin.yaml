@@ -1,0 +1,20 @@
+api: 1
+id: remote
+description: Remote agents over persistent stdio-over-SSH rendered natively in local tmux.
+tier: ide
+requires: [ide]
+needs: [ssh, tmux]
+
+verbs:
+  - name: remote
+    usage: "remote [ls|enable|disable|toggle|agents|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
+    bin: tx-remote
+    args: [remote]
+  - name: _remote-proxy
+    usage: "_remote-proxy <host> <agent>   local tmux stdio proxy for a remote agent (internal)"
+    bin: tx-remote
+    args: [_remote-proxy]
+
+resources:
+  - harness/roles/COMMON.d/remote.md
+  - harness/skills/tx-remote/SKILL.md

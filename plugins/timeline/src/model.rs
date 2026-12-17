@@ -122,9 +122,11 @@ pub struct Lane {
 }
 
 impl Lane {
-    /// The operator's hub conversation (`tx-assistant`, any `@MonDD` suffix).
+    /// The operator's hub conversation (`tx-assistant`, any `@MonDD` suffix, local or remote).
     pub fn hub(&self) -> bool {
-        SUFFIX_RX.replace(&self.name, "") == ASSISTANT_NAME
+        let base_name = tx_client::remote::split_target(&self.name)
+            .map_or(self.name.as_str(), |(_, agent)| agent);
+        SUFFIX_RX.replace(base_name, "") == ASSISTANT_NAME
     }
 }
 

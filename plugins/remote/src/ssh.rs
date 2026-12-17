@@ -272,6 +272,26 @@ pub fn list_full_agents(
     Ok(agents)
 }
 
+/// Fetches the pre-parsed timeline payload from `host` via `tx _timeline-json --days <days>`.
+pub fn fetch_timeline_json(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+    days: u32,
+) -> Result<serde_json::Value, SshError> {
+    let days_text = days.to_string();
+    let stdout = run_tx_checked(
+        run_directory,
+        host_name,
+        host,
+        &["_timeline-json", "--days", &days_text],
+    )?;
+    serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
+        host: host_name.to_owned(),
+        detail: format!("`tx _timeline-json`: {error}"),
+    })
+}
+
 /// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control
 /// mode (`tmux -C`), starting with `-f no-output` so the proxy can hydrate cleanly first.
 pub fn spawn_tmux_control(

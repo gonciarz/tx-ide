@@ -225,6 +225,174 @@ impl Payload {
             "edges": edges,
         })
     }
+
+    /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under a
+    /// distinct `⇄ <remote_tag>` group with `<host>:<name>` lane labels. Timestamps are shifted
+    /// from the remote payload's `epoch_ms` into `self.epoch`.
+    pub fn merge_remote_json(
+        &mut self,
+        host_name: &str,
+        remote_tag: &str,
+        raw: &Value,
+        waiting_targets: &HashSet<String>,
+    ) {
+        let Some(remote_epoch_ms) = raw.get("epoch_ms").and_then(Value::as_f64) else {
+            return;
+        };
+        let Some(sessions) = raw.get("sessions").and_then(Value::as_array) else {
+            return;
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        let remote_epoch = remote_epoch_ms / 1000.0;
+        let shift = (remote_epoch - self.epoch) / 60.0;
+        let group_key = format!("⇄ {remote_tag}");
+        if !self.groups.iter().any(|group| group.key == group_key) {
+            self.groups.push(Group {
+                key: group_key.clone(),
+                cube: 45,
+            });
+        }
+
+        let base_index = self.lanes.len();
+        let parse_spans = |value: Option<&Value>| -> Vec<(f64, f64)> {
+            value
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|pair| {
+                            let pair = pair.as_array()?;
+                            Some((pair.first()?.as_f64()? + shift, pair.get(1)?.as_f64()? + shift))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        for session in sessions {
+            let Some(remote_name) = session.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let remote_sid = session
+                .get("sid")
+                .and_then(Value::as_str)
+                .unwrap_or(remote_name);
+            let qualified_name = format!("{host_name}:{remote_name}");
+            let a = session.get("a").and_then(Value::as_f64).unwrap_or(0.0) + shift;
+            let b = session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift;
+            let kill = session.get("kill").and_then(Value::as_f64).map(|value| value + shift);
+            let segs = parse_spans(session.get("segs"));
+            let fsegs = parse_spans(session.get("fsegs"));
+            let work = fsegs.clone();
+            let events = session
+                .get("ev")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|entry| {
+                            let fields = entry.as_array()?;
+                            let at = fields.first()?.as_f64()? + shift;
+                            let kind = match fields.get(1)?.as_str()? {
+                                "m" => EventKind::Milestone,
+                                _ => EventKind::User,
+                            };
+                            let text = fields.get(2)?.as_str()?.to_owned();
+                            let artifact = fields
+                                .get(3)
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            Some(Event {
+                                at,
+                                kind,
+                                text,
+                                artifact,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            self.lanes.push(Lane {
+                sid: format!("{host_name}__{remote_sid}"),
+                name: qualified_name.clone(),
+                group: group_key.clone(),
+                meta: session
+                    .get("meta")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                metadata: Metadata::default(),
+                blurb: session
+                    .get("blurb")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                state: session
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("idle")
+                    .to_owned(),
+                waiting: waiting_targets.contains(&qualified_name),
+                sys: session.get("sys").and_then(Value::as_u64) == Some(1),
+                live: session.get("live").and_then(Value::as_u64) == Some(1),
+                kill,
+                a,
+                b,
+                segs,
+                fsegs,
+                work,
+                events,
+                rows: Vec::new(),
+            });
+        }
+
+        let added_count = self.lanes.len() - base_index;
+        if let Some(edges) = raw.get("edges").and_then(Value::as_array) {
+            for edge in edges {
+                let Some(fields) = edge.as_array() else {
+                    continue;
+                };
+                let (Some(at), Some(from_raw), Some(to_raw), Some(token), Some(snippet), Some(kind_str)) = (
+                    fields.first().and_then(Value::as_f64),
+                    fields.get(1).and_then(Value::as_i64),
+                    fields.get(2).and_then(Value::as_u64),
+                    fields.get(3).and_then(Value::as_str),
+                    fields.get(4).and_then(Value::as_str),
+                    fields.get(5).and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                let to_offset = to_raw as usize;
+                if to_offset >= added_count {
+                    continue;
+                }
+                let from = if from_raw >= 0 && (from_raw as usize) < added_count {
+                    Some(base_index + from_raw as usize)
+                } else {
+                    None
+                };
+                let kind = match kind_str {
+                    "spawn" => EdgeKind::Spawn,
+                    "resume" => EdgeKind::Resume,
+                    _ => EdgeKind::Message,
+                };
+                self.edges.push(Edge {
+                    at: at + shift,
+                    from,
+                    to: base_index + to_offset,
+                    token: token.to_owned(),
+                    snippet: snippet.to_owned(),
+                    kind,
+                });
+            }
+        }
+        if let Some(remote_t1) = raw.get("t1").and_then(Value::as_f64) {
+            self.t1 = self.t1.max(remote_t1 + shift);
+        }
+    }
 }
 
 /// The lane's turn spans in window minutes: open turns run to `end` (now, or the kill) but no

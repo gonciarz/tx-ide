@@ -3,6 +3,7 @@
 use serde_json::json;
 use tx_client::remote::{
     CachedRemoteAgent, HostCache, cache_directory, remove_host_cache, write_host_cache,
+    write_host_timeline_cache,
 };
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -145,6 +146,10 @@ impl Verb for RemoteSyncVerb {
                     if let Err(error) = write_host_cache(&directory, &cache) {
                         had_error = true;
                         let _ = writeln!(io.stderr, "tx _remote-sync: {host_name}: {error}");
+                    }
+                    // Best-effort: hosts without the timeline plugin keep working for agent sync.
+                    if let Ok(timeline) = ssh::fetch_timeline_json(run_directory, host_name, host, 14) {
+                        let _ = write_host_timeline_cache(&directory, host_name, &timeline);
                     }
                 }
                 Err(error) => {

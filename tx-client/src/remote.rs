@@ -134,6 +134,10 @@ pub fn host_cache_path(directory: &Path, host: &str) -> PathBuf {
     directory.join(format!("{host}.json"))
 }
 
+pub fn host_timeline_cache_path(directory: &Path, host: &str) -> PathBuf {
+    directory.join(format!("{host}-timeline.json"))
+}
+
 /// Atomically writes `<directory>/<host>.json`.
 pub fn write_host_cache(directory: &Path, cache: &HostCache) -> io::Result<()> {
     std::fs::create_dir_all(directory)?;
@@ -145,9 +149,26 @@ pub fn write_host_cache(directory: &Path, cache: &HostCache) -> io::Result<()> {
     std::fs::rename(&temporary, &destination)
 }
 
-/// Removes `<directory>/<host>.json` when a host is disabled or removed.
+/// Atomically writes `<directory>/<host>-timeline.json`.
+pub fn write_host_timeline_cache(
+    directory: &Path,
+    host: &str,
+    payload: &serde_json::Value,
+) -> io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let destination = host_timeline_cache_path(directory, host);
+    let temporary = directory.join(format!(".{host}-timeline.{}.tmp", std::process::id()));
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&temporary, encoded)?;
+    std::fs::rename(&temporary, &destination)
+}
+
+/// Removes `<directory>/<host>.json` and `<directory>/<host>-timeline.json` when a host is
+/// disabled or removed.
 pub fn remove_host_cache(directory: &Path, host: &str) {
     let _ = std::fs::remove_file(host_cache_path(directory, host));
+    let _ = std::fs::remove_file(host_timeline_cache_path(directory, host));
 }
 
 /// Whether the `remote` plugin is active and at least one remote host is enabled in `config.yaml`.
@@ -182,6 +203,34 @@ pub fn cached_agents(core: &TxCore) -> Vec<CachedRemoteAgent> {
         }
     }
     entries
+}
+
+/// Reads cached timeline JSON payloads for all currently enabled hosts as
+/// `(host_name, remote_tag, payload)`. Pure local disk reads — never blocks on SSH.
+pub fn cached_timelines(core: &TxCore) -> Vec<(String, String, serde_json::Value)> {
+    if !available(core) {
+        return Vec::new();
+    }
+    let directory = cache_directory(core);
+    let mut timelines = Vec::new();
+    for (host_name, host) in &core.config().remotes {
+        if !host.enabled {
+            continue;
+        }
+        let path = host_timeline_cache_path(&directory, host_name);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        timelines.push((
+            host_name.clone(),
+            host.effective_tag(host_name),
+            payload,
+        ));
+    }
+    timelines
 }
 
 /// Triggers an asynchronous background refresh (`tx _remote-sync`) at most once every

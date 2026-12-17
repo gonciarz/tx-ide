@@ -126,7 +126,12 @@ pub fn context(
             continue;
         }
         let display = entry.to_display_agent();
-        let remote_project_path = PathBuf::from(format!("remote://{}/", entry.host));
+        let remote_ssh = core
+            .config()
+            .remotes
+            .get(&entry.host)
+            .map_or(entry.host.as_str(), |host| host.ssh.as_str());
+        let remote_project_path = PathBuf::from(format!("remote://{remote_ssh}"));
         let project = match projects
             .iter()
             .position(|project| project.path == remote_project_path)

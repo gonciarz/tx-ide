@@ -1,0 +1,55 @@
+---
+name: tx-remote
+description: Use when asked to list, spawn, open, message, stop, or toggle remote agents on another host (e.g. `studio`). Covers `<host>:<agent>` addressing, spawning on the remote host's own harness, and opening the local tmux proxy for the operator.
+---
+
+# Remote agents (`tx remote`)
+
+Remote agents live on the host where they were created — that machine is the single source of truth
+for their `tx` record, tmux session, harness, repos, worktrees, and archive. Locally, `tx remote`
+connects over a shared compressed SSH ControlMaster and renders each opened remote agent inside a
+normal local `tx` tmux session (`remote--<host>--<agent>`, labeled `<host>:<agent>` with its
+separate `remote:<host>` tag).
+
+## Discover hosts and running remote agents
+
+```bash
+tx remote ls                        # configured hosts, SSH targets, enabled/disabled, tag
+tx remote agents                    # running agents on all enabled hosts (`<host>:<agent>`)
+tx remote agents <host> [--ended]   # running or ended agents on one host
+tx remote enable|disable|toggle <host>
+```
+
+## Spawn a remote agent and expose it locally
+
+Every remote agent uses the **remote host's own** harness (`--agent`, roles, skills, MCP), repos,
+and worktrees. `--cwd` must be a checkout path on the remote host (check `tx remote agents <host>`
+for existing repo paths if unsure).
+
+```bash
+tx remote create <host>:<name> --cwd <remote-repo> --tag <scope> \
+  --agent developer --prompt "<single-line task>"
+tx remote open <host>:<name> --detach
+```
+
+- Always pass `--detach` when running from `tx-assistant` or another background agent so the local
+  proxy session (`remote--<host>--<name>`) starts and connects cleanly without yanking the
+  operator's current pane.
+- Tell the operator the `<host>:<name>` target and that they can jump straight into it via
+  `prefix+s` (or `tx remote open <host>:<name>`).
+- Pass `--engine`, `--model`, `--effort`, or extra `--tag` flags to `tx remote create` just like
+  `tx create`; they forward verbatim to the remote host's `tx`.
+
+## Open, message, stop, and disconnect
+
+```bash
+tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]
+tx remote attach <host>:<agent>                   # open and attach directly outside tmux
+tx remote send <host>:<agent> -- "<message>"
+tx remote interrupt <host>:<agent>
+tx remote stop <host>:<agent>                     # stops the agent on the remote host
+tx remote disconnect <host>                       # drops SSH; open local proxies keep scrollback
+```
+
+Closing a local proxy session (`q` while disconnected or `tx ui view close remote--<host>--<agent>`)
+only closes the local proxy — it never stops the remote agent.

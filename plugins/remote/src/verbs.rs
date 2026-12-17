@@ -19,7 +19,7 @@ subcommands:
   ls                                             list configured remote hosts and status
   enable <host> | disable <host> | toggle <host> switch a remote host on or off in config.yaml
   agents [<host>] [--ended] [--json]             list agents on enabled remote host(s)
-  open <host>:<agent> [--show focus|attach-to|popup]
+  open <host>:<agent> [--show focus|attach-to|popup] [--detach]
                                                  open or focus local tmux proxy for a remote agent
   attach <host>:<agent>                          open and attach terminal to a remote agent
   create <host>:<name> [tx create flags...]      create an agent on <host> using its own harness
@@ -258,6 +258,7 @@ fn open_remote_agent(
 ) -> Result<i32, VerbError> {
     let mut target_token: Option<&str> = None;
     let mut show_mode = Show::Focus;
+    let mut detach = false;
     let mut index = 0;
     while index < argv.len() {
         match argv[index].as_str() {
@@ -273,13 +274,20 @@ fn open_remote_agent(
                 })?;
                 index += 2;
             }
+            "--detach" => {
+                detach = true;
+                index += 1;
+            }
             value if value.starts_with('-') => {
                 let _ = writeln!(io.stderr, "tx remote open: unknown flag {value:?}");
                 return Ok(2);
             }
             value => {
                 if target_token.replace(value).is_some() {
-                    let _ = writeln!(io.stderr, "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup]");
+                    let _ = writeln!(
+                        io.stderr,
+                        "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]"
+                    );
                     return Ok(2);
                 }
                 index += 1;
@@ -287,7 +295,10 @@ fn open_remote_agent(
         }
     }
     let Some(target_token) = target_token else {
-        let _ = writeln!(io.stderr, "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup]");
+        let _ = writeln!(
+            io.stderr,
+            "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]"
+        );
         return Ok(2);
     };
     let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
@@ -331,17 +342,17 @@ fn open_remote_agent(
         }
     }
 
-    if ui.inside() {
-        let client = ui
-            .display_message("#{client_name}", None)
-            .ok_or_else(|| VerbError::Failed("no active tmux client".to_owned()))?;
+    if !detach
+        && ui.inside()
+        && let Some(client) = ui.display_message("#{client_name}", None)
+    {
         let pane = std::env::var("TMUX_PANE").ok();
         ui.show_session(&client, show_mode, &session, pane.as_deref())
             .map_err(VerbError::Failed)?;
         return Ok(0);
     }
 
-    if direct_attach {
+    if !detach && direct_attach {
         let error = ui.attach_exec(&format!("={session}"));
         return Err(VerbError::Failed(format!("cannot attach tmux: {error}")));
     }

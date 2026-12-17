@@ -83,8 +83,9 @@ verbs:
   harness path NAME                                                 print the winning file path for NAME
   harness new agent NAME [--from BASE] [--project] [--force]        create a starter agents/NAME.md (or clone BASE) in
                                                                     <config>/harness (or <repo>/.harness with --project)
-  harness ui [--project]                                            open the standalone `tx-harness ui` capability matrix
-                                                                    pre-wired with tx's layered roots and engine tools
+  harness ui [--project] [--no-nvim]                                open the standalone `tx-harness ui` capability matrix
+                                                                    with a live Neovim preview pane (inside tmux, with
+                                                                    tx-ask `<leader>aq` support) and engine tools
   harness check [--engine ENGINE | --plugins] [NAME|ID]...          validate the harness (agents, roles, skills, MCP servers),
                                                                     all of it or those named, and with no name the
                                                                     installed plugins too; path:line per problem, exit 1;
@@ -274,9 +275,10 @@ pub enum Verb {
         project: bool,
         force: bool,
     },
-    /// `harness ui [--project]`: open the standalone `tx-harness ui` matrix over tx's roots.
+    /// `harness ui [--project] [--no-nvim]`: open the standalone `tx-harness ui` matrix over tx's roots.
     HarnessUi {
         project: bool,
+        no_nvim: bool,
     },
     /// `harness check [--engine E | --plugins] [NAME]...`: validate the harness, all of it or
     /// the entries named, and with no name the plugins too; with an engine, also what it adds or
@@ -613,16 +615,18 @@ fn parse_harness_new(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     })
 }
 
-/// `harness ui [--project]`.
+/// `harness ui [--project] [--no-nvim]`.
 fn parse_harness_ui(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let mut project = false;
+    let mut no_nvim = false;
     while let Some(word) = cursor.next() {
         match word {
             "--project" => project = true,
+            "--no-nvim" => no_nvim = true,
             other => return Err(usage(format!("harness ui: unexpected argument {other:?}"))),
         }
     }
-    Ok(Verb::HarnessUi { project })
+    Ok(Verb::HarnessUi { project, no_nvim })
 }
 
 /// `harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]`.
@@ -1402,7 +1406,17 @@ mod tests {
         );
         assert_eq!(
             parse_str("harness ui --project").unwrap().verb,
-            Verb::HarnessUi { project: true }
+            Verb::HarnessUi {
+                project: true,
+                no_nvim: false,
+            }
+        );
+        assert_eq!(
+            parse_str("harness ui --no-nvim").unwrap().verb,
+            Verb::HarnessUi {
+                project: false,
+                no_nvim: true,
+            }
         );
         assert!(parse_str("harness ls bogus").is_err());
         assert_eq!(

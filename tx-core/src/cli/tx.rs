@@ -457,9 +457,10 @@ fn harness_new_agent(
     Ok(ExitCode::SUCCESS)
 }
 
-/// `tx harness ui [--project]`: launches the standalone `tx-harness ui` binary pre-wired with
-/// `tx`'s layered roots and engine tools discovery.
-fn harness_ui(global: &Global, project: bool) -> Result<ExitCode, Failure> {
+/// `tx harness ui [--project] [--no-nvim]`: launches the standalone `tx-harness ui` binary
+/// pre-wired with `tx`'s layered roots, live Neovim preview (with `tx-ask.lua` loaded when inside
+/// tmux), and engine tools discovery.
+fn harness_ui(global: &Global, project: bool, no_nvim: bool) -> Result<ExitCode, Failure> {
     let installation = crate::host::setup::Installation::read_with(global, core_config(global)?)?;
     let cwd = std::env::current_dir().ok();
     let harness = installation.config.harness(cwd.as_deref());
@@ -490,6 +491,24 @@ fn harness_ui(global: &Global, project: bool) -> Result<ExitCode, Failure> {
         .unwrap_or_else(|_| "tx".to_owned());
     let tools_cmd = format!("'{}' harness ls tools", tx_exe.replace('\'', "'\\''"));
     command.arg("--tools-cmd").arg(tools_cmd);
+
+    if !no_nvim && std::env::var_os("TMUX").is_some() {
+        command.arg("--nvim");
+        let nvim_runtime = installation.config.directories.data.join("nvim");
+        let nvim_user_file = installation.config.directories.config.join("nvim/tx.lua");
+        if nvim_runtime.is_dir() {
+            let runtime = nvim_runtime
+                .to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace(',', "\\,")
+                .replace(' ', "\\ ");
+            let user_file = nvim_user_file.to_string_lossy().replace('\'', "''");
+            let setup_cmd = format!(
+                "let g:tx_user_file = '{user_file}' | set rtp^={runtime} | runtime plugin/tx.lua"
+            );
+            command.args(["--nvim-arg", "-c", "--nvim-arg", &setup_cmd]);
+        }
+    }
 
     let status = command.status().map_err(|error| {
         Failure::Harness(tx_harness::HarnessError::new(
@@ -589,8 +608,8 @@ fn run(invocation: Invocation) -> Result<ExitCode, Failure> {
                 *force,
             );
         }
-        Verb::HarnessUi { project } => {
-            return harness_ui(&invocation.global, *project);
+        Verb::HarnessUi { project, no_nvim } => {
+            return harness_ui(&invocation.global, *project, *no_nvim);
         }
         Verb::HarnessCheck {
             engine,

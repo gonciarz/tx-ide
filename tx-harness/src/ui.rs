@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::edit::{self, AgentListField};
+use crate::ui_preview::{NvimBridge, render_markdown};
 use crate::{
     DefinitionChoice, Harness, HarnessError, MCP_FILE, McpServer, ROLES_DIR, ROLE_SUFFIX,
     SKILLS_DIR, SKILL_FILE, SkillProvider, is_bare_name, read_agent, read_mcp, read_role,
@@ -57,6 +58,13 @@ pub struct UiOptions {
     /// Optional shell command (e.g. `tx harness ls tools`) run in the background to enrich the
     /// built-in tool list and MCP server tool listings without blocking startup.
     pub tools_command: Option<String>,
+    /// Connect to an existing `nvim --listen <sock>` server for live side-panel previews.
+    pub nvim_server: Option<PathBuf>,
+    /// When true and `$TMUX` is set (and `nvim_server` is `None`), automatically open a right-hand
+    /// `nvim` preview pane in the current tmux window and close it on exit.
+    pub nvim_pane: bool,
+    /// Additional arguments passed to the spawned companion `nvim` (e.g. `-c` runtimepath setup).
+    pub nvim_args: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +196,11 @@ struct App {
     mode: Mode,
     status: Option<StatusMessage>,
     tools_rx: Option<Receiver<ToolsDiscovery>>,
+    preview_target: PreviewTarget,
+    side_preview: bool,
+    side_scroll: usize,
+    last_terminal_width: u16,
+    nvim: Option<NvimBridge>,
     should_quit: bool,
 }
 
@@ -208,10 +221,298 @@ impl App {
             mode: Mode::Normal,
             status: None,
             tools_rx,
+            preview_target: PreviewTarget::Row,
+            side_preview: true,
+            side_scroll: 0,
+            last_terminal_width: 0,
+            nvim: None,
             should_quit: false,
         };
         app.rebuild_rows(None);
+        app.start_nvim_bridge();
         Ok(app)
+    }
+
+    fn start_nvim_bridge(&mut self) {
+        if self.options.nvim_server.is_none() && !self.options.nvim_pane {
+            return;
+        }
+        let initial_path = self.resolve_direct_preview_path(self.preview_target);
+        match NvimBridge::start(
+            self.options.nvim_server.clone(),
+            self.options.nvim_pane,
+            &self.options.nvim_args,
+            initial_path.as_deref(),
+        ) {
+            Ok(Some(bridge)) => {
+                self.nvim = Some(bridge);
+                self.sync_nvim_preview(true);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.set_status(format!("nvim preview unavailable: {error}"), true);
+            }
+        }
+    }
+
+    /// Direct on-disk file path when the focused target already has a clean markdown file (used
+    /// for initial `nvim` startup before `preview_dir` exists).
+    fn resolve_direct_preview_path(&self, target: PreviewTarget) -> Option<PathBuf> {
+        match target {
+            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Row => {
+                let item = self.focused_item()?;
+                match item.section {
+                    SectionKind::Skills => self
+                        .options
+                        .harness
+                        .skill_directories()
+                        .ok()?
+                        .get(&item.name)
+                        .map(|dir| dir.join(SKILL_FILE)),
+                    SectionKind::Roles => {
+                        let role = self.options.harness.role(&item.name).ok()?;
+                        if role.fragment_paths.is_empty() && role.local_paths.is_empty() {
+                            Some(role.path)
+                        } else {
+                            None
+                        }
+                    }
+                    SectionKind::Mcp | SectionKind::Tools => None,
+                }
+            }
+        }
+    }
+
+    /// Updates the companion Neovim preview buffer (if connected) to match the current cursor and
+    /// `preview_target`.
+    fn sync_nvim_preview(&mut self, force: bool) {
+        if self.nvim.is_none() {
+            return;
+        }
+        let target = self.preview_target;
+        let path = match target {
+            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Row => {
+                let Some(item) = self.focused_item().cloned() else {
+                    return;
+                };
+                match item.section {
+                    SectionKind::Skills => self
+                        .options
+                        .harness
+                        .skill_directories()
+                        .ok()
+                        .and_then(|dirs| dirs.get(&item.name).map(|dir| dir.join(SKILL_FILE))),
+                    SectionKind::Roles => match self.options.harness.role(&item.name) {
+                        Ok(role) if role.fragment_paths.is_empty() && role.local_paths.is_empty() => {
+                            Some(role.path)
+                        }
+                        _ => {
+                            let (_, markdown) = self.build_row_markdown();
+                            self.nvim.as_ref().and_then(|bridge| {
+                                bridge.write_preview_file(&format!("role-{}.md", item.name), &markdown)
+                            })
+                        }
+                    },
+                    SectionKind::Mcp => {
+                        let (_, markdown) = self.build_row_markdown();
+                        self.nvim.as_ref().and_then(|bridge| {
+                            bridge.write_preview_file(&format!("mcp-{}.md", item.name), &markdown)
+                        })
+                    }
+                    SectionKind::Tools => {
+                        let (_, markdown) = self.build_row_markdown();
+                        self.nvim.as_ref().and_then(|bridge| {
+                            bridge.write_preview_file(&format!("tool-{}.md", item.name), &markdown)
+                        })
+                    }
+                }
+            }
+        };
+        if let (Some(bridge), Some(path)) = (self.nvim.as_mut(), path) {
+            bridge.show_file(&path, force);
+        }
+    }
+
+    /// Builds `(title, markdown_text)` for the currently focused row (Skill / Role / MCP / Tool).
+    fn build_row_markdown(&self) -> (String, String) {
+        let Some(item) = self.focused_item() else {
+            return self.build_agent_markdown();
+        };
+        let mut out = String::new();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role(&item.name) {
+                Ok(role) => {
+                    out.push_str(&format!("# Role: {}\n\n", item.name));
+                    out.push_str(&format!("- **Source:** `{}`\n", role.path.display()));
+                    if !role.fragment_paths.is_empty() {
+                        let fragments: Vec<String> = role
+                            .fragment_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Drop-in fragments:** {}\n", fragments.join(", ")));
+                    }
+                    if !role.local_paths.is_empty() {
+                        let locals: Vec<String> = role
+                            .local_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Local extensions:** {}\n", locals.join(", ")));
+                    }
+                    out.push_str(&format!(
+                        "- **Granted skills:** {}\n",
+                        if role.skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            role.skills.join(", ")
+                        }
+                    ));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    out.push_str(&format!(
+                        "- **Used by:** {}\n\n---\n\n",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    out.push_str(&role.body);
+                }
+                Err(error) => out.push_str(&format!("# Role: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Skills => match self.options.harness.skill(&item.name) {
+                Ok(skill) => {
+                    let skill_file = skill.directory.join(SKILL_FILE);
+                    match fs::read_to_string(&skill_file) {
+                        Ok(raw) => out.push_str(&raw),
+                        Err(error) => {
+                            out.push_str(&format!("# Skill: {}\n\nRead error: {error}\n", item.name))
+                        }
+                    }
+                }
+                Err(error) => out.push_str(&format!("# Skill: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Mcp => match self.options.harness.mcp_servers() {
+                Ok(servers) => match servers.get(&item.name) {
+                    Some((server, path)) => {
+                        out.push_str(&format!("# MCP Server: {}\n\n", item.name));
+                        out.push_str(&format!("- **Source:** `{}`\n", path.display()));
+                        match server {
+                            McpServer::Http { url, headers } => {
+                                out.push_str("- **Transport:** `http`\n");
+                                out.push_str(&format!("- **URL:** `{url}`\n"));
+                                if !headers.is_empty() {
+                                    let keys: Vec<&str> =
+                                        headers.keys().map(String::as_str).collect();
+                                    out.push_str(&format!("- **Headers:** {}\n", keys.join(", ")));
+                                }
+                            }
+                            McpServer::Stdio { command, args, env } => {
+                                out.push_str("- **Transport:** `stdio`\n");
+                                out.push_str(&format!("- **Command:** `{command}`\n"));
+                                if !args.is_empty() {
+                                    out.push_str(&format!("- **Args:** `{}`\n", args.join(" ")));
+                                }
+                                if !env.is_empty() {
+                                    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                                    out.push_str(&format!("- **Env:** {}\n", keys.join(", ")));
+                                }
+                            }
+                        }
+                        let used_by: Vec<&str> = self
+                            .snapshot
+                            .agents
+                            .iter()
+                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .map(|agent| agent.name.as_str())
+                            .collect();
+                        out.push_str(&format!(
+                            "- **Used by:** {}\n\n## Tools\n\n",
+                            if used_by.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                used_by.join(", ")
+                            }
+                        ));
+                        match self.snapshot.mcp_tools.get(&item.name) {
+                            Some(tools) if !tools.is_empty() => {
+                                for (tool, description) in tools {
+                                    if description.is_empty() {
+                                        out.push_str(&format!("- `{tool}`\n"));
+                                    } else {
+                                        out.push_str(&format!("- `{tool}` — {description}\n"));
+                                    }
+                                }
+                            }
+                            _ if self.tools_rx.is_some() => {
+                                out.push_str("Discovering MCP tools in background…\n");
+                            }
+                            _ => {
+                                out.push_str("(no live tool listing available)\n");
+                            }
+                        }
+                        out.push_str("\n## mcp.json\n\n```json\n");
+                        if let Ok(raw) = fs::read_to_string(path) {
+                            out.push_str(&raw);
+                            if !raw.ends_with('\n') {
+                                out.push('\n');
+                            }
+                        }
+                        out.push_str("```\n");
+                    }
+                    None => out.push_str(&format!("# MCP Server: {}\n\nNot found.\n", item.name)),
+                },
+                Err(error) => out.push_str(&format!("# MCP Server: {}\n\nError: {error}\n", item.name)),
+            },
+            SectionKind::Tools => {
+                out.push_str(&format!("# Built-in Tool: {}\n\n", item.name));
+                out.push_str(&format!("{}\n\n", item.description));
+                let used_by: Vec<&str> = self
+                    .snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                    .map(|agent| agent.name.as_str())
+                    .collect();
+                out.push_str(&format!(
+                    "- **Kind:** Engine built-in tool (defined by Claude/Codex)\n- **Enabled on:** {}\n",
+                    if used_by.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        used_by.join(", ")
+                    }
+                ));
+            }
+        }
+        (format!("{}: {}", item.section.title(), item.name), out)
+    }
+
+    /// Builds `(title, markdown_text)` for the currently focused agent.
+    fn build_agent_markdown(&self) -> (String, String) {
+        let Some(agent) = self.focused_agent() else {
+            return ("Agent".to_owned(), "No agent selected.\n".to_owned());
+        };
+        let mut out = String::new();
+        if let Some(error) = &agent.parse_error {
+            out.push_str(&format!("# Agent: {}\n\nError: {error}\n", agent.name));
+        } else {
+            match fs::read_to_string(&agent.path) {
+                Ok(raw) => out.push_str(&raw),
+                Err(error) => {
+                    out.push_str(&format!("# Agent: {}\n\nRead error: {error}\n", agent.name))
+                }
+            }
+        }
+        (format!("Agent: {} ({})", agent.name, agent.origin_tag()), out)
     }
 
     fn set_status(&mut self, text: impl Into<String>, is_error: bool) {
@@ -255,6 +556,8 @@ impl App {
                     self.selected_agent = 0;
                 }
                 self.rebuild_rows(previous_item.as_ref().map(|(section, name)| (*section, name.as_str())));
+                self.side_scroll = 0;
+                self.sync_nvim_preview(true);
             }
             Err(error) => self.set_status(error.to_string(), true),
         }
@@ -278,6 +581,7 @@ impl App {
                     .as_ref()
                     .map(|(section, name)| (*section, name.as_str())),
             );
+            self.sync_nvim_preview(true);
         }
     }
 
@@ -1095,6 +1399,8 @@ impl App {
                     }
                     _ => {}
                 }
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
                 return None;
             }
             Mode::NewName(buffer) => {
@@ -1209,22 +1515,74 @@ impl App {
                     self.should_quit = true;
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
-            KeyCode::Left | KeyCode::Char('h') => self.move_agent(-1),
-            KeyCode::Right | KeyCode::Char('l') => self.move_agent(1),
-            KeyCode::Tab => self.move_section(1),
-            KeyCode::BackTab => self.move_section(-1),
-            KeyCode::PageUp => self.move_row(-10),
-            KeyCode::PageDown => self.move_row(10),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_row(-1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_row(1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.move_agent(-1);
+                if self.preview_target == PreviewTarget::Agent {
+                    self.side_scroll = 0;
+                }
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.move_agent(1);
+                if self.preview_target == PreviewTarget::Agent {
+                    self.side_scroll = 0;
+                }
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Tab => {
+                self.move_section(1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::BackTab => {
+                self.move_section(-1);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::PageUp => {
+                self.move_row(-10);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::PageDown => {
+                self.move_row(10);
+                self.side_scroll = 0;
+                self.sync_nvim_preview(false);
+            }
+            KeyCode::Char('[') => {
+                self.side_scroll = self.side_scroll.saturating_sub(5);
+            }
+            KeyCode::Char(']') => {
+                self.side_scroll = self.side_scroll.saturating_add(5);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.side_scroll = self.side_scroll.saturating_sub(10);
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.side_scroll = self.side_scroll.saturating_add(10);
+            }
             KeyCode::Home | KeyCode::Char('g') => {
                 if let Some(first) = self.first_item_row() {
                     self.selected_row = first;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
                 }
             }
             KeyCode::End | KeyCode::Char('G') => {
                 if let Some(last) = self.last_item_row() {
                     self.selected_row = last;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
                 }
             }
             KeyCode::Char(' ') | KeyCode::Enter => self.toggle_focused_cell(),
@@ -1243,9 +1601,42 @@ impl App {
                     "showing active & local skills"
                 };
                 self.set_status(label, false);
+                self.sync_nvim_preview(false);
             }
-            KeyCode::Char('v') => self.open_preview(PreviewTarget::Row),
-            KeyCode::Char('V') => self.open_preview(PreviewTarget::Agent),
+            KeyCode::Char('v') => {
+                if self.nvim.is_some() {
+                    self.preview_target = PreviewTarget::Row;
+                    self.sync_nvim_preview(true);
+                    self.set_status("nvim preview: following focused row", false);
+                } else if self.last_terminal_width >= 100 {
+                    if self.side_preview && self.preview_target == PreviewTarget::Row {
+                        self.side_preview = false;
+                    } else {
+                        self.side_preview = true;
+                        self.preview_target = PreviewTarget::Row;
+                        self.side_scroll = 0;
+                    }
+                } else {
+                    self.open_preview(PreviewTarget::Row);
+                }
+            }
+            KeyCode::Char('V') => {
+                if self.nvim.is_some() {
+                    self.preview_target = PreviewTarget::Agent;
+                    self.sync_nvim_preview(true);
+                    self.set_status("nvim preview: following focused agent", false);
+                } else if self.last_terminal_width >= 100 {
+                    if self.side_preview && self.preview_target == PreviewTarget::Agent {
+                        self.side_preview = false;
+                    } else {
+                        self.side_preview = true;
+                        self.preview_target = PreviewTarget::Agent;
+                        self.side_scroll = 0;
+                    }
+                } else {
+                    self.open_preview(PreviewTarget::Agent);
+                }
+            }
             KeyCode::Char('c') => self.run_check_overlay(),
             KeyCode::Char('n') => {
                 self.mode = Mode::NewName(String::new());
@@ -1322,6 +1713,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.last_terminal_width = area.width;
         if let Mode::Overlay {
             title,
             lines,
@@ -1329,11 +1721,9 @@ impl App {
             ..
         } = &self.mode
         {
-            let content: Vec<Line> = lines
-                .iter()
-                .skip(*scroll)
-                .map(|line| Line::from(line.as_str()))
-                .collect();
+            let joined = lines.join("\n");
+            let rendered = render_markdown(&joined);
+            let content: Vec<Line> = rendered.into_iter().skip(*scroll).collect();
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(format!(" {title} "))
@@ -1354,9 +1744,38 @@ impl App {
         .split(area);
 
         self.draw_header(frame, chunks[0]);
-        self.draw_matrix(frame, chunks[1]);
+        if self.nvim.is_none() && self.side_preview && area.width >= 100 {
+            let main = Layout::horizontal([
+                Constraint::Percentage(55),
+                Constraint::Percentage(45),
+            ])
+            .split(chunks[1]);
+            self.draw_matrix(frame, main[0]);
+            self.draw_side_preview(frame, main[1]);
+        } else {
+            self.draw_matrix(frame, chunks[1]);
+        }
         self.draw_info(frame, chunks[2]);
         self.draw_footer(frame, chunks[3]);
+    }
+
+    fn draw_side_preview(&self, frame: &mut Frame, area: Rect) {
+        let (title, markdown) = match self.preview_target {
+            PreviewTarget::Row => self.build_row_markdown(),
+            PreviewTarget::Agent => self.build_agent_markdown(),
+        };
+        let rendered = render_markdown(&markdown);
+        let max_scroll = rendered.len().saturating_sub(1);
+        let scroll = self.side_scroll.min(max_scroll);
+        let visible: Vec<Line> = rendered.into_iter().skip(scroll).collect();
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" {title}  ([/] scroll · v/V switch) "))
+            .border_style(Style::default().fg(Color::DarkGray));
+        let paragraph = Paragraph::new(visible)
+            .block(block)
+            .wrap(Wrap { trim: false });
+        frame.render_widget(paragraph, area);
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -1404,6 +1823,17 @@ impl App {
                     format!("✗ {} error(s) (press c)", problems.len()),
                     Style::default().fg(Color::Red),
                 )),
+            }
+            if self.nvim.is_some() {
+                let tracking = match self.preview_target {
+                    PreviewTarget::Row => "row",
+                    PreviewTarget::Agent => "agent",
+                };
+                spans.push(Span::raw("   "));
+                spans.push(Span::styled(
+                    format!("nvim:{tracking}"),
+                    Style::default().fg(Color::Cyan),
+                ));
             }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -2293,6 +2723,9 @@ create_issue\tCreate an issue
             harness,
             writable_root: user.path().to_path_buf(),
             tools_command: None,
+            nvim_server: None,
+            nvim_pane: false,
+            nvim_args: Vec::new(),
         })
         .unwrap();
 
@@ -2342,6 +2775,9 @@ create_issue\tCreate an issue
             harness,
             writable_root: user.path().to_path_buf(),
             tools_command: None,
+            nvim_server: None,
+            nvim_pane: false,
+            nvim_args: Vec::new(),
         })
         .unwrap();
 

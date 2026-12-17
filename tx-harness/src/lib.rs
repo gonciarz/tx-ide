@@ -9,6 +9,8 @@ pub mod model;
 pub mod sync;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "ui")]
+mod ui_preview;
 
 use std::collections::BTreeMap;
 use std::fmt;

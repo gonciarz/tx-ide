@@ -26,8 +26,10 @@ commands:
       print the winning file path for an agent, role, skill or MCP server
   new agent <name> [--from BASE] [--into DIR] [--force] [--root DIR]... [--project DIR]
       scaffold a starter agents/<name>.md (or clone an existing visible agent)
-  ui [--writable DIR] [--tools-cmd CMD] [--root DIR]... [--project DIR]
-      open the interactive capability matrix for viewing and editing agents
+  ui [--writable DIR] [--tools-cmd CMD] [--nvim] [--nvim-server SOCK] [--nvim-arg ARG]...
+     [--root DIR]... [--project DIR]
+      open the interactive capability matrix; with --nvim (inside tmux) or --nvim-server,
+      syncs a live side-by-side Neovim preview pane with the focused row or agent
   check [NAME]... [--root DIR]... [--project DIR]
       validate agents, roles, skills and mcp.json; path:line per problem, exit 1 on errors
   import <source>... [--into DIR] [--only KIND:NAME[,KIND:NAME]...] [--once] [--force] [--dry-run]
@@ -116,6 +118,9 @@ enum Command {
     Ui {
         writable: Option<PathBuf>,
         tools_command: Option<String>,
+        nvim_pane: bool,
+        nvim_server: Option<PathBuf>,
+        nvim_args: Vec<String>,
     },
     Check {
         names: Vec<String>,
@@ -373,6 +378,9 @@ fn parse_new(args: &[String], global: &mut GlobalOptions) -> Result<Command, Str
 fn parse_ui(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
     let mut writable = None;
     let mut tools_command = None;
+    let mut nvim_pane = false;
+    let mut nvim_server = None;
+    let mut nvim_args = Vec::new();
     let mut index = 0;
     while index < args.len() {
         if consume_global(args, &mut index, global)? {
@@ -393,12 +401,33 @@ fn parse_ui(args: &[String], global: &mut GlobalOptions) -> Result<Command, Stri
                 tools_command = Some(value.clone());
                 index += 2;
             }
+            "--nvim" => {
+                nvim_pane = true;
+                index += 1;
+            }
+            "--nvim-server" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--nvim-server needs a socket path".to_owned())?;
+                nvim_server = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--nvim-arg" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--nvim-arg needs a value".to_owned())?;
+                nvim_args.push(value.clone());
+                index += 2;
+            }
             other => return Err(format!("ui: unexpected argument {other:?}")),
         }
     }
     Ok(Command::Ui {
         writable,
         tools_command,
+        nvim_pane,
+        nvim_server,
+        nvim_args,
     })
 }
 
@@ -675,6 +704,9 @@ fn execute(
         Command::Ui {
             writable,
             tools_command,
+            nvim_pane,
+            nvim_server,
+            nvim_args,
         } => {
             let harness = build_harness(&global, environment);
             let writable_root = writable.unwrap_or_else(|| {
@@ -692,12 +724,15 @@ fn execute(
                     harness,
                     writable_root,
                     tools_command,
+                    nvim_server,
+                    nvim_pane,
+                    nvim_args,
                 })?;
                 Ok(ExitCode::SUCCESS)
             }
             #[cfg(not(feature = "ui"))]
             {
-                let _ = (harness, writable_root, tools_command);
+                let _ = (harness, writable_root, tools_command, nvim_pane, nvim_server, nvim_args);
                 Err(HarnessError::new(
                     Path::new(""),
                     None,

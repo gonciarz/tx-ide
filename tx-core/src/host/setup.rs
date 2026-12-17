@@ -487,7 +487,8 @@ impl Installation {
         let file = load_config(global, &config)?;
         config = config
             .harnesses(file.harnesses.iter().cloned().map(expand_home))
-            .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home));
+            .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home))
+            .remotes(file.remotes.clone());
         let index = Index::read(&config, crate::VERSION);
         let entries = crate::plugin::index::entries_with_defaults(
             &index,

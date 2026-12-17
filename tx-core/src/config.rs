@@ -1,6 +1,7 @@
 //! `CoreConfig`: everything the library needs, handed in by the caller. The library never reads
 //! the process environment.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -194,6 +195,114 @@ impl AgentDefaults {
     }
 }
 
+/// Validates a remote host short name (`[A-Za-z0-9_-]{1,64}`), keeping `<host>:<agent>` and
+/// `remote:<host>` tags unambiguous.
+pub fn validate_remote_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(format!(
+            "remotes: host name {name:?} must be 1 to 64 characters"
+        ));
+    }
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(format!(
+            "remotes: host name {name:?} must use only letters, digits, '-' or '_'"
+        ));
+    }
+    Ok(())
+}
+
+/// One configured remote host (`remotes.<name>:` in `config.yaml`). Accepts either a bare SSH
+/// target string (`studio: studio.sokowirowka.dev`) or a mapping (`{ ssh, enabled, tx, tag }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHost {
+    pub ssh: String,
+    pub enabled: bool,
+    pub tx: String,
+    pub tag: Option<String>,
+}
+
+impl RemoteHost {
+    pub fn new(ssh: impl Into<String>) -> Self {
+        Self {
+            ssh: ssh.into(),
+            enabled: true,
+            tx: default_remote_tx(),
+            tag: None,
+        }
+    }
+
+    /// The tag identifying agents on `host_name`: configured `tag` or `remote:<host_name>`.
+    pub fn effective_tag(&self, host_name: &str) -> String {
+        self.tag
+            .clone()
+            .unwrap_or_else(|| format!("remote:{host_name}"))
+    }
+}
+
+fn default_remote_enabled() -> bool {
+    true
+}
+
+fn default_remote_tx() -> String {
+    "tx".to_owned()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteHostTable {
+    ssh: String,
+    #[serde(default = "default_remote_enabled")]
+    enabled: bool,
+    #[serde(default = "default_remote_tx")]
+    tx: String,
+    #[serde(default)]
+    tag: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RemoteHostValue {
+    Ssh(String),
+    Table(RemoteHostTable),
+}
+
+impl<'de> Deserialize<'de> for RemoteHost {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let host = match RemoteHostValue::deserialize(deserializer)? {
+            RemoteHostValue::Ssh(ssh) => Self::new(ssh),
+            RemoteHostValue::Table(table) => Self {
+                ssh: table.ssh,
+                enabled: table.enabled,
+                tx: table.tx,
+                tag: table.tag,
+            },
+        };
+        if host.ssh.trim().is_empty()
+            || host
+                .ssh
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(serde::de::Error::custom(format!(
+                "remotes: ssh target {:?} must be non-empty without whitespace",
+                host.ssh
+            )));
+        }
+        if host.tx.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "remotes: tx program must be non-empty",
+            ));
+        }
+        Ok(host)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CoreConfig {
@@ -221,6 +330,8 @@ pub struct CoreConfig {
     /// Project directories whose `<repo>/.harness/mcp.json` may declare `stdio` MCP servers
     /// (`trusted_projects:` in `config.yaml`).
     pub trusted_projects: Vec<PathBuf>,
+    /// Remote hosts mapped by short name (`remotes:` in `config.yaml`).
+    pub remotes: BTreeMap<String, RemoteHost>,
     /// The argv prefix the hooks an engine wires run (`[tx, "chat", "hook"]`). Empty: none.
     pub hook_command: Vec<String>,
     /// The plugin roots, in order, when the caller names them; `None`: the two defaults of
@@ -246,6 +357,7 @@ impl CoreConfig {
             skill_dirs: Vec::new(),
             harnesses: Vec::new(),
             trusted_projects: Vec::new(),
+            remotes: BTreeMap::new(),
             hook_command: Vec::new(),
             plugin_dirs: None,
             given: Vec::new(),
@@ -315,6 +427,11 @@ impl CoreConfig {
     {
         self.trusted_projects
             .extend(dirs.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn remotes(mut self, remotes: BTreeMap<String, RemoteHost>) -> Self {
+        self.remotes = remotes;
         self
     }
 

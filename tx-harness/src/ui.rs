@@ -22,7 +22,8 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::edit::{self, AgentListField};
 use crate::{
-    DefinitionChoice, Harness, HarnessError, McpServer, SkillProvider, is_bare_name, read_agent,
+    DefinitionChoice, Harness, HarnessError, MCP_FILE, McpServer, ROLES_DIR, ROLE_SUFFIX,
+    SKILLS_DIR, SKILL_FILE, SkillProvider, is_bare_name, read_agent, read_mcp, read_role,
     read_skill,
 };
 
@@ -132,7 +133,7 @@ enum CellState {
 #[derive(Clone, Debug, Default)]
 struct ToolsDiscovery {
     builtin_tools: BTreeMap<String, String>,
-    mcp_tools: BTreeMap<String, Vec<String>>,
+    mcp_tools: BTreeMap<String, Vec<(String, String)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -143,8 +144,14 @@ struct Snapshot {
     skills: Vec<(String, String, Option<SkillProvider>)>,
     /// Extra tools found across agent definitions beyond `DEFAULT_TOOLS`.
     discovered_tools: BTreeMap<String, String>,
-    mcp_tools: BTreeMap<String, Vec<String>>,
+    mcp_tools: BTreeMap<String, Vec<(String, String)>>,
     check_summary: Result<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewTarget {
+    Row,
+    Agent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +166,7 @@ enum Mode {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+        preview: Option<PreviewTarget>,
     },
 }
 
@@ -596,6 +604,239 @@ impl App {
         }
     }
 
+    fn open_preview(&mut self, target: PreviewTarget) {
+        match target {
+            PreviewTarget::Row => self.open_row_preview(),
+            PreviewTarget::Agent => self.open_agent_preview(),
+        }
+    }
+
+    fn open_row_preview(&mut self) {
+        let Some(item) = self.focused_item().cloned() else {
+            self.open_agent_preview();
+            return;
+        };
+        let mut lines = Vec::new();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role(&item.name) {
+                Ok(role) => {
+                    lines.push(format!("source:     {}", role.path.display()));
+                    if !role.fragment_paths.is_empty() {
+                        let fragments: Vec<String> = role
+                            .fragment_paths
+                            .iter()
+                            .map(|path| compact_path(path))
+                            .collect();
+                        lines.push(format!("fragments:  {}", fragments.join(", ")));
+                    }
+                    if !role.local_paths.is_empty() {
+                        let locals: Vec<String> = role
+                            .local_paths
+                            .iter()
+                            .map(|path| compact_path(path))
+                            .collect();
+                        lines.push(format!("local:      {}", locals.join(", ")));
+                    }
+                    lines.push(format!(
+                        "skills:     {}",
+                        if role.skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            role.skills.join(", ")
+                        }
+                    ));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    lines.push(format!(
+                        "used by:    {}",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push("── role content ────────────────────────────────────────────".to_owned());
+                    lines.extend(role.body.lines().map(str::to_owned));
+                }
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Skills => match self.options.harness.skill(&item.name) {
+                Ok(skill) => {
+                    let skill_file = skill.directory.join(SKILL_FILE);
+                    lines.push(format!("source:     {}", skill_file.display()));
+                    lines.push(format!("desc:       {}", skill.description));
+                    if let Some(provider) = skill.provided_by {
+                        lines.push(format!("provider:   {} (engine reference stub)", provider.as_str()));
+                    }
+                    if let Ok(entries) = fs::read_dir(&skill.directory) {
+                        let mut siblings: Vec<String> = entries
+                            .flatten()
+                            .filter_map(|entry| {
+                                let file_name = entry.file_name().to_string_lossy().into_owned();
+                                (file_name != SKILL_FILE).then_some(file_name)
+                            })
+                            .collect();
+                        siblings.sort();
+                        if !siblings.is_empty() {
+                            lines.push(format!("files:      {}", siblings.join(", ")));
+                        }
+                    }
+                    let used_by: Vec<String> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter_map(|agent| {
+                            if agent.skills.iter().any(|name| name == &item.name) {
+                                Some(agent.name.clone())
+                            } else {
+                                agent
+                                    .inherited_skills
+                                    .get(&item.name)
+                                    .map(|role| format!("{} (via {role})", agent.name))
+                            }
+                        })
+                        .collect();
+                    lines.push(format!(
+                        "used by:    {}",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push("── SKILL.md ────────────────────────────────────────────────".to_owned());
+                    match fs::read_to_string(&skill_file) {
+                        Ok(raw) => lines.extend(raw.lines().map(str::to_owned)),
+                        Err(error) => lines.push(format!("read error: {error}")),
+                    }
+                }
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Mcp => match self.options.harness.mcp_servers() {
+                Ok(servers) => match servers.get(&item.name) {
+                    Some((server, path)) => {
+                        lines.push(format!("source:     {}", path.display()));
+                        match server {
+                            McpServer::Http { url, headers } => {
+                                lines.push("transport:  http".to_owned());
+                                lines.push(format!("url:        {url}"));
+                                if !headers.is_empty() {
+                                    let keys: Vec<&str> =
+                                        headers.keys().map(String::as_str).collect();
+                                    lines.push(format!("headers:    {}", keys.join(", ")));
+                                }
+                            }
+                            McpServer::Stdio { command, args, env } => {
+                                lines.push("transport:  stdio".to_owned());
+                                lines.push(format!("command:    {command}"));
+                                if !args.is_empty() {
+                                    lines.push(format!("args:       {}", args.join(" ")));
+                                }
+                                if !env.is_empty() {
+                                    let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+                                    lines.push(format!("env:        {}", keys.join(", ")));
+                                }
+                            }
+                        }
+                        let used_by: Vec<&str> = self
+                            .snapshot
+                            .agents
+                            .iter()
+                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .map(|agent| agent.name.as_str())
+                            .collect();
+                        lines.push(format!(
+                            "used by:    {}",
+                            if used_by.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                used_by.join(", ")
+                            }
+                        ));
+                        lines.push(String::new());
+                        lines.push("── server tools ────────────────────────────────────────────".to_owned());
+                        match self.snapshot.mcp_tools.get(&item.name) {
+                            Some(tools) if !tools.is_empty() => {
+                                for (tool, description) in tools {
+                                    if description.is_empty() {
+                                        lines.push(format!("  {tool}"));
+                                    } else {
+                                        lines.push(format!("  {tool} — {description}"));
+                                    }
+                                }
+                            }
+                            _ if self.tools_rx.is_some() => {
+                                lines.push("  (discovering MCP tools in background…)".to_owned());
+                            }
+                            _ => {
+                                lines.push("  (no live tool listing available)".to_owned());
+                            }
+                        }
+                        lines.push(String::new());
+                        lines.push("── mcp.json ────────────────────────────────────────────────".to_owned());
+                        match fs::read_to_string(path) {
+                            Ok(raw) => lines.extend(raw.lines().map(str::to_owned)),
+                            Err(error) => lines.push(format!("read error: {error}")),
+                        }
+                    }
+                    None => lines.push(format!("MCP server {:?} not found", item.name)),
+                },
+                Err(error) => lines.push(format!("ERROR: {error}")),
+            },
+            SectionKind::Tools => {
+                lines.push(format!("tool:       {}", item.name));
+                lines.push("kind:       Engine built-in tool (defined by Claude/Codex)".to_owned());
+                lines.push(format!("desc:       {}", item.description));
+                let used_by: Vec<&str> = self
+                    .snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                    .map(|agent| agent.name.as_str())
+                    .collect();
+                lines.push(format!(
+                    "enabled on: {}",
+                    if used_by.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        used_by.join(", ")
+                    }
+                ));
+                lines.push(String::new());
+                lines.push(
+                    "Tip: press Esc and Space to toggle this tool on any agent, or Tab to preview the focused agent."
+                        .to_owned(),
+                );
+            }
+        }
+        let agent_hint = self
+            .focused_agent()
+            .map(|agent| format!("Tab: {} · ", agent.name))
+            .unwrap_or_default();
+        let edit_hint = if item.section == SectionKind::Tools {
+            ""
+        } else {
+            "e: edit · "
+        };
+        self.mode = Mode::Overlay {
+            title: format!(
+                "{}: {}  ({agent_hint}{edit_hint}↑↓ scroll · Esc close)",
+                item.section.title(),
+                item.name
+            ),
+            lines,
+            scroll: 0,
+            preview: Some(PreviewTarget::Row),
+        };
+    }
+
     fn open_agent_preview(&mut self) {
         let Some(agent) = self.focused_agent().cloned() else {
             return;
@@ -667,11 +908,89 @@ impl App {
                 }
             }
         }
+        let row_hint = self
+            .focused_item()
+            .map(|item| format!("Tab: {} · ", item.name))
+            .unwrap_or_default();
         self.mode = Mode::Overlay {
-            title: format!("Preview · {}  (↑/↓ scroll · Esc close)", agent.name),
+            title: format!("Agent: {}  ({row_hint}e: edit · ↑↓ scroll · Esc close)", agent.name),
             lines,
             scroll: 0,
+            preview: Some(PreviewTarget::Agent),
         };
+    }
+
+    fn edit_action_for_focused_row(&mut self) -> Option<EditAction> {
+        let item = self.focused_item()?.clone();
+        match item.section {
+            SectionKind::Roles => match self.options.harness.role_files() {
+                Ok(files) => match files.get(&item.name) {
+                    Some(path) => Some(EditAction::Role {
+                        name: item.name,
+                        source_path: path.clone(),
+                    }),
+                    None => {
+                        self.set_status(format!("role {:?} file not found", item.name), true);
+                        None
+                    }
+                },
+                Err(error) => {
+                    self.set_status(error.to_string(), true);
+                    None
+                }
+            },
+            SectionKind::Skills => match self.options.harness.skill_directories() {
+                Ok(directories) => match directories.get(&item.name) {
+                    Some(directory) => Some(EditAction::Skill {
+                        name: item.name,
+                        source_dir: directory.clone(),
+                    }),
+                    None => {
+                        self.set_status(format!("skill {:?} directory not found", item.name), true);
+                        None
+                    }
+                },
+                Err(error) => {
+                    self.set_status(error.to_string(), true);
+                    None
+                }
+            },
+            SectionKind::Mcp => {
+                let writable_mcp = self.options.writable_root.join(MCP_FILE);
+                let source_path = if writable_mcp.is_file() {
+                    writable_mcp
+                } else {
+                    match self.options.harness.mcp_servers() {
+                        Ok(servers) => match servers.get(&item.name) {
+                            Some((_, path)) => path.clone(),
+                            None => writable_mcp,
+                        },
+                        Err(error) => {
+                            self.set_status(error.to_string(), true);
+                            return None;
+                        }
+                    }
+                };
+                Some(EditAction::Mcp {
+                    name: item.name,
+                    source_path,
+                })
+            }
+            SectionKind::Tools => {
+                let agent_hint = self
+                    .focused_agent()
+                    .map(|agent| format!(" or e to edit {}", agent.name))
+                    .unwrap_or_default();
+                self.set_status(
+                    format!(
+                        "{} is a built-in engine tool — press Space to toggle{agent_hint}",
+                        item.name
+                    ),
+                    false,
+                );
+                None
+            }
+        }
     }
 
     fn run_check_overlay(&mut self) {
@@ -683,12 +1002,13 @@ impl App {
                     title: format!("Check errors ({}) · Esc close", problems.len()),
                     lines: problems.clone(),
                     scroll: 0,
+                    preview: None,
                 };
             }
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> Option<ExternalAction> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<EditAction> {
         if key.kind != KeyEventKind::Press {
             return None;
         }
@@ -698,11 +1018,40 @@ impl App {
         }
 
         match &mut self.mode {
-            Mode::Overlay { scroll, lines, .. } => {
+            Mode::Overlay {
+                scroll,
+                lines,
+                preview,
+                ..
+            } => {
                 let max_scroll = lines.len().saturating_sub(1);
+                let preview_kind = *preview;
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') | KeyCode::Char('V') => {
                         self.mode = Mode::Normal;
+                    }
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        if let Some(current) = preview_kind {
+                            let next = match current {
+                                PreviewTarget::Row => PreviewTarget::Agent,
+                                PreviewTarget::Agent => PreviewTarget::Row,
+                            };
+                            self.open_preview(next);
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(current) = preview_kind {
+                            self.mode = Mode::Normal;
+                            return match current {
+                                PreviewTarget::Row => self.edit_action_for_focused_row(),
+                                PreviewTarget::Agent => self.focused_agent().map(|agent| {
+                                    EditAction::Agent {
+                                        name: agent.name.clone(),
+                                        source_path: agent.path.clone(),
+                                    }
+                                }),
+                            };
+                        }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         *scroll = (*scroll + 1).min(max_scroll);
@@ -895,7 +1244,8 @@ impl App {
                 };
                 self.set_status(label, false);
             }
-            KeyCode::Char('v') => self.open_agent_preview(),
+            KeyCode::Char('v') => self.open_preview(PreviewTarget::Row),
+            KeyCode::Char('V') => self.open_preview(PreviewTarget::Agent),
             KeyCode::Char('c') => self.run_check_overlay(),
             KeyCode::Char('n') => {
                 self.mode = Mode::NewName(String::new());
@@ -933,11 +1283,14 @@ impl App {
             }
             KeyCode::Char('e') => {
                 if let Some(agent) = self.focused_agent() {
-                    return Some(ExternalAction::EditAgent {
+                    return Some(EditAction::Agent {
                         name: agent.name.clone(),
                         source_path: agent.path.clone(),
                     });
                 }
+            }
+            KeyCode::Char('E') => {
+                return self.edit_action_for_focused_row();
             }
             _ => {}
         }
@@ -973,6 +1326,7 @@ impl App {
             title,
             lines,
             scroll,
+            ..
         } = &self.mode
         {
             let content: Vec<Line> = lines
@@ -1374,11 +1728,10 @@ impl App {
             ("↑↓←→", "move"),
             ("Space", "toggle"),
             ("Tab", "section"),
-            ("e", "edit"),
-            ("v", "view"),
+            ("v/V", "view"),
+            ("e/E", "edit"),
             ("n", "new"),
             ("/", "filter"),
-            ("a", "all"),
             ("q", "quit"),
         ];
         let mut spans = vec![Span::raw(" ")];
@@ -1401,8 +1754,11 @@ impl App {
     }
 }
 
-enum ExternalAction {
-    EditAgent { name: String, source_path: PathBuf },
+enum EditAction {
+    Agent { name: String, source_path: PathBuf },
+    Role { name: String, source_path: PathBuf },
+    Skill { name: String, source_dir: PathBuf },
+    Mcp { name: String, source_path: PathBuf },
 }
 
 /// Runs the interactive capability matrix until the user quits (`q` / `Esc` / `Ctrl-C`).
@@ -1433,25 +1789,68 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Res
     Ok(())
 }
 
-fn run_external_action(app: &mut App, action: ExternalAction) {
+fn run_external_action(app: &mut App, action: EditAction) {
     match action {
-        ExternalAction::EditAgent { name, source_path } => {
-            let outcome = edit_agent_in_editor(&name, &source_path, &app.options.writable_root);
-            match outcome {
-                Ok(EditOutcome::Unchanged) => {
-                    app.set_status(format!("{name}: no changes"), false);
-                }
-                Ok(EditOutcome::Saved(path)) => {
-                    app.reload(Some(&name));
-                    app.set_status(
-                        format!("saved {name} → {}", compact_path(&path)),
-                        false,
-                    );
-                }
-                Err(error) => {
-                    app.set_status(format!("edit failed: {error}"), true);
-                }
-            }
+        EditAction::Agent { name, source_path } => {
+            let destination = edit::agent_path(&app.options.writable_root, &name);
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                &format!("{name}.md"),
+                |draft| read_agent(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, Some(&name), outcome);
+        }
+        EditAction::Role { name, source_path } => {
+            let destination = app
+                .options
+                .writable_root
+                .join(ROLES_DIR)
+                .join(format!("{name}{ROLE_SUFFIX}"));
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                &format!("{name}{ROLE_SUFFIX}"),
+                |draft| read_role(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, None, outcome);
+        }
+        EditAction::Skill { name, source_dir } => {
+            let source_file = source_dir.join(SKILL_FILE);
+            let destination_dir = app.options.writable_root.join(SKILLS_DIR).join(&name);
+            let destination = destination_dir.join(SKILL_FILE);
+            let outcome = edit_skill_in_editor(&name, &source_dir, &source_file, &destination_dir, &destination);
+            report_edit_outcome(app, &name, None, outcome);
+        }
+        EditAction::Mcp { name, source_path } => {
+            let destination = app.options.writable_root.join(MCP_FILE);
+            let outcome = edit_file_in_editor(
+                &source_path,
+                &destination,
+                MCP_FILE,
+                |draft| read_mcp(draft).map(|_| ()),
+            );
+            report_edit_outcome(app, &name, None, outcome);
+        }
+    }
+}
+
+fn report_edit_outcome(
+    app: &mut App,
+    label: &str,
+    focus_agent: Option<&str>,
+    outcome: Result<EditOutcome, HarnessError>,
+) {
+    match outcome {
+        Ok(EditOutcome::Unchanged) => {
+            app.set_status(format!("{label}: no changes"), false);
+        }
+        Ok(EditOutcome::Saved(path)) => {
+            app.reload(focus_agent);
+            app.set_status(format!("saved {label} → {}", compact_path(&path)), false);
+        }
+        Err(error) => {
+            app.set_status(format!("edit failed: {error}"), true);
         }
     }
 }
@@ -1461,14 +1860,86 @@ enum EditOutcome {
     Saved(PathBuf),
 }
 
-fn edit_agent_in_editor(
-    name: &str,
+fn edit_file_in_editor<F>(
     source_path: &Path,
-    writable_root: &Path,
-) -> Result<EditOutcome, HarnessError> {
-    let original = fs::read_to_string(source_path)
-        .map_err(|error| HarnessError::new(source_path, None, error.to_string()))?;
+    destination: &Path,
+    draft_name: &str,
+    validate: F,
+) -> Result<EditOutcome, HarnessError>
+where
+    F: Fn(&Path) -> Result<(), HarnessError>,
+{
+    let original = if source_path.is_file() {
+        fs::read_to_string(source_path)
+            .map_err(|error| HarnessError::new(source_path, None, error.to_string()))?
+    } else {
+        "{\n  \"mcpServers\": {}\n}\n".to_owned()
+    };
 
+    let staging_dir = make_staging_dir()?;
+    let draft = staging_dir.join(draft_name);
+    if let Some(parent) = draft.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| HarnessError::new(parent, None, error.to_string()))?;
+    }
+    fs::write(&draft, &original)
+        .map_err(|error| HarnessError::new(&draft, None, error.to_string()))?;
+
+    let result = run_editor_loop(&draft, &original, validate, |edited| {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| HarnessError::new(parent, None, error.to_string()))?;
+        }
+        fs::write(destination, edited)
+            .map_err(|error| HarnessError::new(destination, None, error.to_string()))?;
+        Ok(destination.to_path_buf())
+    });
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    result
+}
+
+fn edit_skill_in_editor(
+    name: &str,
+    source_dir: &Path,
+    source_file: &Path,
+    destination_dir: &Path,
+    destination_file: &Path,
+) -> Result<EditOutcome, HarnessError> {
+    let original = fs::read_to_string(source_file)
+        .map_err(|error| HarnessError::new(source_file, None, error.to_string()))?;
+
+    let staging_dir = make_staging_dir()?;
+    let staged_skill_dir = staging_dir.join(name);
+    fs::create_dir_all(&staged_skill_dir)
+        .map_err(|error| HarnessError::new(&staged_skill_dir, None, error.to_string()))?;
+    let draft = staged_skill_dir.join(SKILL_FILE);
+    fs::write(&draft, &original)
+        .map_err(|error| HarnessError::new(&draft, None, error.to_string()))?;
+
+    let result = run_editor_loop(
+        &draft,
+        &original,
+        |draft_path| read_skill(draft_path.parent().unwrap()).map(|_| ()),
+        |edited| {
+            // Preserve sibling scripts/templates when copying a shipped skill into the writable root.
+            if source_dir != destination_dir && !destination_dir.exists() {
+                copy_dir_recursive(source_dir, destination_dir)?;
+            } else {
+                fs::create_dir_all(destination_dir)
+                    .map_err(|error| HarnessError::new(destination_dir, None, error.to_string()))?;
+            }
+            fs::write(destination_file, edited)
+                .map_err(|error| HarnessError::new(destination_file, None, error.to_string()))?;
+            Ok(destination_file.to_path_buf())
+        },
+    );
+
+    let _ = fs::remove_dir_all(&staging_dir);
+    result
+}
+
+fn make_staging_dir() -> Result<PathBuf, HarnessError> {
     let staging_dir = std::env::temp_dir().join(format!(
         "tx-harness-edit-{}-{}",
         std::process::id(),
@@ -1479,44 +1950,59 @@ fn edit_agent_in_editor(
     ));
     fs::create_dir_all(&staging_dir)
         .map_err(|error| HarnessError::new(&staging_dir, None, error.to_string()))?;
-    let draft = staging_dir.join(format!("{name}.md"));
-    fs::write(&draft, &original)
-        .map_err(|error| HarnessError::new(&draft, None, error.to_string()))?;
+    Ok(staging_dir)
+}
 
+fn copy_dir_recursive(source: &Path, destination: &Path) -> Result<(), HarnessError> {
+    fs::create_dir_all(destination)
+        .map_err(|error| HarnessError::new(destination, None, error.to_string()))?;
+    for entry in fs::read_dir(source)
+        .map_err(|error| HarnessError::new(source, None, error.to_string()))?
+    {
+        let entry = entry.map_err(|error| HarnessError::new(source, None, error.to_string()))?;
+        let source_child = entry.path();
+        let target_child = destination.join(entry.file_name());
+        if source_child.is_dir() {
+            copy_dir_recursive(&source_child, &target_child)?;
+        } else {
+            fs::copy(&source_child, &target_child)
+                .map_err(|error| HarnessError::new(&target_child, None, error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_editor_loop<V, S>(
+    draft: &Path,
+    original: &str,
+    validate: V,
+    save: S,
+) -> Result<EditOutcome, HarnessError>
+where
+    V: Fn(&Path) -> Result<(), HarnessError>,
+    S: Fn(&str) -> Result<PathBuf, HarnessError>,
+{
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "nvim".to_owned());
 
-    let result = loop {
-        let status = Command::new("sh")
+    loop {
+        Command::new("sh")
             .arg("-c")
             .arg(format!("{editor} \"$1\""))
             .arg("tx-harness-editor")
-            .arg(&draft)
+            .arg(draft)
             .status()
-            .map_err(|error| HarnessError::new(&draft, None, format!("editor {editor:?}: {error}")));
-        if let Err(error) = status {
-            break Err(error);
-        }
-        let edited = match fs::read_to_string(&draft) {
-            Ok(text) => text,
-            Err(error) => break Err(HarnessError::new(&draft, None, error.to_string())),
-        };
+            .map_err(|error| HarnessError::new(draft, None, format!("editor {editor:?}: {error}")))?;
+        let edited = fs::read_to_string(draft)
+            .map_err(|error| HarnessError::new(draft, None, error.to_string()))?;
         if edited == original {
-            break Ok(EditOutcome::Unchanged);
+            return Ok(EditOutcome::Unchanged);
         }
-        match read_agent(&draft) {
-            Ok(_) => {
-                let destination = edit::agent_path(writable_root, name);
-                if let Some(parent) = destination.parent()
-                    && let Err(error) = fs::create_dir_all(parent)
-                {
-                    break Err(HarnessError::new(parent, None, error.to_string()));
-                }
-                if let Err(error) = fs::write(&destination, &edited) {
-                    break Err(HarnessError::new(&destination, None, error.to_string()));
-                }
-                break Ok(EditOutcome::Saved(destination));
+        match validate(draft) {
+            Ok(()) => {
+                let path = save(&edited)?;
+                return Ok(EditOutcome::Saved(path));
             }
             Err(error) => {
                 eprintln!("\ntx-harness: {error}");
@@ -1526,14 +2012,11 @@ fn edit_agent_in_editor(
                 if io::stdin().read_line(&mut answer).is_err()
                     || !answer.trim().eq_ignore_ascii_case("e")
                 {
-                    break Err(error);
+                    return Err(error);
                 }
             }
         }
-    };
-
-    let _ = fs::remove_dir_all(&staging_dir);
-    result
+    }
 }
 
 fn load_snapshot(
@@ -1713,7 +2196,7 @@ fn parse_tools_listing(output: &str) -> ToolsDiscovery {
                     .mcp_tools
                     .entry(server.clone())
                     .or_default()
-                    .push(name.to_owned());
+                    .push((name.to_owned(), description.trim().to_owned()));
             } else {
                 let note = description.trim();
                 let note = if note.is_empty() {
@@ -1781,7 +2264,10 @@ create_issue\tCreate an issue
         );
         assert_eq!(
             parsed.mcp_tools.get("linear"),
-            Some(&vec!["list_issues".to_owned(), "create_issue".to_owned()])
+            Some(&vec![
+                ("list_issues".to_owned(), "List Linear issues".to_owned()),
+                ("create_issue".to_owned(), "Create an issue".to_owned()),
+            ])
         );
     }
 
@@ -1828,5 +2314,86 @@ create_issue\tCreate an issue
         assert!(user.path().join("agents/developer.md").is_file());
         assert!(!app.snapshot.agents[0].tools.contains(&"Bash".to_owned()));
         assert_eq!(app.snapshot.agents[0].origin_tag(), "override");
+    }
+
+    #[test]
+    fn row_preview_shows_skill_content_and_tab_flips_to_agent_and_edit_targets_row() {
+        let shipped = TempDir::new().unwrap();
+        let user = TempDir::new().unwrap();
+        write_file(
+            &shipped.path().join("roles/COMMON.md"),
+            "---\nskills: [tx-artifacts]\n---\nCommon rules.\n",
+        );
+        write_file(
+            &shipped.path().join("skills/tx-artifacts/SKILL.md"),
+            "---\nname: tx-artifacts\ndescription: Artifacts skill\n---\nDetailed artifact instructions.\n",
+        );
+        write_file(
+            &shipped.path().join("mcp.json"),
+            r#"{"mcpServers":{"linear":{"type":"http","url":"https://mcp.linear.app/mcp"}}}"#,
+        );
+        write_file(
+            &shipped.path().join("agents/developer.md"),
+            "---\nname: developer\ndescription: Dev\ntools: [Bash, Read]\nroles: [COMMON]\nmcpServers: [linear]\n---\nDev prompt.\n",
+        );
+
+        let harness = Harness::new([shipped.path().to_path_buf(), user.path().to_path_buf()]);
+        let mut app = App::new(UiOptions {
+            harness,
+            writable_root: user.path().to_path_buf(),
+            tools_command: None,
+        })
+        .unwrap();
+
+        let skill_index = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, MatrixRow::Item(item) if item.section == SectionKind::Skills && item.name == "tx-artifacts"))
+            .unwrap();
+        app.selected_row = skill_index;
+
+        // `v` previews the skill's SKILL.md content.
+        app.open_preview(PreviewTarget::Row);
+        match &app.mode {
+            Mode::Overlay {
+                title,
+                lines,
+                preview,
+                ..
+            } => {
+                assert_eq!(*preview, Some(PreviewTarget::Row));
+                assert!(title.contains("tx-artifacts"), "{title}");
+                assert!(
+                    lines.iter().any(|line| line.contains("Detailed artifact instructions.")),
+                    "{lines:?}"
+                );
+            }
+            other => panic!("expected overlay, got {other:?}"),
+        }
+
+        // `Tab` inside preview flips to the focused agent.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        match &app.mode {
+            Mode::Overlay {
+                title,
+                lines,
+                preview,
+                ..
+            } => {
+                assert_eq!(*preview, Some(PreviewTarget::Agent));
+                assert!(title.contains("developer"), "{title}");
+                assert!(lines.iter().any(|line| line.contains("Dev prompt.")), "{lines:?}");
+            }
+            other => panic!("expected agent overlay, got {other:?}"),
+        }
+
+        // `Esc` returns to matrix, `E` returns EditSkill for the focused skill row.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        assert!(matches!(
+            action,
+            Some(EditAction::Skill { ref name, .. }) if name == "tx-artifacts"
+        ));
     }
 }

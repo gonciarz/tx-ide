@@ -1604,37 +1604,43 @@ impl App {
                 self.sync_nvim_preview(false);
             }
             KeyCode::Char('v') => {
+                let next = match self.preview_target {
+                    PreviewTarget::Row => PreviewTarget::Agent,
+                    PreviewTarget::Agent => PreviewTarget::Row,
+                };
                 if self.nvim.is_some() {
-                    self.preview_target = PreviewTarget::Row;
+                    self.preview_target = next;
                     self.sync_nvim_preview(true);
-                    self.set_status("nvim preview: following focused row", false);
+                    let label = match next {
+                        PreviewTarget::Row => "nvim preview: following focused row",
+                        PreviewTarget::Agent => "nvim preview: following focused agent",
+                    };
+                    self.set_status(label, false);
                 } else if self.last_terminal_width >= 100 {
-                    if self.side_preview && self.preview_target == PreviewTarget::Row {
-                        self.side_preview = false;
-                    } else {
+                    if !self.side_preview {
                         self.side_preview = true;
-                        self.preview_target = PreviewTarget::Row;
-                        self.side_scroll = 0;
+                    } else {
+                        self.preview_target = next;
                     }
+                    self.side_scroll = 0;
                 } else {
-                    self.open_preview(PreviewTarget::Row);
+                    self.open_preview(self.preview_target);
                 }
             }
             KeyCode::Char('V') => {
-                if self.nvim.is_some() {
-                    self.preview_target = PreviewTarget::Agent;
-                    self.sync_nvim_preview(true);
-                    self.set_status("nvim preview: following focused agent", false);
-                } else if self.last_terminal_width >= 100 {
-                    if self.side_preview && self.preview_target == PreviewTarget::Agent {
-                        self.side_preview = false;
-                    } else {
-                        self.side_preview = true;
-                        self.preview_target = PreviewTarget::Agent;
-                        self.side_scroll = 0;
-                    }
+                if self.nvim.is_none() && self.last_terminal_width >= 100 {
+                    self.side_preview = !self.side_preview;
                 } else {
-                    self.open_preview(PreviewTarget::Agent);
+                    let next = match self.preview_target {
+                        PreviewTarget::Row => PreviewTarget::Agent,
+                        PreviewTarget::Agent => PreviewTarget::Row,
+                    };
+                    self.preview_target = next;
+                    if self.nvim.is_some() {
+                        self.sync_nvim_preview(true);
+                    } else {
+                        self.open_preview(next);
+                    }
                 }
             }
             KeyCode::Char('c') => self.run_check_overlay(),
@@ -1770,7 +1776,7 @@ impl App {
         let visible: Vec<Line> = rendered.into_iter().skip(scroll).collect();
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {title}  ([/] scroll · v/V switch) "))
+            .title(format!(" {title}  ([/] scroll · v toggle) "))
             .border_style(Style::default().fg(Color::DarkGray));
         let paragraph = Paragraph::new(visible)
             .block(block)
@@ -2158,7 +2164,7 @@ impl App {
             ("↑↓←→", "move"),
             ("Space", "toggle"),
             ("Tab", "section"),
-            ("v/V", "view"),
+            ("v", "view"),
             ("e/E", "edit"),
             ("n", "new"),
             ("/", "filter"),

@@ -461,6 +461,22 @@ pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
 /// Returns `Ok(Some(confirmation))` on send, `Ok(None)` on cancel, or `Err(reason)` on failure.
 pub fn compose(core: &TxCore, target: &str) -> Result<Option<String>, String> {
     let ui = Ui::from_core(core);
+    if crate::remote::split_target(target).is_some() {
+        let Some(text) =
+            run_drawer_overlay(target).map_err(|error| format!("terminal: {error}"))?
+        else {
+            return Ok(None);
+        };
+        crate::remote::send_message(core, target, &text)
+            .map_err(|error| format!("message {target}: {error}"))?;
+        let confirmation = sent_confirmation(target);
+        if ui.inside()
+            && let Ok(client) = ui.terminal_client()
+        {
+            ui.display_status(&client, &confirmation);
+        }
+        return Ok(Some(confirmation));
+    }
     let id = match core.resolve(target) {
         Ok(id) => id,
         Err(CoreError::NotFound(_)) if ui.is_view(target) => {

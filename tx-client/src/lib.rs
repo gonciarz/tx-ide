@@ -8,6 +8,7 @@ pub mod editor;
 pub mod message;
 pub mod palette;
 pub mod prompt;
+pub mod remote;
 pub mod render;
 pub mod settings;
 pub mod settings_panel;

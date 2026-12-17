@@ -257,3 +257,76 @@ fn import_sync_only_once_dry_run_and_conflict_flow() {
             .contains("Keep v2.")
     );
 }
+
+#[test]
+fn ls_origin_path_and_new_agent_clone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let shipped = dir.path().join("shipped");
+    let user = dir.path().join("user");
+    write(&shipped.join("roles/COMMON.md"), "Common body.\n");
+    write(
+        &shipped.join("agents/developer.md"),
+        "---\nname: developer\ndescription: Dev.\ntools: [Bash, Read]\nroles: [COMMON]\n---\nDev prompt.\n",
+    );
+    std::fs::create_dir_all(&user).unwrap();
+
+    // Clone developer into user root.
+    let (code, stdout, stderr) = run(
+        &[
+            "--root",
+            shipped.to_str().unwrap(),
+            "--root",
+            user.to_str().unwrap(),
+            "new",
+            "agent",
+            "researcher",
+            "--from",
+            "developer",
+            "--into",
+            user.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.trim().ends_with("agents/researcher.md"), "{stdout}");
+
+    // Override developer in user root and verify --origin marks `(overrides)`.
+    write(
+        &user.join("agents/developer.md"),
+        "---\nname: developer\ndescription: Custom dev.\ntools: [Read]\nroles: [COMMON]\n---\nCustom.\n",
+    );
+    let (code, stdout, stderr) = run(
+        &[
+            "--root",
+            shipped.to_str().unwrap(),
+            "--root",
+            user.to_str().unwrap(),
+            "ls",
+            "agents",
+            "--origin",
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("developer\tCustom dev.\t"), "{stdout}");
+    assert!(stdout.contains("(overrides)"), "{stdout}");
+    assert!(stdout.contains("researcher\tDev.\t"), "{stdout}");
+
+    // `path` returns the winning file path.
+    let (code, stdout, stderr) = run(
+        &[
+            "--root",
+            shipped.to_str().unwrap(),
+            "--root",
+            user.to_str().unwrap(),
+            "path",
+            "developer",
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        user.join("agents/developer.md").to_str().unwrap()
+    );
+}

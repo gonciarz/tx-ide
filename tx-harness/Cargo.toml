@@ -7,11 +7,16 @@ rust-version.workspace = true
 description = "Standalone agent definitions (agents, roles, skills, MCP servers): layered discovery, resolution, validation, importing, and syncing."
 default-run = "tx-harness"
 
+[features]
+default = ["ui"]
+ui = ["dep:ratatui"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 sha2.workspace = true
+ratatui = { version = "0.30", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

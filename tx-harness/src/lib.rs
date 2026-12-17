@@ -4,8 +4,11 @@
 //! untrusted-project `stdio` MCP filtering, validation, and upstream import/sync.
 
 pub mod cli;
+pub mod edit;
 pub mod model;
 pub mod sync;
+#[cfg(feature = "ui")]
+pub mod ui;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -636,6 +639,99 @@ impl Harness {
                 .map(|root| root.path.join(SKILLS_DIR))
                 .collect(),
         }
+    }
+
+    /// Every agent name with all files defining it across roots (lowest to highest priority;
+    /// last entry wins, length > 1 means an override).
+    pub fn agent_origins(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, HarnessError> {
+        let mut origins: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for root in &self.roots {
+            for path in entries(&root.path.join(AGENTS_DIR))? {
+                if path.is_file() && path.extension().is_some_and(|extension| extension == "md") {
+                    origins.entry(stem_of(&path)).or_default().push(path);
+                }
+            }
+        }
+        Ok(origins)
+    }
+
+    /// Every role name with all base `<name>.md` files across role dirs (lowest to highest).
+    pub fn role_origins(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, HarnessError> {
+        let mut origins: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for directory in self.effective_role_dirs() {
+            for path in entries(&directory)? {
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if file_name.ends_with(LOCAL_SUFFIX) {
+                    continue;
+                }
+                if let Some(stem) = file_name.strip_suffix(ROLE_SUFFIX) {
+                    origins.entry(stem.to_owned()).or_default().push(path);
+                }
+            }
+        }
+        Ok(origins)
+    }
+
+    /// Every skill name with all `SKILL.md` paths across skill dirs (lowest to highest).
+    pub fn skill_origins(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, HarnessError> {
+        let mut origins: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for skill_root in self.effective_skill_dirs() {
+            for path in entries(&skill_root)? {
+                let skill_file = path.join(SKILL_FILE);
+                if skill_file.is_file() {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    origins.entry(name).or_default().push(skill_file);
+                }
+            }
+        }
+        Ok(origins)
+    }
+
+    /// Every allowed MCP server name with all `mcp.json` paths defining it (lowest to highest).
+    pub fn mcp_origins(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, HarnessError> {
+        let mut origins: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for root in &self.roots {
+            let path = root.path.join(MCP_FILE);
+            if !path.is_file() {
+                continue;
+            }
+            for (name, server) in read_mcp(&path)?.servers {
+                if !root.trusted && server.is_stdio() {
+                    continue;
+                }
+                origins.entry(name).or_default().push(path.clone());
+            }
+        }
+        Ok(origins)
+    }
+
+    /// Winning file path for `name` (searching agents, roles, skills, then MCP servers).
+    pub fn path_of(&self, name: &str) -> Result<PathBuf, HarnessError> {
+        if let Some(path) = self.agent_files()?.get(name) {
+            return Ok(path.clone());
+        }
+        if let Some(path) = self.role_files()?.get(name) {
+            return Ok(path.clone());
+        }
+        if let Some(directory) = self.skill_directories()?.get(name) {
+            return Ok(directory.join(SKILL_FILE));
+        }
+        if let Some((_, path)) = self.mcp_servers()?.get(name) {
+            return Ok(path.clone());
+        }
+        Err(HarnessError::new(
+            Path::new(""),
+            None,
+            format!("no agent, role, skill, or MCP server named {name:?}"),
+        ))
     }
 
     /// Every agent name with the file that wins for it.

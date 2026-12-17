@@ -16,12 +16,18 @@ pub const USAGE: &str = "\
 usage: tx-harness [--root DIR]... [--project DIR] [--trust] <command> ...
 
 commands:
-  ls [agents|roles|skills|mcp] [--root DIR]... [--project DIR]
-      list definitions (name<TAB>description), all kinds or one
+  ls [agents|roles|skills|mcp] [--origin] [--root DIR]... [--project DIR]
+      list definitions (name<TAB>description), all kinds or one; --origin adds the winning path
   show <name> [--resolved] [--role R]... [--skill S]... [--tool T]...
               [--no-tool T]... [--mcp M]... [--json] [--root DIR]... [--project DIR]
       inspect an agent, role, skill or MCP server; with --resolved (or any override flag),
       resolve the agent with its roles, skills, tools, MCP servers and full prompt
+  path <name> [--root DIR]... [--project DIR]
+      print the winning file path for an agent, role, skill or MCP server
+  new agent <name> [--from BASE] [--into DIR] [--force] [--root DIR]... [--project DIR]
+      scaffold a starter agents/<name>.md (or clone an existing visible agent)
+  ui [--writable DIR] [--tools-cmd CMD] [--root DIR]... [--project DIR]
+      open the interactive capability matrix for viewing and editing agents
   check [NAME]... [--root DIR]... [--project DIR]
       validate agents, roles, skills and mcp.json; path:line per problem, exit 1 on errors
   import <source>... [--into DIR] [--only KIND:NAME[,KIND:NAME]...] [--once] [--force] [--dry-run]
@@ -95,8 +101,22 @@ enum Command {
     Help,
     Ls {
         kind: Option<ListKind>,
+        origin: bool,
     },
     Show(ShowRequest),
+    Path {
+        name: String,
+    },
+    NewAgent {
+        name: String,
+        from: Option<String>,
+        into: Option<PathBuf>,
+        force: bool,
+    },
+    Ui {
+        writable: Option<PathBuf>,
+        tools_command: Option<String>,
+    },
     Check {
         names: Vec<String>,
     },
@@ -202,6 +222,9 @@ fn parse_args(args: &[String]) -> Result<(GlobalOptions, Command), String> {
     let command = match subcommand {
         "ls" => parse_ls(rest, &mut global)?,
         "show" => parse_show(rest, &mut global)?,
+        "path" => parse_path(rest, &mut global)?,
+        "new" => parse_new(rest, &mut global)?,
+        "ui" => parse_ui(rest, &mut global)?,
         "check" => parse_check(rest, &mut global)?,
         "import" => parse_import(rest, &mut global)?,
         "sync" => parse_sync(rest, &mut global)?,
@@ -243,12 +266,18 @@ fn consume_global(
 
 fn parse_ls(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
     let mut kind = None;
+    let mut origin = false;
     let mut index = 0;
     while index < args.len() {
         if consume_global(args, &mut index, global)? {
             continue;
         }
         let word = &args[index];
+        if word == "--origin" {
+            origin = true;
+            index += 1;
+            continue;
+        }
         if word.starts_with('-') {
             return Err(format!("ls: unexpected flag {word:?}"));
         }
@@ -261,7 +290,116 @@ fn parse_ls(args: &[String], global: &mut GlobalOptions) -> Result<Command, Stri
         );
         index += 1;
     }
-    Ok(Command::Ls { kind })
+    Ok(Command::Ls { kind, origin })
+}
+
+fn parse_path(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
+    let mut name = None;
+    let mut index = 0;
+    while index < args.len() {
+        if consume_global(args, &mut index, global)? {
+            continue;
+        }
+        let word = &args[index];
+        if word.starts_with('-') {
+            return Err(format!("path: unexpected flag {word:?}"));
+        }
+        if name.is_some() {
+            return Err(format!("path: unexpected argument {word:?}"));
+        }
+        name = Some(word.clone());
+        index += 1;
+    }
+    Ok(Command::Path {
+        name: name.ok_or_else(|| "path needs a definition name".to_owned())?,
+    })
+}
+
+fn parse_new(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
+    let mut index = 0;
+    while index < args.len() && consume_global(args, &mut index, global)? {}
+    match args.get(index).map(String::as_str) {
+        Some("agent") => index += 1,
+        Some(other) => return Err(format!("new supports `agent`, got {other:?}")),
+        None => return Err("new needs `agent <name>`".to_owned()),
+    }
+    let mut name = None;
+    let mut from = None;
+    let mut into = None;
+    let mut force = false;
+    while index < args.len() {
+        if consume_global(args, &mut index, global)? {
+            continue;
+        }
+        match args[index].as_str() {
+            "--from" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--from needs an agent name".to_owned())?;
+                from = Some(value.clone());
+                index += 2;
+            }
+            "--into" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--into needs a directory".to_owned())?;
+                into = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--force" => {
+                force = true;
+                index += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("new agent: unexpected flag {other:?}"));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(format!("new agent: unexpected argument {other:?}"));
+                }
+                name = Some(other.to_owned());
+                index += 1;
+            }
+        }
+    }
+    Ok(Command::NewAgent {
+        name: name.ok_or_else(|| "new agent needs a <name>".to_owned())?,
+        from,
+        into,
+        force,
+    })
+}
+
+fn parse_ui(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
+    let mut writable = None;
+    let mut tools_command = None;
+    let mut index = 0;
+    while index < args.len() {
+        if consume_global(args, &mut index, global)? {
+            continue;
+        }
+        match args[index].as_str() {
+            "--writable" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--writable needs a directory".to_owned())?;
+                writable = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--tools-cmd" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--tools-cmd needs a command".to_owned())?;
+                tools_command = Some(value.clone());
+                index += 2;
+            }
+            other => return Err(format!("ui: unexpected argument {other:?}")),
+        }
+    }
+    Ok(Command::Ui {
+        writable,
+        tools_command,
+    })
 }
 
 fn parse_show(args: &[String], global: &mut GlobalOptions) -> Result<Command, String> {
@@ -498,15 +636,74 @@ fn execute(
             let _ = write!(stdout, "{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ls { kind } => {
+        Command::Ls { kind, origin } => {
             let harness = build_harness(&global, environment);
-            write_list(&harness, kind, "(invalid: see `tx-harness check`)", stdout)?;
+            if origin {
+                write_list_with_origin(&harness, kind, "(invalid: see `tx-harness check`)", stdout)?;
+            } else {
+                write_list(&harness, kind, "(invalid: see `tx-harness check`)", stdout)?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Show(request) => {
             let harness = build_harness(&global, environment);
             write_show(&harness, &request, stdout)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Path { name } => {
+            let harness = build_harness(&global, environment);
+            let path = harness.path_of(&name)?;
+            let _ = writeln!(stdout, "{}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::NewAgent {
+            name,
+            from,
+            into,
+            force,
+        } => {
+            let harness = build_harness(&global, environment);
+            let target = into.unwrap_or_else(|| {
+                let roots = resolve_roots(&global, environment);
+                roots.last().cloned().unwrap_or_else(|| PathBuf::from("."))
+            });
+            let written =
+                crate::edit::create_agent(&harness, &target, &name, from.as_deref(), force)?;
+            let _ = writeln!(stdout, "{}", written.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ui {
+            writable,
+            tools_command,
+        } => {
+            let harness = build_harness(&global, environment);
+            let writable_root = writable.unwrap_or_else(|| {
+                harness
+                    .harness_roots()
+                    .iter()
+                    .rev()
+                    .find(|root| root.trusted)
+                    .map(|root| root.path.clone())
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            #[cfg(feature = "ui")]
+            {
+                crate::ui::run(crate::ui::UiOptions {
+                    harness,
+                    writable_root,
+                    tools_command,
+                })?;
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "ui"))]
+            {
+                let _ = (harness, writable_root, tools_command);
+                Err(HarnessError::new(
+                    Path::new(""),
+                    None,
+                    "tx-harness was compiled without the `ui` feature",
+                ))
+            }
         }
         Command::Check { names } => {
             let harness = build_harness(&global, environment);
@@ -591,6 +788,65 @@ fn write_sync_report(
         let _ = writeln!(stdout, "up to date ({} unchanged)", report.unchanged.len());
     }
     ExitCode::SUCCESS
+}
+
+/// Lists definitions from `harness` in `name<TAB>description<TAB>origin` format.
+pub fn write_list_with_origin(
+    harness: &Harness,
+    kind: Option<ListKind>,
+    invalid_label: &str,
+    out: &mut dyn Write,
+) -> Result<(), HarnessError> {
+    let kinds = match kind {
+        Some(kind) => vec![kind],
+        None => ListKind::ALL.to_vec(),
+    };
+    for (index, kind) in kinds.iter().enumerate() {
+        let rows = list_rows_with_origin(harness, *kind, invalid_label)?;
+        if kinds.len() > 1 {
+            if index > 0 {
+                let _ = writeln!(out);
+            }
+            let _ = writeln!(out, "{}:", kind.as_str());
+        }
+        for (name, description, origin) in rows {
+            let _ = writeln!(out, "{name}\t{description}\t{origin}");
+        }
+    }
+    Ok(())
+}
+
+/// Returns `(name, description, origin)` rows for one kind, where `origin` is the winning path
+/// followed by ` (overrides)` when an earlier root also defines it.
+pub fn list_rows_with_origin(
+    harness: &Harness,
+    kind: ListKind,
+    invalid_label: &str,
+) -> Result<Vec<(String, String, String)>, HarnessError> {
+    let rows = list_rows(harness, kind, invalid_label)?;
+    let origins = match kind {
+        ListKind::Agents => harness.agent_origins()?,
+        ListKind::Roles => harness.role_origins()?,
+        ListKind::Skills => harness.skill_origins()?,
+        ListKind::Mcp => harness.mcp_origins()?,
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(name, description)| {
+            let origin = match origins.get(&name) {
+                Some(paths) if !paths.is_empty() => {
+                    let winning = paths.last().unwrap().display();
+                    if paths.len() > 1 {
+                        format!("{winning} (overrides)")
+                    } else {
+                        winning.to_string()
+                    }
+                }
+                _ => String::new(),
+            };
+            (name, description, origin)
+        })
+        .collect())
 }
 
 /// Lists definitions from `harness` in `name<TAB>description` format.

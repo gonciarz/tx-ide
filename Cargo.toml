@@ -9,7 +9,7 @@ license = "MIT"
 rust-version = "1.92"
 
 [workspace.dependencies]
-tx-harness = { path = "tx-harness" }
+tx-harness = { path = "tx-harness", default-features = false }
 tx-core = { path = "tx-core" }
 tx-client = { path = "tx-client" }
 serde = { version = "1", features = ["derive"] }

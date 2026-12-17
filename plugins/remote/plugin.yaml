@@ -14,6 +14,10 @@ verbs:
     usage: "_remote-proxy <host> <agent>   local tmux stdio proxy for a remote agent (internal)"
     bin: tx-remote
     args: [_remote-proxy]
+  - name: _remote-sync
+    usage: "_remote-sync [--host <host>]   refresh local cache of remote agents (internal)"
+    bin: tx-remote
+    args: [_remote-sync]
 
 resources:
   - harness/roles/COMMON.d/remote.md

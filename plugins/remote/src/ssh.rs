@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
-use tx_core::RemoteHost;
+use tx_core::{Agent, RemoteHost};
 
 /// Keep Unix domain socket paths safely below macOS's 104-byte `sun_path` limit.
 const MAX_SOCKET_PATH_BYTES: usize = 96;
@@ -226,6 +226,50 @@ pub fn list_agents(
         host: host_name.to_owned(),
         detail: format!("`tx ls --json`: {error}"),
     })
+}
+
+/// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
+pub fn list_full_agents(
+    run_directory: &Path,
+    host_name: &str,
+    host: &RemoteHost,
+) -> Result<Vec<Agent>, SshError> {
+    let _ = std::fs::create_dir_all(run_directory);
+    let socket = control_socket_path(run_directory, host_name);
+    let tx_program = shell_quote(&host.tx);
+    let script = format!(
+        "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
+    );
+    let output = base_ssh_command(&socket, &host.ssh)
+        .arg(login_shell_command(&script))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(SshError::Spawn)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(SshError::Remote {
+            host: host_name.to_owned(),
+            message: if stderr.is_empty() {
+                format!("ssh exited with {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut agents = Vec::new();
+    for chunk in stdout.split("\n---TX-RECORD---\n") {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let agent: Agent = serde_json::from_str(trimmed).map_err(|error| SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("`tx show`: {error}"),
+        })?;
+        agents.push(agent);
+    }
+    Ok(agents)
 }
 
 /// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control

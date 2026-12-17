@@ -279,7 +279,12 @@ impl Verb for NewAgent {
             );
             return Ok(1);
         }
-        let agents = match agent_names(core.config().directories.harness_roots()) {
+        let agents = match core
+            .config()
+            .harness(Some(Path::new(&project_path)))
+            .agent_files()
+            .map(|files| files.into_keys().collect::<Vec<_>>())
+        {
             Ok(agents) if agents.is_empty() => {
                 ui.display_status(
                     client,

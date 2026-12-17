@@ -186,8 +186,25 @@ fn of_tiers(tiers: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Bundles whose directory holds a `Cargo.toml` (resource-only plugins such as `harness-tx` have
+/// no binary to build).
+fn buildable_of_tiers(tiers: &[&str]) -> Vec<String> {
+    bundles()
+        .into_iter()
+        .filter(|(id, tier)| {
+            tiers.contains(&tier.as_str())
+                && repository()
+                    .join("plugins")
+                    .join(id)
+                    .join("Cargo.toml")
+                    .is_file()
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// The plugins a dry run would build: the `-p tx-<id>` of its `cargo build` line after
-/// `-p tx-core`, sorted.
+/// `-p tx-core` and `-p tx-harness`, sorted.
 fn built(output: &str) -> Vec<String> {
     let line = output
         .lines()
@@ -196,7 +213,7 @@ fn built(output: &str) -> Vec<String> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let mut ids: Vec<String> = words
         .windows(2)
-        .filter(|pair| pair[0] == "-p" && pair[1] != "tx-core")
+        .filter(|pair| pair[0] == "-p" && pair[1] != "tx-core" && pair[1] != "tx-harness")
         .map(|pair| pair[1].strip_prefix("tx-").unwrap().to_owned())
         .collect();
     ids.sort();
@@ -242,7 +259,10 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
     for (id, tier) in bundles() {
         assert!(reported(&output, &id, &tier), "{id} ({tier}) in:\n{output}");
     }
-    assert_eq!(built(&output), every);
+    assert_eq!(
+        built(&output),
+        buildable_of_tiers(&["core", "ide", "extra"])
+    );
     assert!(
         output.contains("would run: cargo build --release")
             && output.contains("-p tx-setup")
@@ -258,12 +278,13 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
         "{update}"
     );
     assert!(update.ends_with("/release"), "{update}");
-    // tx is installed from the versions Cargo.lock pins, as the plugins' programs are built.
+    // tx and tx-harness are installed from the versions Cargo.lock pins, as the plugins' programs are built.
     assert!(
         output
             .lines()
             .any(|line| line.contains("would run: cargo install --path ")
-                && line.ends_with("/tx-core --force --locked")),
+                && line.contains("/tx-core --force --locked")
+                && line.ends_with("/tx-harness --force --locked")),
         "{output}"
     );
     assert!(
@@ -287,7 +308,11 @@ fn a_shipped_preset_is_named_from_the_tiers() {
     ] {
         let output = dry_run(home.path(), &["--preset", preset]);
         assert!(reported(&output, "preset", preset), "{output}");
-        assert_eq!(built(&output), of_tiers(tiers), "{preset}:\n{output}");
+        assert_eq!(
+            built(&output),
+            buildable_of_tiers(tiers),
+            "{preset}:\n{output}"
+        );
         assert!(
             output.contains("tx-setup --bundles ")
                 && output.contains(&format!(" --preset {preset}")),
@@ -415,13 +440,14 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     if !tools() {
         return;
     }
-    let every: Vec<String> = bundles().into_iter().map(|(id, _)| id).collect();
-
     // Nothing recorded: `full`.
     let home = home();
     let output = dry_run(home.path(), &["--upgrade"]);
     assert!(reported(&output, "preset", "full"), "{output}");
-    assert_eq!(built(&output), every);
+    assert_eq!(
+        built(&output),
+        buildable_of_tiers(&["core", "ide", "extra"])
+    );
     assert!(
         output.contains("tx-setup --bundles ") && output.contains(" --upgrade"),
         "{output}"
@@ -431,7 +457,7 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     record(home.path(), r#"{"preset": "headless", "plugins": []}"#);
     let output = dry_run(home.path(), &["--upgrade"]);
     assert!(reported(&output, "preset", "headless"), "{output}");
-    assert_eq!(built(&output), of_tiers(&["core"]));
+    assert_eq!(built(&output), buildable_of_tiers(&["core"]));
 
     // A list is kept, without what has no bundle any more.
     record(
@@ -702,7 +728,7 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
             "{closing}"
         );
         assert!(
-            closing.contains("Undo:\n  cargo uninstall tx-core\n"),
+            closing.contains("Undo:\n  cargo uninstall tx-core tx-harness\n"),
             "{closing}"
         );
     }

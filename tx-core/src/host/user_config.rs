@@ -54,6 +54,10 @@ pub struct Config {
     #[serde(default)]
     pub theme: ThemeSettings,
     #[serde(default)]
+    pub harnesses: Vec<PathBuf>,
+    #[serde(default)]
+    pub trusted_projects: Vec<PathBuf>,
+    #[serde(default)]
     pub plugins: BTreeMap<String, Entry>,
 }
 

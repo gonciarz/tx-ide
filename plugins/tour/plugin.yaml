@@ -10,3 +10,8 @@ verbs:
     usage: "tour create <stops.lua> --title T [--cwd W] | open <id> [--tag T]"
     bin: tx-tour
     args: [tour]
+
+resources:
+  - harness/roles/COMMON.d/tour.md
+  - harness/skills/tx-code-tours/SKILL.md
+  - harness/skills/tx-code-tours/scripts/apply_tour.py

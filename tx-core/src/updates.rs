@@ -56,6 +56,11 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
         description: "tx ships tmux's own keys and prefix, C-b",
         run: keep_the_old_prefix,
     },
+    UpdateStep {
+        version: 4,
+        description: "roles move into the harness: move <config>/roles to <config>/harness/roles, remove <data>/roles",
+        run: roles_to_harness,
+    },
 ];
 
 /// What a step that has nothing else to say reports when running agents must be respawned.
@@ -68,6 +73,40 @@ const RESPAWN: Done = Done {
 
 /// The harness directories' name before step 1.
 const DEFINITIONS_DIR: &str = "definitions";
+/// The roles directory name before step 4.
+const ROLES_DIR: &str = "roles";
+
+/// Step 4: roles moved into the unified harness tree (`harness/roles/`). The user's
+/// `<config>/roles/` moves into `<config>/harness/roles/`; the old shipped `<data>/roles/` is
+/// removed (shipped roles now publish under `<data>/harness/roles/`), and a symlink there goes
+/// without its target.
+fn roles_to_harness(directories: &Directories) -> io::Result<Done> {
+    let old = directories.config.join(ROLES_DIR);
+    let harness = directories.config.join(USER_HARNESS_DIR);
+    let new = harness.join(ROLES_DIR);
+    if old.symlink_metadata().is_ok() {
+        if new.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "both {} and {} exist: merge the first into the second by hand, then remove it",
+                    old.display(),
+                    new.display()
+                ),
+            ));
+        }
+        std::fs::create_dir_all(&harness)?;
+        std::fs::rename(&old, &new)?;
+    }
+    let shipped = directories.data.join(ROLES_DIR);
+    match shipped.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(&shipped)?,
+        Ok(_) => std::fs::remove_file(&shipped)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(Done::default())
+}
 
 /// Step 1: `definitions/` became `harness/`. The user's tree moves; the shipped one is written
 /// again under `<data>/harness/` by the IDE's updater, so the old one goes, and a symlink there
@@ -483,14 +522,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 3);
+        assert_eq!(applied.len(), 4);
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "3\n");
+        assert_eq!(stamp(&directories), "4\n");
     }
 
     #[test]
@@ -642,7 +681,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 3);
+        assert_eq!(applied.len(), 4);
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -651,7 +690,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "3\n");
+        assert_eq!(stamp(&directories), "4\n");
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -664,7 +703,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 3);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 4);
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -843,7 +882,7 @@ mod tests {
         let applied = collect(&directories, UPDATE_STEPS);
         assert_eq!(
             applied.iter().map(|one| one.version).collect::<Vec<_>>(),
-            [3]
+            [3, 4]
         );
         assert_eq!(
             applied[0].did,
@@ -852,7 +891,7 @@ mod tests {
                 file.display()
             ))
         );
-        assert_eq!(stamp(&directories), "3\n");
+        assert_eq!(stamp(&directories), "4\n");
         assert!(file.symlink_metadata().is_err(), "nothing was written");
         assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
@@ -884,13 +923,13 @@ mod tests {
 
         assert!(!is_fresh(&directories).unwrap());
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 3);
+        assert_eq!(applied.len(), 4);
         assert_eq!(
             applied[2].did.as_deref(),
             Some("no older IDE ran on this machine, so nothing was written")
         );
         assert!(file.symlink_metadata().is_err());
-        assert_eq!(stamp(&directories), "3\n");
+        assert_eq!(stamp(&directories), "4\n");
 
         // What any verb leaves under `<data>` before the first `tx update`: no sign either.
         std::fs::create_dir_all(directories.data.join("agents")).unwrap();
@@ -911,5 +950,72 @@ mod tests {
         keep_the_old_prefix(&directories).unwrap();
         let written = std::fs::read_to_string(directories.config.join(CONF_FILE)).unwrap();
         assert!(written.ends_with(OLD_PREFIX), "{written}");
+    }
+
+    #[test]
+    fn step_four_moves_roles_into_harness_and_removes_shipped_roles() {
+        let (_root, directories) = used_layout();
+        let user_roles = directories.config.join("roles");
+        std::fs::create_dir_all(&user_roles).unwrap();
+        std::fs::write(user_roles.join("COMMON.local.md"), "my rules").unwrap();
+        let shipped_roles = directories.data.join("roles");
+        std::fs::create_dir_all(&shipped_roles).unwrap();
+        std::fs::write(shipped_roles.join("COMMON.md"), "old shipped").unwrap();
+        std::fs::write(stamp_path(&directories), "3\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 4);
+        assert_eq!(
+            std::fs::read_to_string(directories.config.join("harness/roles/COMMON.local.md"))
+                .unwrap(),
+            "my rules"
+        );
+        assert!(!directories.config.join("roles").exists());
+        assert!(!directories.data.join("roles").exists());
+        assert_eq!(stamp(&directories), "4\n");
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+    }
+
+    #[test]
+    fn step_four_refuses_when_both_roles_trees_exist() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(directories.config.join("roles")).unwrap();
+        std::fs::write(directories.config.join("roles/A.md"), "old").unwrap();
+        std::fs::create_dir_all(directories.config.join("harness/roles")).unwrap();
+        std::fs::write(stamp_path(&directories), "3\n").unwrap();
+
+        let error = apply_pending(&directories, |_| {}).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains(&directories.config.join("roles").display().to_string()),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                &directories
+                    .config
+                    .join("harness/roles")
+                    .display()
+                    .to_string()
+            ),
+            "{text}"
+        );
+        assert!(directories.config.join("roles/A.md").exists());
+        assert_eq!(current(&directories).unwrap(), 3);
+    }
+
+    #[test]
+    fn step_four_removes_shipped_roles_symlink_without_following_it() {
+        let (root, directories) = used_layout();
+        let target = root.path().join("kept-roles");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("kept"), "").unwrap();
+        std::os::unix::fs::symlink(&target, directories.data.join("roles")).unwrap();
+        std::fs::write(stamp_path(&directories), "3\n").unwrap();
+
+        collect(&directories, UPDATE_STEPS);
+        assert!(directories.data.join("roles").symlink_metadata().is_err());
+        assert!(target.join("kept").exists());
     }
 }

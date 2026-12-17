@@ -84,28 +84,7 @@ fn is_safe_fragment(text: &str, max: usize) -> bool {
 /// The agent definition an agent runs (`<root>/agents/<agent>.md`) and the extras given at
 /// create, all names. Kept on the record so every launch, a respawn included, resolves them again
 /// against the definitions as they are then.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DefinitionChoice {
-    pub agent: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp_servers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<String>,
-    /// Tools this agent does not get, on top of the definition's own `disallowedTools`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disallowed_tools: Vec<String>,
-}
-
-impl DefinitionChoice {
-    pub fn new(agent: impl Into<String>) -> Self {
-        Self {
-            agent: agent.into(),
-            ..Self::default()
-        }
-    }
-}
+pub use tx_harness::DefinitionChoice;
 
 /// The snapshot every read returns: `<data>/agents/<id>/agent.json`, written atomically under
 /// the agent's lock. Disk is the record; tmux holds only the `@tx-id` link.

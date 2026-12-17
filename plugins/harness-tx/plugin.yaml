@@ -1,0 +1,12 @@
+api: 1
+id: harness-tx
+description: Default tx agent definitions (claude, developer, layout-author, orchestrator, qa) and MCP servers.
+tier: core
+
+resources:
+  - harness/agents/claude.md
+  - harness/agents/developer.md
+  - harness/agents/layout-author.md
+  - harness/agents/orchestrator.md
+  - harness/agents/qa.md
+  - harness/mcp.json

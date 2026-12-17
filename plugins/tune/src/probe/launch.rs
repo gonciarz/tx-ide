@@ -7,10 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tx_core::engine::{EngineKind, apply_workspace};
-use tx_core::harness::Harness;
 use tx_core::{
     Agent, AgentId, CoreError, DefinitionChoice, LaunchOptions, LaunchPlan, LaunchRequest,
-    LlmEngineState, Profile, Profiles, TxCore, VerbError, effort_word,
+    LlmEngineState, Profile, TxCore, VerbError, effort_word,
 };
 
 /// The agent's first message: the least a turn can be about.
@@ -117,20 +116,13 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         .engine(engine)
         .ok_or(CoreError::EngineDisabled(engine))?;
 
-    let harness = Harness::new(configuration.directories.harness_roots());
-    let profiles = Profiles::new(
-        configuration.profile_dirs.clone(),
-        configuration.skill_dirs.clone(),
-    );
+    let harness = configuration.harness(None);
     let roles = harness
         .agent(&choice.definition)
         .map_err(CoreError::from)?
         .roles;
     let resolved = harness
-        .apply(
-            profiles.resolve(&roles).map_err(CoreError::from)?,
-            &definition,
-        )
+        .resolve_agent(&definition, &[])
         .map_err(CoreError::from)?;
 
     let mut server_environment = Vec::new();

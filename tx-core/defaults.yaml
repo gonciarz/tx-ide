@@ -16,3 +16,9 @@ worktree:
 theme:
   name: terminal               # terminal: the terminal's own colours | tokyo-night | <themes/name>
   glyphs: unicode              # unicode | ascii
+
+# Additional harness roots layered after <data>/harness and before <config>/harness.
+harnesses: []
+
+# Project directories whose <repo>/.harness/mcp.json may declare stdio MCP servers.
+trusted_projects: []

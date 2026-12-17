@@ -471,13 +471,14 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
         );
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "3\n"
+            "4\n"
         );
         let again = stdout(&sandbox.update(&["--link"]));
         assert!(
             !again.contains("update 1:")
                 && !again.contains("update 2:")
-                && !again.contains("update 3:"),
+                && !again.contains("update 3:")
+                && !again.contains("update 4:"),
             "{again}"
         );
         assert!(!again.contains("respawn running agents"), "{again}");
@@ -526,7 +527,7 @@ fn a_config_that_cannot_be_written_gets_the_prefix_lines_and_the_update_goes_on(
     assert!(out.contains("shipped: hello"), "{out}");
     assert_eq!(
         std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-        "3\n"
+        "4\n"
     );
     assert!(!config.join("tmux.conf").exists());
 
@@ -640,7 +641,7 @@ fn an_older_install_with_its_own_tmux_conf_keeps_the_file_and_is_told_of_the_pre
         }
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "3\n"
+            "4\n"
         );
         let again = sandbox.update(&["--link"]);
         assert_eq!(stderr(&again), "", "said once");
@@ -651,7 +652,7 @@ fn an_older_install_with_its_own_tmux_conf_keeps_the_file_and_is_told_of_the_pre
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.data().join("agents")).unwrap();
-    let warning = "tx: 3 update steps pending: run tx update";
+    let warning = "tx: 4 update steps pending: run tx update";
     assert!(stderr(&sandbox.run(&["plugins"])).contains(warning));
     assert!(sandbox.run(&["update"]).status.success());
     assert!(!stderr(&sandbox.run(&["plugins"])).contains(warning));
@@ -866,9 +867,9 @@ fn cores_roles_and_harness_are_published_without_a_plugin() {
     let out = sandbox.ok(&["update"]);
     assert!(!out.contains("ide:"), "{out}");
     for file in [
-        "roles/COMMON.md",
-        "harness/agents/developer.md",
-        "harness/mcp.json",
+        "harness/roles/COMMON.md",
+        "harness/skills/tx-sessions/SKILL.md",
+        "harness/skills/tx-agents/SKILL.md",
     ] {
         assert!(sandbox.data().join(file).is_file(), "{file}");
     }
@@ -904,35 +905,57 @@ fn an_installed_plugins_resources_are_published_and_go_when_it_is_disabled() {
     sandbox.ok(&["update"]);
     assert!(!fragment.exists());
     assert!(!sandbox.data().join("roles/NOTE.md").exists());
-    assert!(sandbox.data().join("roles/COMMON.md").is_file());
+    assert!(sandbox.data().join("harness/roles/COMMON.md").is_file());
 }
 
 #[test]
 fn a_later_source_replaces_a_resource_of_the_same_name() {
     let sandbox = Sandbox::new();
     sandbox.ok(&["update"]);
-    let cores = sandbox.published("roles/COMMON.md");
+    let cores = sandbox.published("harness/roles/COMMON.md");
     // In plugin order `first` comes before `second`; both come after core.
     sandbox.publishing(
         "first",
         &[
-            ("agents/COMMON.md", "first\n"),
-            ("agents/NOTE.md", "first\n"),
+            ("harness/roles/COMMON.md", "first\n"),
+            ("harness/roles/NOTE.md", "first\n"),
+            (
+                "harness/mcp.json",
+                r#"{"mcpServers": {"one": {"type": "http", "url": "https://one.example"}}}"#,
+            ),
         ],
     );
-    sandbox.publishing("second", &[("agents/NOTE.md", "second\n")]);
+    sandbox.publishing(
+        "second",
+        &[
+            ("harness/roles/NOTE.md", "second\n"),
+            (
+                "harness/mcp.json",
+                r#"{"mcpServers": {"two": {"type": "http", "url": "https://two.example"}}}"#,
+            ),
+        ],
+    );
     sandbox.ok(&["update"]);
-    assert_eq!(sandbox.published("roles/COMMON.md"), "first\n");
-    assert_eq!(sandbox.published("roles/NOTE.md"), "second\n");
+    assert_eq!(sandbox.published("harness/roles/COMMON.md"), "first\n");
+    assert_eq!(sandbox.published("harness/roles/NOTE.md"), "second\n");
+    let mcp = tx_core::harness::read_mcp(&sandbox.data().join("harness/mcp.json")).unwrap();
+    assert_eq!(
+        mcp.servers.keys().cloned().collect::<Vec<_>>(),
+        ["one", "two"],
+        "mcp.json is merged server-key by server-key across plugins"
+    );
 
     sandbox.write_yaml("plugins:\n  second: { enabled: false }\n");
     sandbox.ok(&["update"]);
-    assert_eq!(sandbox.published("roles/NOTE.md"), "first\n");
+    assert_eq!(sandbox.published("harness/roles/NOTE.md"), "first\n");
+    let mcp = tx_core::harness::read_mcp(&sandbox.data().join("harness/mcp.json")).unwrap();
+    assert_eq!(mcp.servers.keys().cloned().collect::<Vec<_>>(), ["one"]);
 
     sandbox.write_yaml("plugins:\n  first: { enabled: false }\n  second: { enabled: false }\n");
     sandbox.ok(&["update"]);
-    assert_eq!(sandbox.published("roles/COMMON.md"), cores);
-    assert!(!sandbox.data().join("roles/NOTE.md").exists());
+    assert_eq!(sandbox.published("harness/roles/COMMON.md"), cores);
+    assert!(!sandbox.data().join("harness/roles/NOTE.md").exists());
+    assert!(!sandbox.data().join("harness/mcp.json").exists());
 }
 
 #[test]

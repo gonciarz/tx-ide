@@ -299,9 +299,10 @@ definition except `claude`, `TX-ASSISTANT` for the assistant) with its **agent d
 
 Pick a definition with `tx create NAME --agent qa …`, and add extras with `--skill`, `--mcp` and
 `--tool`. Shipped definitions, the tx skills (`tx-sessions`, `tx-artifacts`, `tx-diff-review`,
-`tx-code-tours`, `tx-mockup`, `tx-agents`) and `mcp.json` live in `config/tx/` and publish to
-`<data>/harness/`. Your own overrides live in `~/.config/tx-ide/harness/` (`agents/<name>.md`,
-`skills/<name>/SKILL.md`, `mcp.json`) and `~/.config/tx-ide/roles/`, winning by name. Validate with
+`tx-code-tours`, `tx-mockup`, `tx-agents`) and `mcp.json` live in `tx-core/harness/` and each
+owning plugin's `harness/` subtree, and publish to `<data>/harness/`. Your own overrides live in
+`~/.config/tx-ide/harness/` (`agents/<name>.md`, `roles/<name>.md`, `skills/<name>/SKILL.md`,
+`mcp.json`), winning by name. Validate with `tx harness check` (or standalone `tx-harness`).
 `tx harness ls` and `tx harness check`.
 
 ## Configuration

@@ -223,7 +223,14 @@ fn the_ide_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_progra
     assert_eq!(row["needs"], serde_json::json!(["tmux", "nvim"]));
     assert_eq!(
         row["verbs"],
-        serde_json::json!(["ui", "_resource", "_show", "_attach-into", "_theme-apply", "_screen"])
+        serde_json::json!([
+            "ui",
+            "_resource",
+            "_show",
+            "_attach-into",
+            "_theme-apply",
+            "_screen"
+        ])
     );
     assert_eq!(help_lines(&cli), HELP_LINES);
     // A verb is the program, once; so is the updater.
@@ -276,10 +283,10 @@ fn update_materialises_resources() {
     }
     assert!(state.join("conf/tmux.conf").is_file());
     for role in [
-        "roles/COMMON.md",
+        "harness/roles/COMMON.md",
         "harness/agents/developer.md",
         "harness/agents/layout-author.md",
-        "roles/TX-ASSISTANT.md",
+        "harness/roles/TX-ASSISTANT.md",
         "harness/skills/tx-sessions/SKILL.md",
         "harness/skills/tx-tune/SKILL.md",
         "harness/mcp.json",
@@ -354,7 +361,7 @@ fn update_deletes_files_no_plugin_provides() {
         cli.state().join("bin/old-script"),
         cli.state().join("keys/old.tmux"),
         cli.state().join("conf/old.conf"),
-        cli.state().join("roles/OLD.md"),
+        cli.state().join("harness/roles/OLD.md"),
     ];
     for path in &stale {
         std::fs::write(path, "x").unwrap();
@@ -1044,10 +1051,10 @@ fn resource_verb_prints_the_published_file_and_fails_on_unknown() {
     let output = cli.run(&["_resource", "bin/tmux-nav"], &[], "");
     assert!(output.stdout.starts_with(b"#!/usr/bin/env bash"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("@tx-ide-nav-keys"));
-    // A role is published under `<data>/roles`; another plugin's resource is printed as well.
+    // A role is published under `<data>/harness/roles`; another plugin's resource is printed as well.
     assert_eq!(
-        cli.ok(&["_resource", "agents/COMMON.md"]),
-        std::fs::read_to_string(cli.state().join("roles/COMMON.md")).unwrap()
+        cli.ok(&["_resource", "harness/roles/COMMON.md"]),
+        std::fs::read_to_string(cli.state().join("harness/roles/COMMON.md")).unwrap()
     );
     assert!(
         cli.ok(&["_resource", "keys/kill.tmux"])
@@ -1093,7 +1100,7 @@ fn update_refuses_unsafe_paths() {
     let conf = std::fs::read_to_string(state.join("tmux.conf")).unwrap_or_default();
     assert!(!conf.contains("@tx-bin"), "{conf:?}");
     // The resources are `tx update`'s own to publish, and no path of theirs goes into a config.
-    assert!(state.join("roles/COMMON.md").is_file());
+    assert!(state.join("harness/roles/COMMON.md").is_file());
     assert!(!state.join("keys/.installed").exists());
 }
 

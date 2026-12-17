@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use tx_core::engine::EngineKind;
-use tx_core::harness::{AgentDefinition, Harness, read_agent};
+use tx_core::harness::{AgentDefinition, read_agent};
 use tx_core::{Agent, AgentId, CoreError, TxCore, VerbError, VerbIo, effort_word};
 
 use crate::output::{self, Align, Table, thousands};
@@ -165,7 +165,8 @@ pub fn agent(core: &TxCore, name: &str) -> Result<Target, VerbError> {
 }
 
 fn read_definition(core: &TxCore, name: &str) -> Result<AgentDefinition, VerbError> {
-    Harness::new(core.config().directories.harness_roots())
+    core.config()
+        .harness(None)
         .agent(name)
         .map_err(|error| CoreError::from(error).into())
 }
@@ -486,7 +487,7 @@ pub fn apply(core: &TxCore, target: &Target) -> Result<Vec<String>, VerbError> {
             }
             // The operator's layer, which wins over the shipped one `tx update` rewrites. The
             // new text is read back as a definition before it replaces anything.
-            let [_, user] = core.config().directories.harness_roots();
+            let user = core.config().directories.user_harness_dir();
             let file = user.join("agents").join(format!("{name}.md"));
             let checked = tempfile::tempdir().map_err(failed)?;
             let draft = checked.path().join(format!("{name}.md"));

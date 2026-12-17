@@ -1,211 +1,36 @@
 //! What the core ships, published by `tx update` ahead of every plugin's resources; a plugin
-//! that publishes a resource of the same name replaces the core's.
-//! - The roles: `agents/…` resources from `tx-core/agents/`, which `tx update` writes under
-//!   `<data>/roles/`, so a role is not tied to the plugin that first needed it.
-//! - The harness: `harness/…` resources from the repo's `config/tx/` (`skills/`,
-//!   `mcp.json`, later `agents/`), which `tx update` writes under `<data>/harness/`.
+//! that publishes a resource of the same name replaces the core's (except `harness/mcp.json`,
+//! which is merged server-key by server-key).
+//! - Core's harness slice lives under `tx-core/harness/` (`roles/COMMON.md`, `skills/tx-sessions/`,
+//!   `skills/tx-agents/`), published under `<data>/harness/`.
 
-/// The `plugin` field of every shipped role resource.
+/// The `plugin` field of every shipped core resource.
 pub const PLUGIN_ID: &str = "tx-core";
 
-/// Every file of `tx-core/agents/`, named `agents/<path>`, then every file of `config/tx/`, named
-/// `harness/<path>`.
+/// Every file of `tx-core/harness/`, named `harness/<path>`.
 pub const SHIPPED: &[(&str, &[u8])] = &[
-    ("agents/COMMON.md", include_bytes!("../agents/COMMON.md")),
     (
-        "agents/TX-ASSISTANT.md",
-        include_bytes!("../agents/TX-ASSISTANT.md"),
-    ),
-    (
-        "harness/agents/claude.md",
-        include_bytes!("../../config/tx/agents/claude.md"),
-    ),
-    (
-        "harness/agents/developer.md",
-        include_bytes!("../../config/tx/agents/developer.md"),
-    ),
-    (
-        "harness/agents/layout-author.md",
-        include_bytes!("../../config/tx/agents/layout-author.md"),
-    ),
-    (
-        "harness/agents/orchestrator.md",
-        include_bytes!("../../config/tx/agents/orchestrator.md"),
-    ),
-    (
-        "harness/agents/qa.md",
-        include_bytes!("../../config/tx/agents/qa.md"),
-    ),
-    (
-        "harness/mcp.json",
-        include_bytes!("../../config/tx/mcp.json"),
-    ),
-    (
-        "harness/skills/batch/SKILL.md",
-        include_bytes!("../../config/tx/skills/batch/SKILL.md"),
-    ),
-    (
-        "harness/skills/built-in-browser/SKILL.md",
-        include_bytes!("../../config/tx/skills/built-in-browser/SKILL.md"),
-    ),
-    (
-        "harness/skills/chrome-browser/SKILL.md",
-        include_bytes!("../../config/tx/skills/chrome-browser/SKILL.md"),
-    ),
-    (
-        "harness/skills/claude-api/SKILL.md",
-        include_bytes!("../../config/tx/skills/claude-api/SKILL.md"),
-    ),
-    (
-        "harness/skills/code-review/SKILL.md",
-        include_bytes!("../../config/tx/skills/code-review/SKILL.md"),
-    ),
-    (
-        "harness/skills/computer-use/SKILL.md",
-        include_bytes!("../../config/tx/skills/computer-use/SKILL.md"),
-    ),
-    (
-        "harness/skills/dataviz/SKILL.md",
-        include_bytes!("../../config/tx/skills/dataviz/SKILL.md"),
-    ),
-    (
-        "harness/skills/debug/SKILL.md",
-        include_bytes!("../../config/tx/skills/debug/SKILL.md"),
-    ),
-    (
-        "harness/skills/deep-research/SKILL.md",
-        include_bytes!("../../config/tx/skills/deep-research/SKILL.md"),
-    ),
-    (
-        "harness/skills/docs/SKILL.md",
-        include_bytes!("../../config/tx/skills/docs/SKILL.md"),
-    ),
-    (
-        "harness/skills/doctor/SKILL.md",
-        include_bytes!("../../config/tx/skills/doctor/SKILL.md"),
-    ),
-    (
-        "harness/skills/docx/SKILL.md",
-        include_bytes!("../../config/tx/skills/docx/SKILL.md"),
-    ),
-    (
-        "harness/skills/fewer-permission-prompts/SKILL.md",
-        include_bytes!("../../config/tx/skills/fewer-permission-prompts/SKILL.md"),
-    ),
-    (
-        "harness/skills/google-workspace/SKILL.md",
-        include_bytes!("../../config/tx/skills/google-workspace/SKILL.md"),
-    ),
-    (
-        "harness/skills/import-memory/SKILL.md",
-        include_bytes!("../../config/tx/skills/import-memory/SKILL.md"),
-    ),
-    (
-        "harness/skills/init/SKILL.md",
-        include_bytes!("../../config/tx/skills/init/SKILL.md"),
-    ),
-    (
-        "harness/skills/keybindings-help/SKILL.md",
-        include_bytes!("../../config/tx/skills/keybindings-help/SKILL.md"),
-    ),
-    (
-        "harness/skills/loop/SKILL.md",
-        include_bytes!("../../config/tx/skills/loop/SKILL.md"),
-    ),
-    (
-        "harness/skills/morning/SKILL.md",
-        include_bytes!("../../config/tx/skills/morning/SKILL.md"),
-    ),
-    (
-        "harness/skills/pdf/SKILL.md",
-        include_bytes!("../../config/tx/skills/pdf/SKILL.md"),
-    ),
-    (
-        "harness/skills/plugin-authoring/SKILL.md",
-        include_bytes!("../../config/tx/skills/plugin-authoring/SKILL.md"),
-    ),
-    (
-        "harness/skills/pptx/SKILL.md",
-        include_bytes!("../../config/tx/skills/pptx/SKILL.md"),
-    ),
-    (
-        "harness/skills/run-skill-generator/SKILL.md",
-        include_bytes!("../../config/tx/skills/run-skill-generator/SKILL.md"),
-    ),
-    (
-        "harness/skills/run/SKILL.md",
-        include_bytes!("../../config/tx/skills/run/SKILL.md"),
-    ),
-    (
-        "harness/skills/security-review/SKILL.md",
-        include_bytes!("../../config/tx/skills/security-review/SKILL.md"),
-    ),
-    (
-        "harness/skills/simplify/SKILL.md",
-        include_bytes!("../../config/tx/skills/simplify/SKILL.md"),
-    ),
-    (
-        "harness/skills/skill-creator/SKILL.md",
-        include_bytes!("../../config/tx/skills/skill-creator/SKILL.md"),
+        "harness/roles/COMMON.md",
+        include_bytes!("../harness/roles/COMMON.md"),
     ),
     (
         "harness/skills/tx-agents/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-agents/SKILL.md"),
+        include_bytes!("../harness/skills/tx-agents/SKILL.md"),
     ),
     (
         "harness/skills/tx-agents/templates/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-agents/templates/SKILL.md"),
+        include_bytes!("../harness/skills/tx-agents/templates/SKILL.md"),
     ),
     (
         "harness/skills/tx-agents/templates/agent.md",
-        include_bytes!("../../config/tx/skills/tx-agents/templates/agent.md"),
+        include_bytes!("../harness/skills/tx-agents/templates/agent.md"),
     ),
     (
         "harness/skills/tx-agents/templates/mcp.json",
-        include_bytes!("../../config/tx/skills/tx-agents/templates/mcp.json"),
-    ),
-    (
-        "harness/skills/tx-artifacts/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-artifacts/SKILL.md"),
-    ),
-    (
-        "harness/skills/tx-code-tours/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-code-tours/SKILL.md"),
-    ),
-    (
-        "harness/skills/tx-code-tours/scripts/apply_tour.py",
-        include_bytes!("../../config/tx/skills/tx-code-tours/scripts/apply_tour.py"),
-    ),
-    (
-        "harness/skills/tx-diff-review/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-diff-review/SKILL.md"),
-    ),
-    (
-        "harness/skills/tx-mockup/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-mockup/SKILL.md"),
+        include_bytes!("../harness/skills/tx-agents/templates/mcp.json"),
     ),
     (
         "harness/skills/tx-sessions/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-sessions/SKILL.md"),
-    ),
-    (
-        "harness/skills/tx-tune/SKILL.md",
-        include_bytes!("../../config/tx/skills/tx-tune/SKILL.md"),
-    ),
-    (
-        "harness/skills/update-config/SKILL.md",
-        include_bytes!("../../config/tx/skills/update-config/SKILL.md"),
-    ),
-    (
-        "harness/skills/verify/SKILL.md",
-        include_bytes!("../../config/tx/skills/verify/SKILL.md"),
-    ),
-    (
-        "harness/skills/workflow-authoring/SKILL.md",
-        include_bytes!("../../config/tx/skills/workflow-authoring/SKILL.md"),
-    ),
-    (
-        "harness/skills/xlsx/SKILL.md",
-        include_bytes!("../../config/tx/skills/xlsx/SKILL.md"),
+        include_bytes!("../harness/skills/tx-sessions/SKILL.md"),
     ),
 ];

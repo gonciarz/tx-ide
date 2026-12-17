@@ -235,16 +235,26 @@ fn publish(installation: &Installation, summary: &mut Summary) -> bool {
         );
         return false;
     }
-    let mut resources: BTreeMap<String, Vec<u8>> = roles::SHIPPED
-        .iter()
-        .map(|(name, bytes)| ((*name).to_owned(), bytes.to_vec()))
-        .collect();
+    let mut resources: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut mcp_sources: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    const HARNESS_MCP: &str = "harness/mcp.json";
+    for (name, bytes) in roles::SHIPPED {
+        if *name == HARNESS_MCP {
+            mcp_sources.push((PathBuf::from("tx-core/harness/mcp.json"), bytes.to_vec()));
+        } else {
+            resources.insert((*name).to_owned(), bytes.to_vec());
+        }
+    }
     for (state, installed, manifest) in installation.activation.active(&installation.index) {
         for name in &manifest.resources {
             let path = installed.directory.join(name);
             match std::fs::read(&path) {
                 Ok(bytes) => {
-                    resources.insert(name.clone(), bytes);
+                    if name == HARNESS_MCP {
+                        mcp_sources.push((path, bytes));
+                    } else {
+                        resources.insert(name.clone(), bytes);
+                    }
                 }
                 Err(error) => {
                     if error.kind() == std::io::ErrorKind::NotFound {
@@ -254,6 +264,21 @@ fn publish(installation: &Installation, summary: &mut Summary) -> bool {
                     }
                     summary.failed = true;
                 }
+            }
+        }
+    }
+    if !mcp_sources.is_empty() {
+        let slices: Vec<(&Path, &[u8])> = mcp_sources
+            .iter()
+            .map(|(path, bytes)| (path.as_path(), bytes.as_slice()))
+            .collect();
+        match tx_harness::sync::merge_mcp_json(slices) {
+            Ok(merged) => {
+                resources.insert(HARNESS_MCP.to_owned(), merged);
+            }
+            Err(error) => {
+                eprintln!("tx: update: {error}");
+                summary.failed = true;
             }
         }
     }

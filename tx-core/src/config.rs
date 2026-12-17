@@ -73,13 +73,20 @@ impl Directories {
         ]
     }
 
+    /// The shipped harness directory: `<data>/harness/`.
+    pub fn shipped_harness_dir(&self) -> PathBuf {
+        self.data.join(SHIPPED_HARNESS_DIR)
+    }
+
+    /// The user's own harness directory: `<config>/harness/` (where `tx tune` writes).
+    pub fn user_harness_dir(&self) -> PathBuf {
+        self.config.join(USER_HARNESS_DIR)
+    }
+
     /// The harness layers, lowest first: the shipped `<data>/harness/`, then the user's
     /// `<config>/harness/`, which wins by name.
     pub fn harness_roots(&self) -> [PathBuf; 2] {
-        [
-            self.data.join(SHIPPED_HARNESS_DIR),
-            self.config.join(USER_HARNESS_DIR),
-        ]
+        [self.shipped_harness_dir(), self.user_harness_dir()]
     }
 
     /// Each directory with the variable core exports it as into every session.
@@ -202,10 +209,18 @@ pub struct CoreConfig {
     /// The caller's environment. Never passed into a session whole: a launch takes from it only
     /// the variables its MCP servers name (`${NAME}`), and refuses when one is unset.
     pub caller_env: Vec<(String, String)>,
-    /// Role search dirs, in order; a later dir overrides an earlier one.
+    /// Role search dirs override (`--profile-dir` / `$TX_PROFILE_PATH`), in order. Empty:
+    /// resolved from the layered harness roots.
     pub profile_dirs: Vec<PathBuf>,
-    /// Skill search dirs, in order; a later dir overrides an earlier one.
+    /// Skill search dirs override (`--skill-dir` / `$TX_SKILL_PATH`), in order. Empty:
+    /// resolved from the layered harness roots.
     pub skill_dirs: Vec<PathBuf>,
+    /// Additional harness directories layered after `<data>/harness` and before
+    /// `<repo>/.harness` and `<config>/harness` (`harnesses:` in `config.yaml`).
+    pub harnesses: Vec<PathBuf>,
+    /// Project directories whose `<repo>/.harness/mcp.json` may declare `stdio` MCP servers
+    /// (`trusted_projects:` in `config.yaml`).
+    pub trusted_projects: Vec<PathBuf>,
     /// The argv prefix the hooks an engine wires run (`[tx, "chat", "hook"]`). Empty: none.
     pub hook_command: Vec<String>,
     /// The plugin roots, in order, when the caller names them; `None`: the two defaults of
@@ -229,6 +244,8 @@ impl CoreConfig {
             caller_env: Vec::new(),
             profile_dirs: Vec::new(),
             skill_dirs: Vec::new(),
+            harnesses: Vec::new(),
+            trusted_projects: Vec::new(),
             hook_command: Vec::new(),
             plugin_dirs: None,
             given: Vec::new(),
@@ -280,6 +297,53 @@ impl CoreConfig {
     {
         self.skill_dirs.extend(dirs.into_iter().map(Into::into));
         self
+    }
+
+    pub fn harnesses<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.harnesses.extend(dirs.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn trusted_projects<I, P>(mut self, dirs: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.trusted_projects
+            .extend(dirs.into_iter().map(Into::into));
+        self
+    }
+
+    /// Builds the layered [`tx_harness::Harness`] for this configuration and optional launch
+    /// `project_dir`, in precedence order (lowest to highest):
+    /// 1. `<data>/harness` (assembled by `tx update`)
+    /// 2. `harnesses:` from `config.yaml`
+    /// 3. `<repo>/.harness` discovered for `project_dir` (`stdio` MCP servers blocked unless
+    ///    the project is listed in `trusted_projects:`)
+    /// 4. `<config>/harness` (user overrides)
+    pub fn harness(&self, project_dir: Option<&Path>) -> tx_harness::Harness {
+        let mut harness = tx_harness::Harness::new(
+            std::iter::once(self.directories.shipped_harness_dir())
+                .chain(self.harnesses.iter().cloned()),
+        );
+        if let Some(cwd) = project_dir {
+            harness = harness.with_project_dir(
+                cwd,
+                tx_harness::ProjectTrust::TrustedPaths(self.trusted_projects.clone()),
+            );
+        }
+        harness = harness.with_root(self.directories.user_harness_dir());
+        if !self.profile_dirs.is_empty() {
+            harness = harness.with_role_dirs(self.profile_dirs.clone());
+        }
+        if !self.skill_dirs.is_empty() {
+            harness = harness.with_skill_dirs(self.skill_dirs.clone());
+        }
+        harness
     }
 
     pub fn hook_command<I, S>(mut self, words: I) -> Self

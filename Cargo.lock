@@ -1919,6 +1919,7 @@ dependencies = [
  "shlex",
  "tempfile",
  "thiserror 2.0.21",
+ "tx-harness",
  "uuid",
 ]
 
@@ -1986,6 +1987,17 @@ dependencies = [
  "tx-chat",
  "tx-client",
  "tx-core",
+]
+
+[[package]]
+name = "tx-harness"
+version = "0.3.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

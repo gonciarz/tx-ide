@@ -70,13 +70,17 @@ verbs:
                                                                     --dry-run: the same, nothing deleted
   engines                                                           the kinds of the active engines, one per line;
                                                                     `(not installed)` after one whose CLI is not on PATH
-  harness ls [agents|skills|mcp|tools]                              name and description of each agent, skill and MCP
-                                                                    server of the harness, every kind or one; yours
+  harness ls [agents|roles|skills|mcp|tools]                        name and description of each agent, role, skill and
+                                                                    MCP server of the harness, every kind or one; yours
                                                                     (<config>/harness) win by name over the shipped ones
                                                                     (<data>/harness). tools (only when asked): the names
                                                                     `tools` can use, from the engines, and each MCP
                                                                     server's tools
-  harness check [--engine ENGINE | --plugins] [NAME|ID]...          validate the harness (agents, skills, MCP servers),
+  harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]
+                                                                    inspect an agent, role, skill or MCP server; with
+                                                                    --resolved (or any override flag), resolve the agent
+                                                                    with its roles, skills, tools, MCP servers and prompt
+  harness check [--engine ENGINE | --plugins] [NAME|ID]...          validate the harness (agents, roles, skills, MCP servers),
                                                                     all of it or those named, and with no name the
                                                                     installed plugins too; path:line per problem, exit 1;
                                                                     --engine: also what ENGINE adds to each agent and what
@@ -247,10 +251,12 @@ pub enum Verb {
     Update {
         arguments: Vec<String>,
     },
-    /// `harness ls [agents|skills|mcp|tools]`: list the harness, every kind or one.
+    /// `harness ls [agents|roles|skills|mcp|tools]`: list the harness, every kind or one.
     HarnessList {
         kind: Option<HarnessKind>,
     },
+    /// `harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]`.
+    HarnessShow(Box<tx_harness::cli::ShowRequest>),
     /// `harness check [--engine E | --plugins] [NAME]...`: validate the harness, all of it or
     /// the entries named, and with no name the plugins too; with an engine, also what it adds or
     /// cannot remove. With `--plugins`, only the plugins, and `names` are plugin ids.
@@ -271,6 +277,7 @@ pub enum Verb {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarnessKind {
     Agents,
+    Roles,
     Skills,
     Mcp,
     /// Only when asked for: it starts the engines and the MCP servers to ask them.
@@ -278,11 +285,17 @@ pub enum HarnessKind {
 }
 
 impl HarnessKind {
-    pub const ALL: [HarnessKind; 3] = [HarnessKind::Agents, HarnessKind::Skills, HarnessKind::Mcp];
+    pub const ALL: [HarnessKind; 4] = [
+        HarnessKind::Agents,
+        HarnessKind::Roles,
+        HarnessKind::Skills,
+        HarnessKind::Mcp,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             HarnessKind::Agents => "agents",
+            HarnessKind::Roles => "roles",
             HarnessKind::Skills => "skills",
             HarnessKind::Mcp => "mcp",
             HarnessKind::Tools => "tools",
@@ -485,16 +498,17 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                             .find(|kind| kind.as_str() == text)
                             .ok_or_else(|| {
                                 usage(format!(
-                                    "harness ls lists agents, skills, mcp or tools, got {text:?}"
+                                    "harness ls lists agents, roles, skills, mcp or tools, got {text:?}"
                                 ))
                             })?,
                     ),
                 },
             },
+            Some("show") => parse_harness_show(&mut cursor)?,
             Some("check") => parse_check(&mut cursor)?,
             other => {
                 return Err(usage(format!(
-                    "harness takes ls or check, got {}",
+                    "harness takes ls, show or check, got {}",
                     other.map_or("nothing".to_owned(), |text| format!("{text:?}"))
                 )));
             }
@@ -515,6 +529,38 @@ fn target(cursor: &mut Cursor<'_>, verb: &str) -> Result<String, UsageError> {
         .next()
         .map(str::to_owned)
         .ok_or_else(|| usage(format!("{verb} needs a session id or name")))
+}
+
+/// `harness show NAME [--resolved] [--role R]... [--skill S]... [--tool T]... [--no-tool T]... [--mcp M]... [--json]`.
+fn parse_harness_show(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
+    let mut request = tx_harness::cli::ShowRequest::default();
+    let mut name: Option<String> = None;
+    while let Some(word) = cursor.next() {
+        match word {
+            "--resolved" => request.resolved = true,
+            "--json" => request.json = true,
+            "--role" => request.roles.push(cursor.value(word)?.to_owned()),
+            "--skill" => request.skills.push(cursor.value(word)?.to_owned()),
+            "--tool" => request.tools.push(cursor.value(word)?.to_owned()),
+            "--no-tool" => request
+                .disallowed_tools
+                .push(cursor.value(word)?.to_owned()),
+            "--mcp" => request.mcp_servers.push(cursor.value(word)?.to_owned()),
+            other if other.starts_with('-') => {
+                return Err(usage(format!("harness show: unexpected flag {other:?}")));
+            }
+            other => {
+                if name.is_some() {
+                    return Err(usage(format!(
+                        "harness show: unexpected argument {other:?}"
+                    )));
+                }
+                name = Some(other.to_owned());
+            }
+        }
+    }
+    request.name = name.ok_or_else(|| usage("harness show needs a definition name"))?;
+    Ok(Verb::HarnessShow(Box::new(request)))
 }
 
 /// `harness check [--engine E | --plugins] [NAME]...`.
@@ -1225,8 +1271,30 @@ mod tests {
             parse_str("harness ls").unwrap().verb,
             Verb::HarnessList { kind: None }
         );
-        assert!(parse_str("harness ls roles").is_err());
-        assert!(parse_str("harness").unwrap_err().0.contains("ls or check"));
+        assert_eq!(
+            parse_str("harness ls roles").unwrap().verb,
+            Verb::HarnessList {
+                kind: Some(HarnessKind::Roles)
+            }
+        );
+        assert!(parse_str("harness ls bogus").is_err());
+        assert_eq!(
+            parse_str("harness show developer --resolved --json")
+                .unwrap()
+                .verb,
+            Verb::HarnessShow(Box::new(tx_harness::cli::ShowRequest {
+                name: "developer".into(),
+                resolved: true,
+                json: true,
+                ..tx_harness::cli::ShowRequest::default()
+            }))
+        );
+        assert!(
+            parse_str("harness")
+                .unwrap_err()
+                .0
+                .contains("ls, show or check")
+        );
         assert!(
             parse_str("harness list")
                 .unwrap_err()

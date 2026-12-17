@@ -13,3 +13,7 @@ verbs:
     usage: "_mockup-view <session_dir> <view>   the viewer (internal)"
     bin: tx-mockup
     args: [_mockup-view]
+
+resources:
+  - harness/roles/COMMON.d/mockup.md
+  - harness/skills/tx-mockup/SKILL.md

@@ -809,14 +809,8 @@ impl App {
             })
             .collect();
         if !skills.is_empty() {
-            let note = if filtering {
-                Some(format!("{} of {total_skills}", skills.len()))
-            } else if !self.show_all_skills && skills.len() < total_skills {
-                Some(format!(
-                    "{} of {} · press a for all",
-                    skills.len(),
-                    total_skills
-                ))
+            let note = if filtering || (!self.show_all_skills && skills.len() < total_skills) {
+                Some(format!("{}/{total_skills}", skills.len()))
             } else {
                 Some(format!("{total_skills}"))
             };
@@ -880,11 +874,11 @@ impl App {
         let show_individual_tools = self.show_builtin_tools || filtering;
         if show_toggle_row || !matching_tools.is_empty() {
             let note = if filtering {
-                Some(format!("{} of {total_tools}", matching_tools.len()))
+                Some(format!("{}/{total_tools}", matching_tools.len()))
             } else if self.show_builtin_tools {
-                Some(format!("{total_tools} shown · press t to toggle"))
+                Some(format!("{total_tools}"))
             } else {
-                Some(format!("{total_tools} hidden · press t to toggle"))
+                Some(format!("{total_tools} hidden"))
             };
             rows.push(MatrixRow::Section {
                 kind: SectionKind::Tools,
@@ -896,9 +890,7 @@ impl App {
                     kind: RowKind::BuiltinToolsToggle,
                     label: BUILTIN_TOOLS_TOGGLE_LABEL.to_owned(),
                     name: BUILTIN_TOOLS_TOGGLE_LABEL.to_owned(),
-                    description: format!(
-                        "{total_tools} claude tools (Space toggle all · Enter/t toggle hidden)"
-                    ),
+                    description: format!("{total_tools} claude built-in tools"),
                     provided_by: None,
                     engine: Some(CLAUDE_ENGINE.to_owned()),
                 }));
@@ -1671,6 +1663,44 @@ impl App {
         }
     }
 
+    fn open_help_overlay(&mut self) {
+        let lines = vec![
+            "# Keybindings".to_owned(),
+            String::new(),
+            "## Navigation".to_owned(),
+            "- `j` / `k` or `↑` / `↓` — move in focused pane".to_owned(),
+            "- `h` / `l` or `←` / `→` — switch between Agents and Capabilities".to_owned(),
+            "- `Tab` / `Shift-Tab` — jump to next / previous section".to_owned(),
+            "- `g` / `G`, `PgUp` / `PgDn` — top / bottom / page".to_owned(),
+            "- `/` — filter capabilities (`Esc` clear, `Enter` keep)".to_owned(),
+            String::new(),
+            "## Toggles & Authoring".to_owned(),
+            "- `Space` — toggle focused capability (or all Claude tools on `all claude`)".to_owned(),
+            "- `Enter` — open Capabilities from Agents, toggle hidden tools on `all claude`, or toggle item".to_owned(),
+            "- `t` — toggle hidden built-in tools (`claude:*`)".to_owned(),
+            "- `a` — toggle all skills (including engine-provided stubs)".to_owned(),
+            "- `e` — edit focused agent (in Agents) or focused role/skill/MCP (in Capabilities)".to_owned(),
+            "- `E` — edit the other target (agent from Capabilities, item from Agents)".to_owned(),
+            "- `n` — create new agent (blank or clone)".to_owned(),
+            "- `r` — reset overridden agent to shipped default".to_owned(),
+            "- `d` — delete custom agent".to_owned(),
+            String::new(),
+            "## Preview & Checks".to_owned(),
+            "- `v` — flip preview between focused agent and focused capability".to_owned(),
+            "- `V` — toggle built-in side preview (when not using Neovim)".to_owned(),
+            "- `[` / `]` or `Ctrl-u` / `Ctrl-d` — scroll built-in preview".to_owned(),
+            "- `c` — run harness validation check".to_owned(),
+            "- `?` — toggle this help".to_owned(),
+            "- `q` / `Esc` — quit".to_owned(),
+        ];
+        self.mode = Mode::Overlay {
+            title: "Help (? or Esc to close)".to_owned(),
+            lines,
+            scroll: 0,
+            preview: None,
+        };
+    }
+
     fn run_check_overlay(&mut self) {
         self.reload(None);
         match &self.snapshot.check_summary {
@@ -1705,7 +1735,11 @@ impl App {
                 let max_scroll = lines.len().saturating_sub(1);
                 let preview_kind = *preview;
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') | KeyCode::Char('V') => {
+                    KeyCode::Esc
+                    | KeyCode::Char('q')
+                    | KeyCode::Char('?')
+                    | KeyCode::Char('v')
+                    | KeyCode::Char('V') => {
                         self.mode = Mode::Normal;
                     }
                     KeyCode::Tab | KeyCode::BackTab => {
@@ -2094,6 +2128,7 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char('?') => self.open_help_overlay(),
             KeyCode::Char('c') => self.run_check_overlay(),
             KeyCode::Char('n') => {
                 self.mode = Mode::NewName(String::new());
@@ -2207,18 +2242,31 @@ impl App {
             return;
         }
 
-        let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(8),
-            Constraint::Length(2),
-            Constraint::Length(1),
-        ])
-        .split(area);
+        let show_bottom_bar = self.status.is_some()
+            || matches!(
+                self.mode,
+                Mode::NewName(_)
+                    | Mode::NewClone { .. }
+                    | Mode::ConfirmReset(_)
+                    | Mode::ConfirmDelete(_)
+            );
 
-        self.draw_header(frame, chunks[0]);
-        self.draw_workspace(frame, chunks[1]);
-        self.draw_info(frame, chunks[2]);
-        self.draw_footer(frame, chunks[3]);
+        if show_bottom_bar {
+            let chunks = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(8),
+                Constraint::Length(1),
+            ])
+            .split(area);
+            self.draw_header(frame, chunks[0]);
+            self.draw_workspace(frame, chunks[1]);
+            self.draw_bottom_bar(frame, chunks[2]);
+        } else {
+            let chunks =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(8)]).split(area);
+            self.draw_header(frame, chunks[0]);
+            self.draw_workspace(frame, chunks[1]);
+        }
     }
 
     fn draw_workspace(&mut self, frame: &mut Frame, area: Rect) {
@@ -2280,7 +2328,7 @@ impl App {
         let entries = self.agent_tree_entries();
         if entries.is_empty() {
             let empty = Paragraph::new(Line::from(Span::styled(
-                " Press n to create",
+                " (empty)",
                 Style::default().fg(Color::DarkGray),
             )));
             frame.render_widget(empty, inner);
@@ -2555,7 +2603,7 @@ impl App {
         let visible: Vec<Line> = rendered.into_iter().skip(scroll).collect();
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" {title}  ([/] scroll · v toggle) "))
+            .title(format!(" {title} "))
             .border_style(Style::default().fg(Color::DarkGray));
         let paragraph = Paragraph::new(visible)
             .block(block)
@@ -2586,15 +2634,11 @@ impl App {
             if self.mode == Mode::Filter {
                 spans.push(Span::styled("█", Style::default().fg(Color::Yellow)));
             }
-            spans.push(Span::styled(
-                "  (Esc clear)",
-                Style::default().fg(Color::DarkGray),
-            ));
         } else {
             match &self.snapshot.check_summary {
                 Ok(_) => spans.push(Span::styled("✓ ok", Style::default().fg(Color::Green))),
                 Err(problems) => spans.push(Span::styled(
-                    format!("✗ {} error(s) (press c)", problems.len()),
+                    format!("✗ {} error(s)", problems.len()),
                     Style::default().fg(Color::Red),
                 )),
             }
@@ -2609,185 +2653,67 @@ impl App {
                     Style::default().fg(Color::Cyan),
                 ));
             }
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled("?", Style::default().fg(Color::DarkGray)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
-    fn draw_info(&self, frame: &mut Frame, area: Rect) {
-        let mut lines = Vec::with_capacity(2);
-
-        // Line 1: focused row description (or inline prompt for new/confirm modes).
-        match &self.mode {
-            Mode::NewName(buffer) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "  new agent name: ",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(buffer.as_str()),
-                    Span::styled("█", Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        "   (Enter next · Esc cancel)",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-            }
-            Mode::NewClone { name, base } => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  create \"{name}\" — clone from \"{base}\"? "),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("[y] clone   [n] blank starter   [Esc] cancel"),
-                ]));
-            }
-            Mode::ConfirmReset(name) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  reset \"{name}\" to shipped default? "),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("[y] reset   [n] cancel"),
-                ]));
-            }
-            Mode::ConfirmDelete(name) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  delete custom agent \"{name}\"? "),
-                        Style::default()
-                            .fg(Color::Red)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("[y] delete   [n] cancel"),
-                ]));
-            }
-            _ => {
-                if let Some(item) = self.focused_item() {
-                    let mut extra = String::new();
-                    if item.kind == RowKind::BuiltinToolsToggle
-                        && let Some(agent) = self.focused_agent()
-                    {
-                        let enabled_count = self
-                            .snapshot
-                            .discovered_tools
-                            .keys()
-                            .filter(|tool| agent.tools.iter().any(|name| name == *tool))
-                            .count();
-                        extra = format!(
-                            " [{enabled_count}/{} on {}]",
-                            self.snapshot.discovered_tools.len(),
-                            agent.name
-                        );
-                    } else if item.section == SectionKind::Skills
-                        && let Some(agent) = self.focused_agent()
-                        && let Some(role) = agent.inherited_skills.get(&item.name)
-                    {
-                        extra = format!(" [from {role}]");
-                    } else if item.section == SectionKind::Mcp
-                        && let Some(tools) = self.snapshot.mcp_tools.get(&item.name)
-                    {
-                        extra = format!(" ({} tools)", tools.len());
-                    }
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {} · {}", item.section.title(), item.label),
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(extra, Style::default().fg(Color::Cyan)),
-                        Span::styled(
-                            format!(" — {}", item.description),
-                            Style::default().fg(Color::Gray),
-                        ),
-                    ]));
-                } else {
-                    lines.push(Line::from(""));
-                }
-            }
-        }
-
-        // Line 2: status toast OR focused agent summary.
-        if let Some(status) = &self.status {
-            let color = if status.is_error {
-                Color::Red
-            } else {
-                Color::Green
-            };
-            lines.push(Line::from(Span::styled(
-                format!("  {}", status.text),
-                Style::default().fg(color),
-            )));
-        } else if let Some(agent) = self.focused_agent() {
-            lines.push(Line::from(vec![
+    fn draw_bottom_bar(&self, frame: &mut Frame, area: Rect) {
+        let line = match &self.mode {
+            Mode::NewName(buffer) => Line::from(vec![
                 Span::styled(
-                    format!("  {} ", agent.name),
+                    " new agent: ",
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
                 ),
+                Span::raw(buffer.as_str()),
+                Span::styled("█", Style::default().fg(Color::Yellow)),
+            ]),
+            Mode::NewClone { name, base } => Line::from(vec![
                 Span::styled(
-                    format!("({}) ", agent.origin_tag()),
-                    Style::default().fg(Color::DarkGray),
+                    format!(" create \"{name}\" — clone from \"{base}\"? "),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 ),
+                Span::raw("[y] clone  [n] blank  [Esc] cancel"),
+            ]),
+            Mode::ConfirmReset(name) => Line::from(vec![
                 Span::styled(
-                    format!("— {}", agent.description),
-                    Style::default().fg(Color::DarkGray),
+                    format!(" reset \"{name}\" to default? "),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
                 ),
-            ]));
-        } else {
-            lines.push(Line::from(""));
-        }
-
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let hints: &[(&str, &str)] = match self.focus {
-            FocusPane::Agents => &[
-                ("↑↓", "agent"),
-                ("→/Enter", "capabilities"),
-                ("e", "edit agent"),
-                ("n", "new"),
-                ("r", "reset"),
-                ("d", "delete"),
-                ("t", "hidden tools"),
-                ("q", "quit"),
-            ],
-            FocusPane::Capabilities => &[
-                ("←", "agents"),
-                ("Space", "toggle"),
-                ("t", "hidden tools"),
-                ("a", "skills"),
-                ("e/E", "edit item/agent"),
-                ("v", "preview"),
-                ("/", "filter"),
-                ("q", "quit"),
-            ],
+                Span::raw("[y] reset  [n] cancel"),
+            ]),
+            Mode::ConfirmDelete(name) => Line::from(vec![
+                Span::styled(
+                    format!(" delete \"{name}\"? "),
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("[y] delete  [n] cancel"),
+            ]),
+            _ => match &self.status {
+                Some(status) => {
+                    let color = if status.is_error {
+                        Color::Red
+                    } else {
+                        Color::Green
+                    };
+                    Line::from(Span::styled(
+                        format!(" {}", status.text),
+                        Style::default().fg(color),
+                    ))
+                }
+                None => Line::from(""),
+            },
         };
-        let mut spans = vec![Span::raw(" ")];
-        for (index, (key, label)) in hints.iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::raw("  "));
-            }
-            spans.push(Span::styled(
-                *key,
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            spans.push(Span::styled(
-                format!(" {label}"),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(Paragraph::new(line), area);
     }
 }
 
@@ -3599,5 +3525,11 @@ mcp locked:
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
         assert_eq!(app.focus, FocusPane::Capabilities);
         assert_eq!(app.preview_target, PreviewTarget::Row);
+
+        // `?` opens the help overlay and `?` again closes it.
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Overlay { ref title, .. } if title.contains("Help")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

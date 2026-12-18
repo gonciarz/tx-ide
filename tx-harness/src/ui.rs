@@ -2635,15 +2635,23 @@ impl App {
                 spans.push(Span::styled("█", Style::default().fg(Color::Yellow)));
             }
         } else {
-            match &self.snapshot.check_summary {
-                Ok(_) => spans.push(Span::styled("✓ ok", Style::default().fg(Color::Green))),
-                Err(problems) => spans.push(Span::styled(
-                    format!("✗ {} error(s)", problems.len()),
-                    Style::default().fg(Color::Red),
-                )),
-            }
-            spans.push(Span::raw("   "));
             spans.push(Span::styled("? - help", Style::default().fg(Color::DarkGray)));
+        }
+
+        if let Err(problems) = &self.snapshot.check_summary {
+            let right_text = format!(
+                "✗ {} harness check error(s) (c to view) ",
+                problems.len()
+            );
+            let left_len: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+            let right_len = right_text.chars().count();
+            let width = area.width as usize;
+            if width > left_len + right_len + 1 {
+                spans.push(Span::raw(" ".repeat(width - left_len - right_len)));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(right_text, Style::default().fg(Color::Red)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }

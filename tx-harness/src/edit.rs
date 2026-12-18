@@ -173,7 +173,7 @@ pub fn create_agent(
                 "---\n\
                  name: {name}\n\
                  description: Describe what {name} does.\n\
-                 tools: [Read, Glob, Grep]\n\
+                 tools: [Read]\n\
                  {roles_line}\
                  ---\n\
                  You are {name}.\n"

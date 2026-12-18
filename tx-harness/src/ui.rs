@@ -32,23 +32,58 @@ const POLL_INTERVAL: Duration = Duration::from_millis(120);
 const MIN_LABEL_WIDTH: usize = 18;
 const MAX_LABEL_WIDTH: usize = 24;
 const AGENT_COL_WIDTH: usize = 12;
+const CLAUDE_ENGINE: &str = "claude";
+const BUILTIN_TOOLS_LABEL: &str = "built-in tools";
 
-/// Default built-in tool catalog shown immediately on startup before any optional `--tools-cmd`
-/// finishes. Any tool referenced by an agent definition or reported by `--tools-cmd` is merged in.
-const DEFAULT_TOOLS: &[(&str, &str)] = &[
-    ("Bash", "Run shell commands"),
-    ("Read", "Read files"),
-    ("Edit", "Edit existing files"),
-    ("Write", "Create or overwrite files"),
-    ("Glob", "Find files by glob pattern"),
-    ("Grep", "Search file contents"),
+/// Default Claude built-in tool catalog shown immediately on startup before any optional
+/// `--tools-cmd` finishes. When live discovery reports Claude's tools, these descriptions are
+/// preserved instead of being overwritten with generic `"built-in"` labels.
+const DEFAULT_CLAUDE_TOOLS: &[(&str, &str)] = &[
     ("Agent", "Spawn subagents"),
+    ("AskUserQuestion", "Ask the operator structured questions"),
+    ("Bash", "Run shell commands"),
+    ("CronCreate", "Create a scheduled cron trigger"),
+    ("CronDelete", "Delete a scheduled cron trigger"),
+    ("CronList", "List scheduled cron triggers"),
+    ("Edit", "Edit existing files"),
+    ("EnterPlanMode", "Enter interactive plan mode"),
+    ("EnterWorktree", "Create and switch to a git worktree"),
+    ("ExitPlanMode", "Exit interactive plan mode"),
+    ("ExitWorktree", "Leave a git worktree"),
+    ("ListAgents", "List running agents"),
+    ("Monitor", "Watch background command output"),
+    ("NotebookEdit", "Edit Jupyter notebooks"),
+    ("Read", "Read files"),
+    ("ReportFindings", "Submit structured review findings"),
+    ("ScheduleWakeup", "Schedule a delayed wakeup"),
+    ("SendMessage", "Send a message to another agent"),
+    ("Skill", "Invoke a skill"),
+    ("TaskStop", "Stop a running background task"),
+    ("ToolSearch", "Load deferred tool schemas"),
     ("WebFetch", "Fetch web pages"),
     ("WebSearch", "Search the web"),
-    ("AskUserQuestion", "Ask the operator structured questions"),
-    ("NotebookEdit", "Edit Jupyter notebooks"),
+    ("Workflow", "Run a workflow script"),
+    ("Write", "Create or overwrite files"),
+];
+
+/// Descriptions for legacy or extra Claude tool names that may still appear in existing agent files.
+const EXTRA_CLAUDE_TOOL_DESCRIPTIONS: &[(&str, &str)] = &[
+    ("Glob", "Find files by glob pattern"),
+    ("Grep", "Search file contents"),
     ("TodoWrite", "Maintain a task checklist"),
 ];
+
+fn known_claude_tool_description(name: &str) -> Option<&'static str> {
+    DEFAULT_CLAUDE_TOOLS
+        .iter()
+        .chain(EXTRA_CLAUDE_TOOL_DESCRIPTIONS.iter())
+        .find(|(tool, _)| *tool == name)
+        .map(|(_, description)| *description)
+}
+
+fn prefixed_tool_label(engine: &str, name: &str) -> String {
+    format!("{engine}:{name}")
+}
 
 /// Configuration for [`run`].
 #[derive(Clone, Debug)]
@@ -114,12 +149,26 @@ impl SectionKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKind {
+    Role,
+    BuiltinToolsToggle,
+    Tool,
+    Mcp,
+    Skill,
+}
+
 #[derive(Clone, Debug)]
 struct RowItem {
     section: SectionKind,
+    kind: RowKind,
+    /// Display label in the matrix (e.g. `built-in tools`, `claude:Bash`, `COMMON`).
+    label: String,
+    /// Underlying identifier written to frontmatter or looked up in the harness (`Bash`, `COMMON`).
     name: String,
     description: String,
     provided_by: Option<SkillProvider>,
+    engine: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -134,14 +183,22 @@ enum MatrixRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CellState {
     Direct,
+    Partial,
     Inherited,
     Off,
 }
 
 #[derive(Clone, Debug, Default)]
 struct ToolsDiscovery {
-    builtin_tools: BTreeMap<String, String>,
+    /// Authoritative Claude built-in tools reported by `--tools-cmd` (when non-empty).
+    claude_tools: BTreeMap<String, String>,
     mcp_tools: BTreeMap<String, Vec<(String, String)>>,
+    mcp_notes: BTreeMap<String, String>,
+}
+
+struct BuiltinToolPartition<'a> {
+    enabled: Vec<(&'a str, &'a str)>,
+    disabled: Vec<(&'a str, &'a str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,9 +207,12 @@ struct Snapshot {
     roles: Vec<(String, String)>,
     mcp_servers: Vec<(String, String)>,
     skills: Vec<(String, String, Option<SkillProvider>)>,
-    /// Extra tools found across agent definitions beyond `DEFAULT_TOOLS`.
+    /// Live or default Claude built-in tools, merged with any tools referenced by agent files.
     discovered_tools: BTreeMap<String, String>,
+    /// Preserved live discovery result across reloads.
+    live_claude_tools: BTreeMap<String, String>,
     mcp_tools: BTreeMap<String, Vec<(String, String)>>,
+    mcp_notes: BTreeMap<String, String>,
     check_summary: Result<String, Vec<String>>,
 }
 
@@ -192,6 +252,7 @@ struct App {
     row_scroll: usize,
     col_scroll: usize,
     filter: String,
+    show_builtin_tools: bool,
     show_all_skills: bool,
     mode: Mode,
     status: Option<StatusMessage>,
@@ -217,6 +278,7 @@ impl App {
             row_scroll: 0,
             col_scroll: 0,
             filter: String::new(),
+            show_builtin_tools: false,
             show_all_skills: false,
             mode: Mode::Normal,
             status: None,
@@ -322,9 +384,13 @@ impl App {
                         })
                     }
                     SectionKind::Tools => {
+                        let filename = match item.kind {
+                            RowKind::BuiltinToolsToggle => "builtin-tools.md".to_owned(),
+                            _ => format!("tool-{}.md", item.label.replace(':', "-")),
+                        };
                         let (_, markdown) = self.build_row_markdown();
                         self.nvim.as_ref().and_then(|bridge| {
-                            bridge.write_preview_file(&format!("tool-{}.md", item.name), &markdown)
+                            bridge.write_preview_file(&filename, &markdown)
                         })
                     }
                 }
@@ -457,7 +523,11 @@ impl App {
                                 out.push_str("Discovering MCP tools in background…\n");
                             }
                             _ => {
-                                out.push_str("(no live tool listing available)\n");
+                                if let Some(note) = self.snapshot.mcp_notes.get(&item.name) {
+                                    out.push_str(&format!("({note})\n"));
+                                } else {
+                                    out.push_str("(no live tool listing available)\n");
+                                }
                             }
                         }
                         out.push_str("\n## mcp.json\n\n```json\n");
@@ -473,27 +543,68 @@ impl App {
                 },
                 Err(error) => out.push_str(&format!("# MCP Server: {}\n\nError: {error}\n", item.name)),
             },
-            SectionKind::Tools => {
-                out.push_str(&format!("# Built-in Tool: {}\n\n", item.name));
-                out.push_str(&format!("{}\n\n", item.description));
-                let used_by: Vec<&str> = self
-                    .snapshot
-                    .agents
-                    .iter()
-                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
-                    .map(|agent| agent.name.as_str())
-                    .collect();
-                out.push_str(&format!(
-                    "- **Kind:** Engine built-in tool (defined by Claude/Codex)\n- **Enabled on:** {}\n",
-                    if used_by.is_empty() {
-                        "(none)".to_owned()
-                    } else {
-                        used_by.join(", ")
+            SectionKind::Tools => match item.kind {
+                RowKind::BuiltinToolsToggle => {
+                    out.push_str("# Built-in Tools (claude)\n\n");
+                    out.push_str(
+                        "Claude built-in tools are hidden behind this toggle by default. Press `Space` to enable or disable all Claude tools on the focused agent, or `Enter` / `t` to expand individual `claude:*` rows.\n\n",
+                    );
+                    if let Some(agent) = self.focused_agent() {
+                        let partition = self.partition_builtin_tools(agent);
+                        out.push_str(&format!(
+                            "- **Focused agent:** `{}` ({}/{} enabled)\n\n",
+                            agent.name,
+                            partition.enabled.len(),
+                            self.snapshot.discovered_tools.len()
+                        ));
+                        out.push_str("## Enabled\n\n");
+                        if partition.enabled.is_empty() {
+                            out.push_str("(none)\n");
+                        } else {
+                            for (name, description) in partition.enabled {
+                                out.push_str(&format!(
+                                    "- `{}` — {description}\n",
+                                    prefixed_tool_label(CLAUDE_ENGINE, name)
+                                ));
+                            }
+                        }
+                        out.push_str("\n## Disabled\n\n");
+                        if partition.disabled.is_empty() {
+                            out.push_str("(none)\n");
+                        } else {
+                            for (name, description) in partition.disabled {
+                                out.push_str(&format!(
+                                    "- `{}` — {description}\n",
+                                    prefixed_tool_label(CLAUDE_ENGINE, name)
+                                ));
+                            }
+                        }
                     }
-                ));
-            }
+                }
+                _ => {
+                    out.push_str(&format!("# Built-in Tool: {}\n\n", item.label));
+                    out.push_str(&format!("{}\n\n", item.description));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    let engine_label = item.engine.as_deref().unwrap_or(CLAUDE_ENGINE);
+                    out.push_str(&format!(
+                        "- **Engine:** `{engine_label}` (frontmatter name: `{}`)\n- **Enabled on:** {}\n",
+                        item.name,
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                }
+            },
         }
-        (format!("{}: {}", item.section.title(), item.name), out)
+        (format!("{}: {}", item.section.title(), item.label), out)
     }
 
     /// Builds `(title, markdown_text)` for the currently focused agent.
@@ -530,8 +641,9 @@ impl App {
             .focused_item()
             .map(|item| (item.section, item.name.clone()));
         let existing_discovery = ToolsDiscovery {
-            builtin_tools: self.snapshot.discovered_tools.clone(),
+            claude_tools: self.snapshot.live_claude_tools.clone(),
             mcp_tools: self.snapshot.mcp_tools.clone(),
+            mcp_notes: self.snapshot.mcp_notes.clone(),
         };
         match load_snapshot(
             &self.options.harness,
@@ -572,10 +684,22 @@ impl App {
             let previous_item = self
                 .focused_item()
                 .map(|item| (item.section, item.name.clone()));
-            for (name, description) in discovery.builtin_tools {
-                self.snapshot.discovered_tools.insert(name, description);
+            if !discovery.claude_tools.is_empty() {
+                self.snapshot.live_claude_tools = discovery.claude_tools.clone();
+                let mut merged = discovery.claude_tools;
+                for agent in &self.snapshot.agents {
+                    for tool in &agent.tools {
+                        merged.entry(tool.clone()).or_insert_with(|| {
+                            known_claude_tool_description(tool)
+                                .unwrap_or("Tool referenced by agent definition")
+                                .to_owned()
+                        });
+                    }
+                }
+                self.snapshot.discovered_tools = merged;
             }
             self.snapshot.mcp_tools = discovery.mcp_tools;
+            self.snapshot.mcp_notes = discovery.mcp_notes;
             self.rebuild_rows(
                 previous_item
                     .as_ref()
@@ -585,14 +709,28 @@ impl App {
         }
     }
 
+    fn partition_builtin_tools<'a>(&'a self, agent: &AgentColumn) -> BuiltinToolPartition<'a> {
+        let mut enabled = Vec::new();
+        let mut disabled = Vec::new();
+        for (name, description) in &self.snapshot.discovered_tools {
+            if agent.tools.iter().any(|tool| tool == name) {
+                enabled.push((name.as_str(), description.as_str()));
+            } else {
+                disabled.push((name.as_str(), description.as_str()));
+            }
+        }
+        BuiltinToolPartition { enabled, disabled }
+    }
+
     fn rebuild_rows(&mut self, keep_selection: Option<(SectionKind, &str)>) {
         let filter_lower = self.filter.trim().to_ascii_lowercase();
         let filtering = !filter_lower.is_empty();
-        let matches_filter = |name: &str, description: &str| -> bool {
+        let matches_filter = |label: &str, name: &str, description: &str| -> bool {
             if !filtering {
                 return true;
             }
-            name.to_ascii_lowercase().contains(&filter_lower)
+            label.to_ascii_lowercase().contains(&filter_lower)
+                || name.to_ascii_lowercase().contains(&filter_lower)
                 || description.to_ascii_lowercase().contains(&filter_lower)
         };
 
@@ -603,12 +741,15 @@ impl App {
             .snapshot
             .roles
             .iter()
-            .filter(|(name, description)| matches_filter(name, description))
+            .filter(|(name, description)| matches_filter(name, name, description))
             .map(|(name, description)| RowItem {
                 section: SectionKind::Roles,
+                kind: RowKind::Role,
+                label: name.clone(),
                 name: name.clone(),
                 description: description.clone(),
                 provided_by: None,
+                engine: None,
             })
             .collect();
         if !roles.is_empty() {
@@ -619,25 +760,66 @@ impl App {
             rows.extend(roles.into_iter().map(MatrixRow::Item));
         }
 
-        // Tools
-        let tools: Vec<RowItem> = self
+        // Tools: collapsed behind a `built-in tools` toggle row by default; expanded with `t`
+        // (or `Enter` on the toggle row), and auto-revealed when `/` filtering matches a tool.
+        let total_tools = self.snapshot.discovered_tools.len();
+        let matching_tools: Vec<RowItem> = self
             .snapshot
             .discovered_tools
             .iter()
-            .filter(|(name, description)| matches_filter(name, description))
-            .map(|(name, description)| RowItem {
-                section: SectionKind::Tools,
-                name: name.clone(),
-                description: description.clone(),
-                provided_by: None,
+            .filter_map(|(name, description)| {
+                let label = prefixed_tool_label(CLAUDE_ENGINE, name);
+                matches_filter(&label, name, description).then(|| RowItem {
+                    section: SectionKind::Tools,
+                    kind: RowKind::Tool,
+                    label,
+                    name: name.clone(),
+                    description: description.clone(),
+                    provided_by: None,
+                    engine: Some(CLAUDE_ENGINE.to_owned()),
+                })
             })
             .collect();
-        if !tools.is_empty() {
+        let show_toggle_row = !filtering
+            || matches_filter(
+                BUILTIN_TOOLS_LABEL,
+                BUILTIN_TOOLS_LABEL,
+                "claude built-in tools",
+            );
+        let show_individual_tools = self.show_builtin_tools || filtering;
+        if show_toggle_row || !matching_tools.is_empty() {
+            let note = if filtering {
+                Some(format!("{} of {total_tools}", matching_tools.len()))
+            } else if self.show_builtin_tools {
+                Some(format!("{total_tools} claude · press t to hide"))
+            } else {
+                Some(format!("{total_tools} claude hidden · press t to show"))
+            };
             rows.push(MatrixRow::Section {
                 kind: SectionKind::Tools,
-                note: None,
+                note,
             });
-            rows.extend(tools.into_iter().map(MatrixRow::Item));
+            if show_toggle_row {
+                rows.push(MatrixRow::Item(RowItem {
+                    section: SectionKind::Tools,
+                    kind: RowKind::BuiltinToolsToggle,
+                    label: BUILTIN_TOOLS_LABEL.to_owned(),
+                    name: BUILTIN_TOOLS_LABEL.to_owned(),
+                    description: format!(
+                        "{total_tools} claude tools (Space toggle all · Enter/t {})",
+                        if self.show_builtin_tools {
+                            "collapse"
+                        } else {
+                            "expand"
+                        }
+                    ),
+                    provided_by: None,
+                    engine: Some(CLAUDE_ENGINE.to_owned()),
+                }));
+            }
+            if show_individual_tools {
+                rows.extend(matching_tools.into_iter().map(MatrixRow::Item));
+            }
         }
 
         // MCP servers
@@ -645,12 +827,15 @@ impl App {
             .snapshot
             .mcp_servers
             .iter()
-            .filter(|(name, description)| matches_filter(name, description))
+            .filter(|(name, description)| matches_filter(name, name, description))
             .map(|(name, description)| RowItem {
                 section: SectionKind::Mcp,
+                kind: RowKind::Mcp,
+                label: name.clone(),
                 name: name.clone(),
                 description: description.clone(),
                 provided_by: None,
+                engine: None,
             })
             .collect();
         if !mcps.is_empty() {
@@ -683,17 +868,22 @@ impl App {
                 let visible_by_default =
                     provided_by.is_none() || used_skills.contains(name.as_str());
                 (self.show_all_skills || filtering || visible_by_default)
-                    && matches_filter(name, description)
+                    && matches_filter(name, name, description)
             })
             .map(|(name, description, provided_by)| RowItem {
                 section: SectionKind::Skills,
+                kind: RowKind::Skill,
+                label: name.clone(),
                 name: name.clone(),
                 description: description.clone(),
                 provided_by: *provided_by,
+                engine: None,
             })
             .collect();
         if !skills.is_empty() {
-            let note = if !filtering && !self.show_all_skills && skills.len() < total_skills {
+            let note = if filtering {
+                Some(format!("{} of {total_skills}", skills.len()))
+            } else if !self.show_all_skills && skills.len() < total_skills {
                 Some(format!(
                     "{} of {} · press a for all",
                     skills.len(),
@@ -711,14 +901,25 @@ impl App {
 
         self.rows = rows;
 
-        if let Some((target_section, target_name)) = keep_selection
-            && let Some(index) = self.rows.iter().position(|row| match row {
+        if let Some((target_section, target_name)) = keep_selection {
+            if let Some(index) = self.rows.iter().position(|row| match row {
                 MatrixRow::Item(item) => item.section == target_section && item.name == target_name,
                 MatrixRow::Section { .. } => false,
-            })
-        {
-            self.selected_row = index;
-            return;
+            }) {
+                self.selected_row = index;
+                return;
+            }
+            if target_section == SectionKind::Tools
+                && let Some(index) = self.rows.iter().position(|row| {
+                    matches!(
+                        row,
+                        MatrixRow::Item(item) if item.kind == RowKind::BuiltinToolsToggle
+                    )
+                })
+            {
+                self.selected_row = index;
+                return;
+            }
         }
         self.selected_row = self.first_item_row().unwrap_or(0);
     }
@@ -747,29 +948,48 @@ impl App {
     }
 
     fn cell_state(&self, agent: &AgentColumn, item: &RowItem) -> CellState {
-        match item.section {
-            SectionKind::Roles => {
+        match item.kind {
+            RowKind::Role => {
                 if agent.roles.iter().any(|name| name == &item.name) {
                     CellState::Direct
                 } else {
                     CellState::Off
                 }
             }
-            SectionKind::Tools => {
+            RowKind::BuiltinToolsToggle => {
+                let total = self.snapshot.discovered_tools.len();
+                if total == 0 {
+                    return CellState::Off;
+                }
+                let enabled_count = self
+                    .snapshot
+                    .discovered_tools
+                    .keys()
+                    .filter(|tool| agent.tools.iter().any(|name| name == *tool))
+                    .count();
+                if enabled_count == 0 {
+                    CellState::Off
+                } else if enabled_count == total {
+                    CellState::Direct
+                } else {
+                    CellState::Partial
+                }
+            }
+            RowKind::Tool => {
                 if agent.tools.iter().any(|name| name == &item.name) {
                     CellState::Direct
                 } else {
                     CellState::Off
                 }
             }
-            SectionKind::Mcp => {
+            RowKind::Mcp => {
                 if agent.mcp_servers.iter().any(|name| name == &item.name) {
                     CellState::Direct
                 } else {
                     CellState::Off
                 }
             }
-            SectionKind::Skills => {
+            RowKind::Skill => {
                 if agent.skills.iter().any(|name| name == &item.name) {
                     CellState::Direct
                 } else if agent.inherited_skills.contains_key(&item.name) {
@@ -799,6 +1019,7 @@ impl App {
                 remaining -= 1;
             }
         }
+        self.status = None;
     }
 
     fn move_section(&mut self, delta: isize) {
@@ -828,6 +1049,7 @@ impl App {
         let len = section_starts.len() as isize;
         let next = ((current_section as isize + delta).rem_euclid(len)) as usize;
         self.selected_row = section_starts[next];
+        self.status = None;
     }
 
     fn move_agent(&mut self, delta: isize) {
@@ -837,6 +1059,26 @@ impl App {
         let last = self.snapshot.agents.len().saturating_sub(1) as isize;
         let next = (self.selected_agent as isize + delta).clamp(0, last) as usize;
         self.selected_agent = next;
+        self.status = None;
+    }
+
+    fn toggle_builtin_tools_visibility(&mut self) {
+        let keep = self
+            .focused_item()
+            .map(|item| (item.section, item.name.clone()));
+        self.show_builtin_tools = !self.show_builtin_tools;
+        self.rebuild_rows(
+            keep.as_ref()
+                .map(|(section, name)| (*section, name.as_str())),
+        );
+        let label = if self.show_builtin_tools {
+            "showing claude built-in tools"
+        } else {
+            "hid claude built-in tools"
+        };
+        self.set_status(label, false);
+        self.side_scroll = 0;
+        self.sync_nvim_preview(true);
     }
 
     fn toggle_focused_cell(&mut self) {
@@ -851,6 +1093,57 @@ impl App {
                 format!("cannot toggle {}: file has error ({error}) — press e to fix", agent.name),
                 true,
             );
+            return;
+        }
+
+        if item.kind == RowKind::BuiltinToolsToggle {
+            let all_claude_tools: Vec<String> = self
+                .snapshot
+                .discovered_tools
+                .keys()
+                .cloned()
+                .collect();
+            let all_enabled = !all_claude_tools.is_empty()
+                && all_claude_tools
+                    .iter()
+                    .all(|tool| agent.tools.iter().any(|existing| existing == tool));
+            let values: Vec<String> = if all_enabled {
+                agent
+                    .tools
+                    .iter()
+                    .filter(|tool| !self.snapshot.discovered_tools.contains_key(*tool))
+                    .cloned()
+                    .collect()
+            } else {
+                let mut combined = agent.tools.clone();
+                for tool in &all_claude_tools {
+                    if !combined.iter().any(|existing| existing == tool) {
+                        combined.push(tool.clone());
+                    }
+                }
+                combined
+            };
+            match edit::set_agent_list(
+                &self.options.harness,
+                &self.options.writable_root,
+                &agent.name,
+                AgentListField::Tools,
+                &values,
+            ) {
+                Ok(written) => {
+                    let action = if all_enabled { "disabled" } else { "enabled" };
+                    self.reload(Some(&agent.name));
+                    self.set_status(
+                        format!(
+                            "{action} all claude built-in tools on {} → {}",
+                            agent.name,
+                            compact_path(&written)
+                        ),
+                        false,
+                    );
+                }
+                Err(error) => self.set_status(error.to_string(), true),
+            }
             return;
         }
 
@@ -897,7 +1190,7 @@ impl App {
                 self.set_status(
                     format!(
                         "{action} {} on {} → {}",
-                        item.name,
+                        item.label,
                         agent.name,
                         compact_path(&written)
                     ),
@@ -1080,7 +1373,11 @@ impl App {
                                 lines.push("  (discovering MCP tools in background…)".to_owned());
                             }
                             _ => {
-                                lines.push("  (no live tool listing available)".to_owned());
+                                if let Some(note) = self.snapshot.mcp_notes.get(&item.name) {
+                                    lines.push(format!("  ({note})"));
+                                } else {
+                                    lines.push("  (no live tool listing available)".to_owned());
+                                }
                             }
                         }
                         lines.push(String::new());
@@ -1094,31 +1391,77 @@ impl App {
                 },
                 Err(error) => lines.push(format!("ERROR: {error}")),
             },
-            SectionKind::Tools => {
-                lines.push(format!("tool:       {}", item.name));
-                lines.push("kind:       Engine built-in tool (defined by Claude/Codex)".to_owned());
-                lines.push(format!("desc:       {}", item.description));
-                let used_by: Vec<&str> = self
-                    .snapshot
-                    .agents
-                    .iter()
-                    .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
-                    .map(|agent| agent.name.as_str())
-                    .collect();
-                lines.push(format!(
-                    "enabled on: {}",
-                    if used_by.is_empty() {
-                        "(none)".to_owned()
-                    } else {
-                        used_by.join(", ")
+            SectionKind::Tools => match item.kind {
+                RowKind::BuiltinToolsToggle => {
+                    lines.push("group:      claude built-in tools".to_owned());
+                    lines.push(
+                        "usage:      Space toggles all claude tools on the focused agent; Enter or t expands individual claude:* rows."
+                            .to_owned(),
+                    );
+                    if let Some(agent) = self.focused_agent() {
+                        let partition = self.partition_builtin_tools(agent);
+                        lines.push(format!(
+                            "agent:      {} ({}/{} enabled)",
+                            agent.name,
+                            partition.enabled.len(),
+                            self.snapshot.discovered_tools.len()
+                        ));
+                        lines.push(String::new());
+                        lines.push("── enabled tools ───────────────────────────────────────────".to_owned());
+                        if partition.enabled.is_empty() {
+                            lines.push("  (none)".to_owned());
+                        } else {
+                            for (name, description) in partition.enabled {
+                                lines.push(format!(
+                                    "  {} — {description}",
+                                    prefixed_tool_label(CLAUDE_ENGINE, name)
+                                ));
+                            }
+                        }
+                        lines.push(String::new());
+                        lines.push("── disabled tools ──────────────────────────────────────────".to_owned());
+                        if partition.disabled.is_empty() {
+                            lines.push("  (none)".to_owned());
+                        } else {
+                            for (name, description) in partition.disabled {
+                                lines.push(format!(
+                                    "  {} — {description}",
+                                    prefixed_tool_label(CLAUDE_ENGINE, name)
+                                ));
+                            }
+                        }
                     }
-                ));
-                lines.push(String::new());
-                lines.push(
-                    "Tip: press Esc and Space to toggle this tool on any agent, or Tab to preview the focused agent."
-                        .to_owned(),
-                );
-            }
+                }
+                _ => {
+                    let engine_label = item.engine.as_deref().unwrap_or(CLAUDE_ENGINE);
+                    lines.push(format!("tool:       {}", item.label));
+                    lines.push(format!(
+                        "engine:     {engine_label} (frontmatter name: {})",
+                        item.name
+                    ));
+                    lines.push(format!("desc:       {}", item.description));
+                    let used_by: Vec<&str> = self
+                        .snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                        .map(|agent| agent.name.as_str())
+                        .collect();
+                    lines.push(format!(
+                        "enabled on: {}",
+                        if used_by.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            used_by.join(", ")
+                        }
+                    ));
+                    lines.push(String::new());
+                    lines.push(
+                        "Tip: press Esc and Space to toggle this tool on any agent, or Tab to preview the focused agent."
+                            .to_owned(),
+                    );
+                }
+            },
         }
         let agent_hint = self
             .focused_agent()
@@ -1133,7 +1476,7 @@ impl App {
             title: format!(
                 "{}: {}  ({agent_hint}{edit_hint}↑↓ scroll · Esc close)",
                 item.section.title(),
-                item.name
+                item.label
             ),
             lines,
             scroll: 0,
@@ -1214,7 +1557,7 @@ impl App {
         }
         let row_hint = self
             .focused_item()
-            .map(|item| format!("Tab: {} · ", item.name))
+            .map(|item| format!("Tab: {} · ", item.label))
             .unwrap_or_default();
         self.mode = Mode::Overlay {
             title: format!("Agent: {}  ({row_hint}e: edit · ↑↓ scroll · Esc close)", agent.name),
@@ -1288,7 +1631,7 @@ impl App {
                 self.set_status(
                     format!(
                         "{} is a built-in engine tool — press Space to toggle{agent_hint}",
-                        item.name
+                        item.label
                     ),
                     false,
                 );
@@ -1527,17 +1870,25 @@ impl App {
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 self.move_agent(-1);
-                if self.preview_target == PreviewTarget::Agent {
+                let agent_dependent = self.preview_target == PreviewTarget::Agent
+                    || self
+                        .focused_item()
+                        .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle);
+                if agent_dependent {
                     self.side_scroll = 0;
                 }
-                self.sync_nvim_preview(false);
+                self.sync_nvim_preview(agent_dependent);
             }
             KeyCode::Right | KeyCode::Char('l') => {
                 self.move_agent(1);
-                if self.preview_target == PreviewTarget::Agent {
+                let agent_dependent = self.preview_target == PreviewTarget::Agent
+                    || self
+                        .focused_item()
+                        .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle);
+                if agent_dependent {
                     self.side_scroll = 0;
                 }
-                self.sync_nvim_preview(false);
+                self.sync_nvim_preview(agent_dependent);
             }
             KeyCode::Tab => {
                 self.move_section(1);
@@ -1574,6 +1925,7 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => {
                 if let Some(first) = self.first_item_row() {
                     self.selected_row = first;
+                    self.status = None;
                     self.side_scroll = 0;
                     self.sync_nvim_preview(false);
                 }
@@ -1581,12 +1933,25 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => {
                 if let Some(last) = self.last_item_row() {
                     self.selected_row = last;
+                    self.status = None;
                     self.side_scroll = 0;
                     self.sync_nvim_preview(false);
                 }
             }
-            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_focused_cell(),
+            KeyCode::Char(' ') => self.toggle_focused_cell(),
+            KeyCode::Enter => {
+                if self
+                    .focused_item()
+                    .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle)
+                {
+                    self.toggle_builtin_tools_visibility();
+                } else {
+                    self.toggle_focused_cell();
+                }
+            }
+            KeyCode::Char('t') => self.toggle_builtin_tools_visibility(),
             KeyCode::Char('/') => {
+                self.status = None;
                 self.mode = Mode::Filter;
             }
             KeyCode::Char('a') => {
@@ -1812,17 +2177,6 @@ impl App {
                 Style::default().fg(Color::DarkGray),
             ));
         } else {
-            spans.push(Span::styled(
-                format!(
-                    "{} agents · {} roles · {} skills · {} mcp",
-                    self.snapshot.agents.len(),
-                    self.snapshot.roles.len(),
-                    self.snapshot.skills.len(),
-                    self.snapshot.mcp_servers.len(),
-                ),
-                Style::default().fg(Color::DarkGray),
-            ));
-            spans.push(Span::raw("   "));
             match &self.snapshot.check_summary {
                 Ok(_) => spans.push(Span::styled("✓ ok", Style::default().fg(Color::Green))),
                 Err(problems) => spans.push(Span::styled(
@@ -1860,7 +2214,7 @@ impl App {
             .rows
             .iter()
             .filter_map(|row| match row {
-                MatrixRow::Item(item) => Some(item.name.len() + 4),
+                MatrixRow::Item(item) => Some(item.label.chars().count() + 4),
                 MatrixRow::Section { .. } => None,
             })
             .max()
@@ -1904,7 +2258,8 @@ impl App {
             } else {
                 ""
             };
-            let title = truncate(&format!("{}{marker}", agent.name), AGENT_COL_WIDTH - 1);
+            let max_name = (AGENT_COL_WIDTH - 1).saturating_sub(marker.len());
+            let title = format!("{}{marker}", truncate(&agent.name, max_name));
             let centered = format!("{title:^width$}", width = AGENT_COL_WIDTH);
             let style = if index == self.selected_agent {
                 Style::default()
@@ -1978,12 +2333,14 @@ impl App {
                 }
                 MatrixRow::Item(item) => {
                     let is_selected_row = row_index == self.selected_row;
-                    let label_text = truncate(&item.name, label_width.saturating_sub(4));
+                    let label_text = truncate(&item.label, label_width.saturating_sub(4));
                     let prefix = if is_selected_row { "  ▸ " } else { "    " };
                     let label_style = if is_selected_row {
                         Style::default()
                             .fg(Color::White)
                             .add_modifier(Modifier::BOLD)
+                    } else if item.kind == RowKind::BuiltinToolsToggle {
+                        Style::default().fg(Color::White)
                     } else if item.provided_by.is_some() {
                         Style::default().fg(Color::DarkGray)
                     } else {
@@ -2003,6 +2360,7 @@ impl App {
                         let is_focused = is_selected_row && col_index == self.selected_agent;
                         let symbol = match state {
                             CellState::Direct => "●",
+                            CellState::Partial => "◐",
                             CellState::Inherited => "○",
                             CellState::Off => "·",
                         };
@@ -2021,6 +2379,7 @@ impl App {
                         } else {
                             let cell_style = match state {
                                 CellState::Direct => Style::default().fg(Color::Green),
+                                CellState::Partial => Style::default().fg(Color::Yellow),
                                 CellState::Inherited => Style::default().fg(Color::Cyan),
                                 CellState::Off => Style::default().fg(Color::DarkGray),
                             };
@@ -2095,7 +2454,21 @@ impl App {
             _ => {
                 if let Some(item) = self.focused_item() {
                     let mut extra = String::new();
-                    if item.section == SectionKind::Skills
+                    if item.kind == RowKind::BuiltinToolsToggle
+                        && let Some(agent) = self.focused_agent()
+                    {
+                        let enabled_count = self
+                            .snapshot
+                            .discovered_tools
+                            .keys()
+                            .filter(|tool| agent.tools.iter().any(|name| name == *tool))
+                            .count();
+                        extra = format!(
+                            " [{enabled_count}/{} on {}]",
+                            self.snapshot.discovered_tools.len(),
+                            agent.name
+                        );
+                    } else if item.section == SectionKind::Skills
                         && let Some(agent) = self.focused_agent()
                         && let Some(role) = agent.inherited_skills.get(&item.name)
                     {
@@ -2107,7 +2480,7 @@ impl App {
                     }
                     lines.push(Line::from(vec![
                         Span::styled(
-                            format!("  {} · {}", item.section.title(), item.name),
+                            format!("  {} · {}", item.section.title(), item.label),
                             Style::default()
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
@@ -2161,8 +2534,8 @@ impl App {
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let hints = [
-            ("↑↓←→", "move"),
             ("Space", "toggle"),
+            ("t", "tools"),
             ("Tab", "section"),
             ("v", "view"),
             ("e/E", "edit"),
@@ -2475,15 +2848,17 @@ fn load_snapshot(
         roles.push((name.clone(), summary));
     }
 
-    let mut discovered_tools: BTreeMap<String, String> = DEFAULT_TOOLS
-        .iter()
-        .map(|(name, description)| ((*name).to_owned(), (*description).to_owned()))
-        .collect();
-    if let Some(previous) = previous_discovery {
-        for (name, description) in &previous.builtin_tools {
-            discovered_tools.insert(name.clone(), description.clone());
-        }
-    }
+    let live_claude_tools = previous_discovery
+        .map(|previous| previous.claude_tools.clone())
+        .unwrap_or_default();
+    let mut discovered_tools: BTreeMap<String, String> = if !live_claude_tools.is_empty() {
+        live_claude_tools.clone()
+    } else {
+        DEFAULT_CLAUDE_TOOLS
+            .iter()
+            .map(|(name, description)| ((*name).to_owned(), (*description).to_owned()))
+            .collect()
+    };
 
     let mut agents = Vec::new();
     for (name, paths) in origins {
@@ -2494,9 +2869,11 @@ fn load_snapshot(
         match read_agent(&winning) {
             Ok(definition) => {
                 for tool in &definition.tools {
-                    discovered_tools
-                        .entry(tool.clone())
-                        .or_insert_with(|| "Tool referenced by agent definition".to_owned());
+                    discovered_tools.entry(tool.clone()).or_insert_with(|| {
+                        known_claude_tool_description(tool)
+                            .unwrap_or("Tool referenced by agent definition")
+                            .to_owned()
+                    });
                 }
                 let mut inherited_skills = BTreeMap::new();
                 for role_name in &definition.roles {
@@ -2582,8 +2959,12 @@ fn load_snapshot(
         mcp_servers,
         skills,
         discovered_tools,
+        live_claude_tools,
         mcp_tools: previous_discovery
             .map(|discovery| discovery.mcp_tools.clone())
+            .unwrap_or_default(),
+        mcp_notes: previous_discovery
+            .map(|discovery| discovery.mcp_notes.clone())
             .unwrap_or_default(),
         check_summary,
     })
@@ -2605,20 +2986,42 @@ fn spawn_tools_discovery(command: String) -> Receiver<ToolsDiscovery> {
     receiver
 }
 
-/// Parses `tx harness ls tools` output into built-in tools and per-MCP-server tool lists.
+/// Parses `tx harness ls tools` output into Claude built-in tools and per-MCP-server tool lists.
 fn parse_tools_listing(output: &str) -> ToolsDiscovery {
+    enum ListingSection {
+        None,
+        Claude,
+        OtherEngine,
+        Mcp(String),
+    }
+
     let mut discovery = ToolsDiscovery::default();
-    let mut current_mcp: Option<String> = None;
+    let mut section = ListingSection::None;
     for raw in output.lines() {
         let line = raw.trim_end();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            if let ListingSection::Mcp(server) = &section
+                && let Some(reason) = comment.trim().strip_prefix("no tools listed:")
+            {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    discovery
+                        .mcp_notes
+                        .insert(server.clone(), reason.to_owned());
+                }
+            }
             continue;
         }
         if let Some(heading) = line.strip_suffix(':') {
             if let Some(server) = heading.strip_prefix("mcp ") {
-                current_mcp = Some(server.trim().to_owned());
+                section = ListingSection::Mcp(server.trim().to_owned());
+            } else if heading == CLAUDE_ENGINE || heading.starts_with("claude ") {
+                section = ListingSection::Claude;
             } else {
-                current_mcp = None;
+                section = ListingSection::OtherEngine;
             }
             continue;
         }
@@ -2627,23 +3030,31 @@ fn parse_tools_listing(output: &str) -> ToolsDiscovery {
             if name.is_empty() {
                 continue;
             }
-            if let Some(server) = &current_mcp {
-                discovery
-                    .mcp_tools
-                    .entry(server.clone())
-                    .or_default()
-                    .push((name.to_owned(), description.trim().to_owned()));
-            } else {
-                let note = description.trim();
-                let note = if note.is_empty() {
-                    "Engine built-in tool"
-                } else {
-                    note
-                };
-                discovery
-                    .builtin_tools
-                    .entry(name.to_owned())
-                    .or_insert_with(|| note.to_owned());
+            let note = description.trim();
+            match &section {
+                ListingSection::Mcp(server) => {
+                    discovery
+                        .mcp_tools
+                        .entry(server.clone())
+                        .or_default()
+                        .push((name.to_owned(), note.to_owned()));
+                }
+                ListingSection::Claude => {
+                    let resolved = match known_claude_tool_description(name) {
+                        Some(known) if note.is_empty() || note == "built-in" => known.to_owned(),
+                        Some(known) if note.starts_with("built-in, ") => {
+                            let qualifier = note.trim_start_matches("built-in, ").trim();
+                            format!("{known} ({qualifier})")
+                        }
+                        _ if !note.is_empty() => note.to_owned(),
+                        _ => "Claude built-in tool".to_owned(),
+                    };
+                    discovery
+                        .claude_tools
+                        .entry(name.to_owned())
+                        .or_insert(resolved);
+                }
+                ListingSection::None | ListingSection::OtherEngine => {}
             }
         }
     }
@@ -2684,20 +3095,39 @@ mod tests {
     #[test]
     fn parses_tx_harness_ls_tools_output() {
         let sample = "\
-claude:
-Bash\tShell execution
+claude (Claude Code 2.1.352):
+Bash\tbuilt-in
+AskUserQuestion\tbuilt-in, interactive only
 Read\tRead files
 # note
+
+codex (the Claude names it switches off when left out):
+Task\t-c features.multi_agent_v2.disable_native_tools=true
 
 mcp linear:
 list_issues\tList Linear issues
 create_issue\tCreate an issue
+
+mcp locked:
+# no tools listed: auth required
 ";
         let parsed = parse_tools_listing(sample);
         assert_eq!(
-            parsed.builtin_tools.get("Bash").map(String::as_str),
-            Some("Shell execution")
+            parsed.claude_tools.get("Bash").map(String::as_str),
+            Some("Run shell commands")
         );
+        assert_eq!(
+            parsed
+                .claude_tools
+                .get("AskUserQuestion")
+                .map(String::as_str),
+            Some("Ask the operator structured questions (interactive only)")
+        );
+        assert_eq!(
+            parsed.claude_tools.get("Read").map(String::as_str),
+            Some("Read files")
+        );
+        assert!(!parsed.claude_tools.contains_key("Task"));
         assert_eq!(
             parsed.mcp_tools.get("linear"),
             Some(&vec![
@@ -2705,10 +3135,14 @@ create_issue\tCreate an issue
                 ("create_issue".to_owned(), "Create an issue".to_owned()),
             ])
         );
+        assert_eq!(
+            parsed.mcp_notes.get("locked").map(String::as_str),
+            Some("auth required")
+        );
     }
 
     #[test]
-    fn app_toggles_tool_and_role_and_tracks_inherited_skills() {
+    fn app_hides_claude_tools_behind_builtin_toggle_and_prefixes_them() {
         let shipped = TempDir::new().unwrap();
         let user = TempDir::new().unwrap();
         write_file(
@@ -2741,11 +3175,37 @@ create_issue\tCreate an issue
             Some(&"COMMON".to_owned())
         );
 
-        // Select Bash tool row and toggle it off -> copy-on-write into user root.
+        // By default individual claude tools are hidden behind the `built-in tools` toggle row.
+        assert!(!app.rows.iter().any(|row| {
+            matches!(row, MatrixRow::Item(item) if item.kind == RowKind::Tool)
+        }));
+        let toggle_index = app
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row, MatrixRow::Item(item) if item.kind == RowKind::BuiltinToolsToggle)
+            })
+            .unwrap();
+        app.selected_row = toggle_index;
+        assert_eq!(
+            app.cell_state(&app.snapshot.agents[0], app.focused_item().unwrap()),
+            CellState::Partial
+        );
+
+        // Press `Enter` on `built-in tools` to expand claude-prefixed rows.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let bash_index = app
             .rows
             .iter()
-            .position(|row| matches!(row, MatrixRow::Item(item) if item.section == SectionKind::Tools && item.name == "Bash"))
+            .position(|row| {
+                matches!(
+                    row,
+                    MatrixRow::Item(item)
+                        if item.kind == RowKind::Tool
+                            && item.name == "Bash"
+                            && item.label == "claude:Bash"
+                )
+            })
             .unwrap();
         app.selected_row = bash_index;
         app.toggle_focused_cell();
@@ -2753,6 +3213,26 @@ create_issue\tCreate an issue
         assert!(user.path().join("agents/developer.md").is_file());
         assert!(!app.snapshot.agents[0].tools.contains(&"Bash".to_owned()));
         assert_eq!(app.snapshot.agents[0].origin_tag(), "override");
+
+        // Press `t` to collapse back; cursor falls back onto `built-in tools`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(
+            app.focused_item().map(|item| item.kind),
+            Some(RowKind::BuiltinToolsToggle)
+        );
+
+        // Press `Space` on `built-in tools` to enable all claude built-in tools, then disable all.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            app.cell_state(&app.snapshot.agents[0], app.focused_item().unwrap()),
+            CellState::Direct
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            app.cell_state(&app.snapshot.agents[0], app.focused_item().unwrap()),
+            CellState::Off
+        );
+        assert!(app.snapshot.agents[0].tools.is_empty());
     }
 
     #[test]

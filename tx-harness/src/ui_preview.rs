@@ -105,10 +105,22 @@ pub(crate) fn render_markdown(raw: &str) -> Vec<Line<'static>> {
             )));
             continue;
         }
-        if trimmed == "---" || trimmed == "***" || trimmed.starts_with("──") {
+        if trimmed == "---"
+            || trimmed == "***"
+            || (!trimmed.is_empty() && trimmed.chars().all(|character| character == '─'))
+        {
             output.push(Line::from(Span::styled(
                 "────────────────────────────────────────".to_owned(),
                 Style::default().fg(Color::DarkGray),
+            )));
+            continue;
+        }
+        if trimmed.starts_with("── ") {
+            output.push(Line::from(Span::styled(
+                trimmed.to_owned(),
+                Style::default()
+                    .fg(Color::Blue)
+                    .add_modifier(Modifier::BOLD),
             )));
             continue;
         }

@@ -287,10 +287,9 @@ fn connect_and_stream(
     winch_pipe: &WinchPipe,
     clear_existing: bool,
 ) -> Result<SessionEnd, String> {
-    let run_directory = &core.config().directories.run;
-    let location = ssh::where_agent(run_directory, host_name, host, agent)
+    let location = ssh::where_agent(host_name, host, agent)
         .map_err(|error| error.to_string())?;
-    let mut child = ssh::spawn_tmux_control(run_directory, host_name, host, &location)
+    let mut child = ssh::spawn_tmux_control(host_name, host, &location)
         .map_err(|error| error.to_string())?;
     let result = stream_child(
         core,

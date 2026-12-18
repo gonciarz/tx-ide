@@ -1,20 +1,29 @@
 //! SSH transport over a shared ControlMaster socket (`Compression=yes`, login-shell `PATH`
 //! bootstrap for macOS and Linux hosts).
+//!
+//! Every RPC and every open remote pane (`tmux -C` stream) is one SSH session multiplexed over the
+//! single master connection per host, so sshd's `MaxSessions` (default 10) caps how many can run
+//! at once; hosts serving many open remote panes need it raised.
 
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
 use tx_core::{Agent, RemoteHost};
 
-/// Keep Unix domain socket paths safely below macOS's 104-byte `sun_path` limit.
-const MAX_SOCKET_PATH_BYTES: usize = 96;
+/// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
+/// socket at `<ControlPath>.<16 random chars>` before renaming it into place, so the configured path
+/// must leave room for that 17-byte suffix.
+const MAX_SOCKET_PATH_BYTES: usize = 103 - 17;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     #[error("cannot run ssh: {0}")]
     Spawn(#[source] io::Error),
+    #[error("ssh control socket directory {}: {source}", path.display())]
+    SocketDirectory { path: PathBuf, source: io::Error },
     #[error("remote {host}: {message}")]
     Remote { host: String, message: String },
     #[error("remote {host}: malformed response: {detail}")]
@@ -62,15 +71,51 @@ pub fn remote_tx_command(host: &RemoteHost, arguments: &[&str]) -> String {
     words.join(" ")
 }
 
-/// Path of the SSH ControlMaster socket for `host_name` under `run_directory`, always kept under
+/// Per-user directory holding the ControlMaster sockets: `/tmp/tx-<uid>`. Deliberately not tx's run
+/// directory or `$TMPDIR`, whose macOS paths are too long for a Unix domain socket.
+pub fn control_socket_directory() -> PathBuf {
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let user_id = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/tx-{user_id}"))
+}
+
+/// Path of the SSH ControlMaster socket for `host_name`, always kept under
 /// [`MAX_SOCKET_PATH_BYTES`].
-pub fn control_socket_path(run_directory: &Path, host_name: &str) -> PathBuf {
-    let direct = run_directory.join(format!("ssh-{host_name}.sock"));
+pub fn control_socket_path(host_name: &str) -> PathBuf {
+    let directory = control_socket_directory();
+    let direct = directory.join(format!("ssh-{host_name}.sock"));
     if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return direct;
     }
     let hash = fnv1a_64(host_name.as_bytes());
-    run_directory.join(format!("ssh-{hash:016x}.sock"))
+    directory.join(format!("ssh-{hash:016x}.sock"))
+}
+
+/// Creates [`control_socket_directory`] with mode 0700, or verifies an existing one is a real
+/// directory owned by the current user and closed to group and others (`/tmp` is shared, so
+/// another user could have planted it first).
+fn prepare_control_socket_directory() -> Result<(), SshError> {
+    let path = control_socket_directory();
+    let failure = |source: io::Error| SshError::SocketDirectory {
+        path: path.clone(),
+        source,
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(failure(error)),
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(failure)?;
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let user_id = unsafe { libc::getuid() };
+    if !metadata.is_dir() || metadata.uid() != user_id || metadata.mode() & 0o077 != 0 {
+        return Err(failure(io::Error::other(format!(
+            "must be a directory owned by uid {user_id} with mode 0700 (found uid {}, mode {:o})",
+            metadata.uid(),
+            metadata.mode() & 0o7777,
+        ))));
+    }
+    Ok(())
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -102,8 +147,8 @@ fn base_ssh_command(control_socket: &Path, ssh_target: &str) -> Command {
 }
 
 /// Whether the ControlMaster socket for `host` is currently alive (local check, zero network RTT).
-pub fn is_connected(run_directory: &Path, host_name: &str, host: &RemoteHost) -> bool {
-    let socket = control_socket_path(run_directory, host_name);
+pub fn is_connected(host_name: &str, host: &RemoteHost) -> bool {
+    let socket = control_socket_path(host_name);
     if !socket.exists() {
         return false;
     }
@@ -121,8 +166,8 @@ pub fn is_connected(run_directory: &Path, host_name: &str, host: &RemoteHost) ->
 
 /// Closes the ControlMaster connection for `host`, if active. Returns `true` if a live master was
 /// closed.
-pub fn disconnect(run_directory: &Path, host_name: &str, host: &RemoteHost) -> Result<bool, SshError> {
-    let socket = control_socket_path(run_directory, host_name);
+pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> {
+    let socket = control_socket_path(host_name);
     if !socket.exists() {
         return Ok(false);
     }
@@ -138,14 +183,9 @@ pub fn disconnect(run_directory: &Path, host_name: &str, host: &RemoteHost) -> R
 }
 
 /// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection.
-pub fn run_tx(
-    run_directory: &Path,
-    host_name: &str,
-    host: &RemoteHost,
-    arguments: &[&str],
-) -> Result<Output, SshError> {
-    let _ = std::fs::create_dir_all(run_directory);
-    let socket = control_socket_path(run_directory, host_name);
+pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<Output, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
     let remote_command = login_shell_command(&remote_tx_command(host, arguments));
     base_ssh_command(&socket, &host.ssh)
         .arg(remote_command)
@@ -156,12 +196,11 @@ pub fn run_tx(
 
 /// Runs `<host.tx> <arguments...>` and returns trimmed stdout or a descriptive error.
 pub fn run_tx_checked(
-    run_directory: &Path,
     host_name: &str,
     host: &RemoteHost,
     arguments: &[&str],
 ) -> Result<String, SshError> {
-    let output = run_tx(run_directory, host_name, host, arguments)?;
+    let output = run_tx(host_name, host, arguments)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -182,12 +221,11 @@ pub fn run_tx_checked(
 
 /// Resolves a running agent's tmux targets on `host` via `tx where <agent>`.
 pub fn where_agent(
-    run_directory: &Path,
     host_name: &str,
     host: &RemoteHost,
     agent: &str,
 ) -> Result<RemoteLocation, SshError> {
-    let stdout = run_tx_checked(run_directory, host_name, host, &["where", agent])?;
+    let stdout = run_tx_checked(host_name, host, &["where", agent])?;
     parse_where_output(host_name, &stdout)
 }
 
@@ -211,7 +249,6 @@ pub fn parse_where_output(host_name: &str, stdout: &str) -> Result<RemoteLocatio
 
 /// Lists agents on `host` via `tx ls [--ended] --json`.
 pub fn list_agents(
-    run_directory: &Path,
     host_name: &str,
     host: &RemoteHost,
     ended: bool,
@@ -221,7 +258,7 @@ pub fn list_agents(
     } else {
         &["ls", "--json"]
     };
-    let stdout = run_tx_checked(run_directory, host_name, host, arguments)?;
+    let stdout = run_tx_checked(host_name, host, arguments)?;
     serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
         host: host_name.to_owned(),
         detail: format!("`tx ls --json`: {error}"),
@@ -229,13 +266,9 @@ pub fn list_agents(
 }
 
 /// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
-pub fn list_full_agents(
-    run_directory: &Path,
-    host_name: &str,
-    host: &RemoteHost,
-) -> Result<Vec<Agent>, SshError> {
-    let _ = std::fs::create_dir_all(run_directory);
-    let socket = control_socket_path(run_directory, host_name);
+pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let script = format!(
         "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
@@ -274,18 +307,12 @@ pub fn list_full_agents(
 
 /// Fetches the pre-parsed timeline payload from `host` via `tx _timeline-json --days <days>`.
 pub fn fetch_timeline_json(
-    run_directory: &Path,
     host_name: &str,
     host: &RemoteHost,
     days: u32,
 ) -> Result<serde_json::Value, SshError> {
     let days_text = days.to_string();
-    let stdout = run_tx_checked(
-        run_directory,
-        host_name,
-        host,
-        &["_timeline-json", "--days", &days_text],
-    )?;
+    let stdout = run_tx_checked(host_name, host, &["_timeline-json", "--days", &days_text])?;
     serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
         host: host_name.to_owned(),
         detail: format!("`tx _timeline-json`: {error}"),
@@ -295,13 +322,12 @@ pub fn fetch_timeline_json(
 /// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control
 /// mode (`tmux -C`), starting with `-f no-output` so the proxy can hydrate cleanly first.
 pub fn spawn_tmux_control(
-    run_directory: &Path,
     host_name: &str,
     host: &RemoteHost,
     location: &RemoteLocation,
 ) -> Result<Child, SshError> {
-    let _ = std::fs::create_dir_all(run_directory);
-    let socket = control_socket_path(run_directory, host_name);
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
     let tmux_command = format!(
         "exec tmux -S {} -C attach-session -f no-output -t {}",
         shell_quote(&location.socket),
@@ -328,13 +354,13 @@ mod tests {
 
     #[test]
     fn control_socket_stays_under_sun_path_limit() {
-        let short_dir = Path::new("/tmp/tx");
+        // SAFETY: `getuid` has no preconditions and cannot fail.
+    let user_id = unsafe { libc::getuid() };
         assert_eq!(
-            control_socket_path(short_dir, "studio"),
-            PathBuf::from("/tmp/tx/ssh-studio.sock")
+            control_socket_path("studio"),
+            PathBuf::from(format!("/tmp/tx-{user_id}/ssh-studio.sock"))
         );
-        let long_name = "a".repeat(80);
-        let path = control_socket_path(Path::new("/tmp/very/deep/runtime/directory"), &long_name);
+        let path = control_socket_path(&"a".repeat(64));
         assert!(path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
     }
 

@@ -24,4 +24,6 @@ harnesses: []
 trusted_projects: []
 
 # Remote hosts carrying their own tx (`<name>: <ssh-target>` or `{ ssh, enabled, tx, tag }`).
+# Each open remote pane is one session on a shared SSH connection: raise the host's sshd
+# `MaxSessions` (default 10) above the number of panes you keep open.
 remotes: {}

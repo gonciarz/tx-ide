@@ -2642,19 +2642,8 @@ impl App {
                     Style::default().fg(Color::Red),
                 )),
             }
-            if self.nvim.is_some() {
-                let tracking = match self.preview_target {
-                    PreviewTarget::Row => "row",
-                    PreviewTarget::Agent => "agent",
-                };
-                spans.push(Span::raw("   "));
-                spans.push(Span::styled(
-                    format!("nvim:{tracking}"),
-                    Style::default().fg(Color::Cyan),
-                ));
-            }
             spans.push(Span::raw("   "));
-            spans.push(Span::styled("?", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("? - help", Style::default().fg(Color::DarkGray)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }

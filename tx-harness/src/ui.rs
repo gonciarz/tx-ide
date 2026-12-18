@@ -33,7 +33,7 @@ const MIN_LABEL_WIDTH: usize = 18;
 const MAX_LABEL_WIDTH: usize = 24;
 const AGENT_COL_WIDTH: usize = 12;
 const CLAUDE_ENGINE: &str = "claude";
-const BUILTIN_TOOLS_LABEL: &str = "built-in tools";
+const BUILTIN_TOOLS_TOGGLE_LABEL: &str = "all claude";
 
 /// Default Claude built-in tool catalog shown immediately on startup before any optional
 /// `--tools-cmd` finishes. When live discovery reports Claude's tools, these descriptions are
@@ -142,9 +142,9 @@ impl SectionKind {
     fn title(self) -> &'static str {
         match self {
             SectionKind::Roles => "Roles",
-            SectionKind::Tools => "Tools",
-            SectionKind::Mcp => "MCP",
             SectionKind::Skills => "Skills",
+            SectionKind::Mcp => "MCP",
+            SectionKind::Tools => "Built-in tools",
         }
     }
 }
@@ -760,92 +760,6 @@ impl App {
             rows.extend(roles.into_iter().map(MatrixRow::Item));
         }
 
-        // Tools: collapsed behind a `built-in tools` toggle row by default; expanded with `t`
-        // (or `Enter` on the toggle row), and auto-revealed when `/` filtering matches a tool.
-        let total_tools = self.snapshot.discovered_tools.len();
-        let matching_tools: Vec<RowItem> = self
-            .snapshot
-            .discovered_tools
-            .iter()
-            .filter_map(|(name, description)| {
-                let label = prefixed_tool_label(CLAUDE_ENGINE, name);
-                matches_filter(&label, name, description).then(|| RowItem {
-                    section: SectionKind::Tools,
-                    kind: RowKind::Tool,
-                    label,
-                    name: name.clone(),
-                    description: description.clone(),
-                    provided_by: None,
-                    engine: Some(CLAUDE_ENGINE.to_owned()),
-                })
-            })
-            .collect();
-        let show_toggle_row = !filtering
-            || matches_filter(
-                BUILTIN_TOOLS_LABEL,
-                BUILTIN_TOOLS_LABEL,
-                "claude built-in tools",
-            );
-        let show_individual_tools = self.show_builtin_tools || filtering;
-        if show_toggle_row || !matching_tools.is_empty() {
-            let note = if filtering {
-                Some(format!("{} of {total_tools}", matching_tools.len()))
-            } else if self.show_builtin_tools {
-                Some(format!("{total_tools} claude · press t to hide"))
-            } else {
-                Some(format!("{total_tools} claude hidden · press t to show"))
-            };
-            rows.push(MatrixRow::Section {
-                kind: SectionKind::Tools,
-                note,
-            });
-            if show_toggle_row {
-                rows.push(MatrixRow::Item(RowItem {
-                    section: SectionKind::Tools,
-                    kind: RowKind::BuiltinToolsToggle,
-                    label: BUILTIN_TOOLS_LABEL.to_owned(),
-                    name: BUILTIN_TOOLS_LABEL.to_owned(),
-                    description: format!(
-                        "{total_tools} claude tools (Space toggle all · Enter/t {})",
-                        if self.show_builtin_tools {
-                            "collapse"
-                        } else {
-                            "expand"
-                        }
-                    ),
-                    provided_by: None,
-                    engine: Some(CLAUDE_ENGINE.to_owned()),
-                }));
-            }
-            if show_individual_tools {
-                rows.extend(matching_tools.into_iter().map(MatrixRow::Item));
-            }
-        }
-
-        // MCP servers
-        let mcps: Vec<RowItem> = self
-            .snapshot
-            .mcp_servers
-            .iter()
-            .filter(|(name, description)| matches_filter(name, name, description))
-            .map(|(name, description)| RowItem {
-                section: SectionKind::Mcp,
-                kind: RowKind::Mcp,
-                label: name.clone(),
-                name: name.clone(),
-                description: description.clone(),
-                provided_by: None,
-                engine: None,
-            })
-            .collect();
-        if !mcps.is_empty() {
-            rows.push(MatrixRow::Section {
-                kind: SectionKind::Mcp,
-                note: None,
-            });
-            rows.extend(mcps.into_iter().map(MatrixRow::Item));
-        }
-
         // Skills (hide unused engine-provided reference stubs unless `show_all_skills` or filtering)
         let used_skills: BTreeSet<&str> = self
             .snapshot
@@ -897,6 +811,87 @@ impl App {
                 note,
             });
             rows.extend(skills.into_iter().map(MatrixRow::Item));
+        }
+
+        // MCP servers
+        let mcps: Vec<RowItem> = self
+            .snapshot
+            .mcp_servers
+            .iter()
+            .filter(|(name, description)| matches_filter(name, name, description))
+            .map(|(name, description)| RowItem {
+                section: SectionKind::Mcp,
+                kind: RowKind::Mcp,
+                label: name.clone(),
+                name: name.clone(),
+                description: description.clone(),
+                provided_by: None,
+                engine: None,
+            })
+            .collect();
+        if !mcps.is_empty() {
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Mcp,
+                note: None,
+            });
+            rows.extend(mcps.into_iter().map(MatrixRow::Item));
+        }
+
+        // Built-in tools: at the bottom, collapsed by default; `t` toggles the hidden `claude:*`
+        // rows on/off (and active `/` filtering auto-reveals matching tools).
+        let total_tools = self.snapshot.discovered_tools.len();
+        let matching_tools: Vec<RowItem> = self
+            .snapshot
+            .discovered_tools
+            .iter()
+            .filter_map(|(name, description)| {
+                let label = prefixed_tool_label(CLAUDE_ENGINE, name);
+                matches_filter(&label, name, description).then(|| RowItem {
+                    section: SectionKind::Tools,
+                    kind: RowKind::Tool,
+                    label,
+                    name: name.clone(),
+                    description: description.clone(),
+                    provided_by: None,
+                    engine: Some(CLAUDE_ENGINE.to_owned()),
+                })
+            })
+            .collect();
+        let show_toggle_row = !filtering
+            || matches_filter(
+                BUILTIN_TOOLS_TOGGLE_LABEL,
+                "built-in tools",
+                "claude built-in tools",
+            );
+        let show_individual_tools = self.show_builtin_tools || filtering;
+        if show_toggle_row || !matching_tools.is_empty() {
+            let note = if filtering {
+                Some(format!("{} of {total_tools}", matching_tools.len()))
+            } else if self.show_builtin_tools {
+                Some(format!("{total_tools} shown · press t to toggle"))
+            } else {
+                Some(format!("{total_tools} hidden · press t to toggle"))
+            };
+            rows.push(MatrixRow::Section {
+                kind: SectionKind::Tools,
+                note,
+            });
+            if show_toggle_row {
+                rows.push(MatrixRow::Item(RowItem {
+                    section: SectionKind::Tools,
+                    kind: RowKind::BuiltinToolsToggle,
+                    label: BUILTIN_TOOLS_TOGGLE_LABEL.to_owned(),
+                    name: BUILTIN_TOOLS_TOGGLE_LABEL.to_owned(),
+                    description: format!(
+                        "{total_tools} claude tools (Space toggle all · Enter/t toggle hidden)"
+                    ),
+                    provided_by: None,
+                    engine: Some(CLAUDE_ENGINE.to_owned()),
+                }));
+            }
+            if show_individual_tools {
+                rows.extend(matching_tools.into_iter().map(MatrixRow::Item));
+            }
         }
 
         self.rows = rows;
@@ -1072,9 +1067,9 @@ impl App {
                 .map(|(section, name)| (*section, name.as_str())),
         );
         let label = if self.show_builtin_tools {
-            "showing claude built-in tools"
+            "built-in tools: expanded"
         } else {
-            "hid claude built-in tools"
+            "built-in tools: hidden"
         };
         self.set_status(label, false);
         self.side_scroll = 0;
@@ -2535,7 +2530,7 @@ impl App {
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let hints = [
             ("Space", "toggle"),
-            ("t", "tools"),
+            ("t", "hidden tools"),
             ("Tab", "section"),
             ("v", "view"),
             ("e/E", "edit"),
@@ -3175,7 +3170,21 @@ mcp locked:
             Some(&"COMMON".to_owned())
         );
 
-        // By default individual claude tools are hidden behind the `built-in tools` toggle row.
+        // Section order: Roles -> Skills -> MCP -> Built-in tools (at the bottom).
+        let sections: Vec<SectionKind> = app
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                MatrixRow::Section { kind, .. } => Some(*kind),
+                MatrixRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            vec![SectionKind::Roles, SectionKind::Skills, SectionKind::Tools]
+        );
+
+        // By default individual claude tools are hidden behind the `Built-in tools` toggle row.
         assert!(!app.rows.iter().any(|row| {
             matches!(row, MatrixRow::Item(item) if item.kind == RowKind::Tool)
         }));

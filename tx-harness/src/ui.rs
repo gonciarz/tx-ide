@@ -1,8 +1,10 @@
-//! Standalone interactive capability matrix (`tx-harness ui`).
+//! Standalone interactive single-agent workspace (`tx-harness ui`).
 //!
-//! Renders agents as columns and roles, tools, MCP servers, and skills as rows. Every toggle
-//! writes directly to plain `agents/<name>.md` files (copy-on-write into `writable_root`), and
-//! `e` drops straight into `$EDITOR` for editing prompts.
+//! Renders agents in a left file-tree sidebar and focuses the right panel on one agent at a time
+//! (roles, skills, MCP servers, and built-in tools with inline descriptions), paired with a live
+//! Neovim preview pane (`--nvim`) or built-in Markdown side preview. Every toggle writes directly
+//! to plain `agents/<name>.md` files (copy-on-write into `writable_root`), and `e` edits the
+//! currently focused agent or capability in `$EDITOR`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,11 +31,21 @@ use crate::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
-const MIN_LABEL_WIDTH: usize = 18;
-const MAX_LABEL_WIDTH: usize = 24;
-const AGENT_COL_WIDTH: usize = 12;
 const CLAUDE_ENGINE: &str = "claude";
 const BUILTIN_TOOLS_TOGGLE_LABEL: &str = "all claude";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusPane {
+    Agents,
+    Capabilities,
+}
+
+/// Tree-ready entry for the left Agents sidebar (supports grouping later).
+enum AgentTreeEntry {
+    #[allow(dead_code)]
+    Group { label: String },
+    Agent { index: usize },
+}
 
 /// Default Claude built-in tool catalog shown immediately on startup before any optional
 /// `--tools-cmd` finishes. When live discovery reports Claude's tools, these descriptions are
@@ -247,10 +259,11 @@ struct App {
     options: UiOptions,
     snapshot: Snapshot,
     rows: Vec<MatrixRow>,
+    focus: FocusPane,
     selected_row: usize,
     selected_agent: usize,
     row_scroll: usize,
-    col_scroll: usize,
+    agent_scroll: usize,
     filter: String,
     show_builtin_tools: bool,
     show_all_skills: bool,
@@ -273,17 +286,18 @@ impl App {
             options,
             snapshot,
             rows: Vec::new(),
+            focus: FocusPane::Agents,
             selected_row: 0,
             selected_agent: 0,
             row_scroll: 0,
-            col_scroll: 0,
+            agent_scroll: 0,
             filter: String::new(),
             show_builtin_tools: false,
             show_all_skills: false,
             mode: Mode::Normal,
             status: None,
             tools_rx,
-            preview_target: PreviewTarget::Row,
+            preview_target: PreviewTarget::Agent,
             side_preview: true,
             side_scroll: 0,
             last_terminal_width: 0,
@@ -1018,22 +1032,7 @@ impl App {
     }
 
     fn move_section(&mut self, delta: isize) {
-        if self.rows.is_empty() {
-            return;
-        }
-        let section_starts: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| match row {
-                MatrixRow::Section { .. } => self
-                    .rows
-                    .get(index + 1)
-                    .filter(|next| matches!(next, MatrixRow::Item(_)))
-                    .map(|_| index + 1),
-                MatrixRow::Item(_) => None,
-            })
-            .collect();
+        let section_starts = self.section_start_indices();
         if section_starts.is_empty() {
             return;
         }
@@ -1045,6 +1044,43 @@ impl App {
         let next = ((current_section as isize + delta).rem_euclid(len)) as usize;
         self.selected_row = section_starts[next];
         self.status = None;
+    }
+
+    fn section_start_indices(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| match row {
+                MatrixRow::Section { .. } => self
+                    .rows
+                    .get(index + 1)
+                    .filter(|next| matches!(next, MatrixRow::Item(_)))
+                    .map(|_| index + 1),
+                MatrixRow::Item(_) => None,
+            })
+            .collect()
+    }
+
+    fn focus_agents_pane(&mut self) {
+        self.focus = FocusPane::Agents;
+        self.preview_target = PreviewTarget::Agent;
+        self.side_scroll = 0;
+        self.status = None;
+        self.sync_nvim_preview(true);
+    }
+
+    fn focus_capabilities_pane(&mut self) {
+        self.focus = FocusPane::Capabilities;
+        self.preview_target = PreviewTarget::Row;
+        self.side_scroll = 0;
+        self.status = None;
+        self.sync_nvim_preview(true);
+    }
+
+    fn agent_tree_entries(&self) -> Vec<AgentTreeEntry> {
+        (0..self.snapshot.agents.len())
+            .map(|index| AgentTreeEntry::Agent { index })
+            .collect()
     }
 
     fn move_agent(&mut self, delta: isize) {
@@ -1853,58 +1889,88 @@ impl App {
                     self.should_quit = true;
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.move_row(-1);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                self.move_row(1);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
-            KeyCode::Left | KeyCode::Char('h') => {
-                self.move_agent(-1);
-                let agent_dependent = self.preview_target == PreviewTarget::Agent
-                    || self
-                        .focused_item()
-                        .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle);
-                if agent_dependent {
+            KeyCode::Up | KeyCode::Char('k') => match self.focus {
+                FocusPane::Agents => {
+                    self.move_agent(-1);
+                    self.preview_target = PreviewTarget::Agent;
                     self.side_scroll = 0;
+                    self.sync_nvim_preview(true);
                 }
-                self.sync_nvim_preview(agent_dependent);
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.move_agent(1);
-                let agent_dependent = self.preview_target == PreviewTarget::Agent
-                    || self
-                        .focused_item()
-                        .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle);
-                if agent_dependent {
+                FocusPane::Capabilities => {
+                    self.move_row(-1);
+                    self.preview_target = PreviewTarget::Row;
                     self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
                 }
-                self.sync_nvim_preview(agent_dependent);
-            }
-            KeyCode::Tab => {
-                self.move_section(1);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
-            KeyCode::BackTab => {
-                self.move_section(-1);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
-            KeyCode::PageUp => {
-                self.move_row(-10);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
-            KeyCode::PageDown => {
-                self.move_row(10);
-                self.side_scroll = 0;
-                self.sync_nvim_preview(false);
-            }
+            },
+            KeyCode::Down | KeyCode::Char('j') => match self.focus {
+                FocusPane::Agents => {
+                    self.move_agent(1);
+                    self.preview_target = PreviewTarget::Agent;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(true);
+                }
+                FocusPane::Capabilities => {
+                    self.move_row(1);
+                    self.preview_target = PreviewTarget::Row;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            },
+            KeyCode::Left | KeyCode::Char('h') => match self.focus {
+                FocusPane::Agents => {}
+                FocusPane::Capabilities => self.focus_agents_pane(),
+            },
+            KeyCode::Right | KeyCode::Char('l') => match self.focus {
+                FocusPane::Agents => self.focus_capabilities_pane(),
+                FocusPane::Capabilities => {}
+            },
+            KeyCode::Tab => match self.focus {
+                FocusPane::Agents => self.focus_capabilities_pane(),
+                FocusPane::Capabilities => {
+                    self.move_section(1);
+                    self.preview_target = PreviewTarget::Row;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            },
+            KeyCode::BackTab => match self.focus {
+                FocusPane::Agents => self.focus_capabilities_pane(),
+                FocusPane::Capabilities => {
+                    self.move_section(-1);
+                    self.preview_target = PreviewTarget::Row;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            },
+            KeyCode::PageUp => match self.focus {
+                FocusPane::Agents => {
+                    self.move_agent(-5);
+                    self.preview_target = PreviewTarget::Agent;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(true);
+                }
+                FocusPane::Capabilities => {
+                    self.move_row(-10);
+                    self.preview_target = PreviewTarget::Row;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            },
+            KeyCode::PageDown => match self.focus {
+                FocusPane::Agents => {
+                    self.move_agent(5);
+                    self.preview_target = PreviewTarget::Agent;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(true);
+                }
+                FocusPane::Capabilities => {
+                    self.move_row(10);
+                    self.preview_target = PreviewTarget::Row;
+                    self.side_scroll = 0;
+                    self.sync_nvim_preview(false);
+                }
+            },
             KeyCode::Char('[') => {
                 self.side_scroll = self.side_scroll.saturating_sub(5);
             }
@@ -1917,35 +1983,60 @@ impl App {
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.side_scroll = self.side_scroll.saturating_add(10);
             }
-            KeyCode::Home | KeyCode::Char('g') => {
-                if let Some(first) = self.first_item_row() {
-                    self.selected_row = first;
+            KeyCode::Home | KeyCode::Char('g') => match self.focus {
+                FocusPane::Agents => {
+                    self.selected_agent = 0;
                     self.status = None;
                     self.side_scroll = 0;
-                    self.sync_nvim_preview(false);
+                    self.sync_nvim_preview(true);
                 }
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                if let Some(last) = self.last_item_row() {
-                    self.selected_row = last;
-                    self.status = None;
-                    self.side_scroll = 0;
-                    self.sync_nvim_preview(false);
+                FocusPane::Capabilities => {
+                    if let Some(first) = self.first_item_row() {
+                        self.selected_row = first;
+                        self.status = None;
+                        self.side_scroll = 0;
+                        self.sync_nvim_preview(false);
+                    }
                 }
-            }
-            KeyCode::Char(' ') => self.toggle_focused_cell(),
-            KeyCode::Enter => {
-                if self
-                    .focused_item()
-                    .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle)
-                {
-                    self.toggle_builtin_tools_visibility();
-                } else {
-                    self.toggle_focused_cell();
+            },
+            KeyCode::End | KeyCode::Char('G') => match self.focus {
+                FocusPane::Agents => {
+                    if !self.snapshot.agents.is_empty() {
+                        self.selected_agent = self.snapshot.agents.len() - 1;
+                        self.status = None;
+                        self.side_scroll = 0;
+                        self.sync_nvim_preview(true);
+                    }
                 }
-            }
+                FocusPane::Capabilities => {
+                    if let Some(last) = self.last_item_row() {
+                        self.selected_row = last;
+                        self.status = None;
+                        self.side_scroll = 0;
+                        self.sync_nvim_preview(false);
+                    }
+                }
+            },
+            KeyCode::Char(' ') => match self.focus {
+                FocusPane::Agents => self.focus_capabilities_pane(),
+                FocusPane::Capabilities => self.toggle_focused_cell(),
+            },
+            KeyCode::Enter => match self.focus {
+                FocusPane::Agents => self.focus_capabilities_pane(),
+                FocusPane::Capabilities => {
+                    if self
+                        .focused_item()
+                        .is_some_and(|item| item.kind == RowKind::BuiltinToolsToggle)
+                    {
+                        self.toggle_builtin_tools_visibility();
+                    } else {
+                        self.toggle_focused_cell();
+                    }
+                }
+            },
             KeyCode::Char('t') => self.toggle_builtin_tools_visibility(),
             KeyCode::Char('/') => {
+                self.focus = FocusPane::Capabilities;
                 self.status = None;
                 self.mode = Mode::Filter;
             }
@@ -2038,17 +2129,32 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('e') => {
-                if let Some(agent) = self.focused_agent() {
-                    return Some(EditAction::Agent {
-                        name: agent.name.clone(),
-                        source_path: agent.path.clone(),
-                    });
+            KeyCode::Char('e') => match self.focus {
+                FocusPane::Agents => {
+                    if let Some(agent) = self.focused_agent() {
+                        return Some(EditAction::Agent {
+                            name: agent.name.clone(),
+                            source_path: agent.path.clone(),
+                        });
+                    }
                 }
-            }
-            KeyCode::Char('E') => {
-                return self.edit_action_for_focused_row();
-            }
+                FocusPane::Capabilities => {
+                    return self.edit_action_for_focused_row();
+                }
+            },
+            KeyCode::Char('E') => match self.focus {
+                FocusPane::Agents => {
+                    return self.edit_action_for_focused_row();
+                }
+                FocusPane::Capabilities => {
+                    if let Some(agent) = self.focused_agent() {
+                        return Some(EditAction::Agent {
+                            name: agent.name.clone(),
+                            source_path: agent.path.clone(),
+                        });
+                    }
+                }
+            },
             _ => {}
         }
         None
@@ -2103,26 +2209,339 @@ impl App {
 
         let chunks = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Min(5),
+            Constraint::Min(8),
             Constraint::Length(2),
             Constraint::Length(1),
         ])
         .split(area);
 
         self.draw_header(frame, chunks[0]);
-        if self.nvim.is_none() && self.side_preview && area.width >= 100 {
-            let main = Layout::horizontal([
-                Constraint::Percentage(55),
-                Constraint::Percentage(45),
-            ])
-            .split(chunks[1]);
-            self.draw_matrix(frame, main[0]);
-            self.draw_side_preview(frame, main[1]);
-        } else {
-            self.draw_matrix(frame, chunks[1]);
-        }
+        self.draw_workspace(frame, chunks[1]);
         self.draw_info(frame, chunks[2]);
         self.draw_footer(frame, chunks[3]);
+    }
+
+    fn draw_workspace(&mut self, frame: &mut Frame, area: Rect) {
+        let sidebar_width = self
+            .snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.name.chars().count() + 7)
+            .max()
+            .unwrap_or(20)
+            .clamp(20, 28)
+            .min((area.width as usize / 3).max(16)) as u16;
+
+        let columns = Layout::horizontal([
+            Constraint::Length(sidebar_width),
+            Constraint::Min(24),
+        ])
+        .split(area);
+
+        self.draw_agents_sidebar(frame, columns[0]);
+
+        if self.nvim.is_none() && self.side_preview && columns[1].width >= 85 {
+            let right = Layout::horizontal([
+                Constraint::Percentage(52),
+                Constraint::Percentage(48),
+            ])
+            .split(columns[1]);
+            self.draw_capabilities_list(frame, right[0]);
+            self.draw_side_preview(frame, right[1]);
+        } else {
+            self.draw_capabilities_list(frame, columns[1]);
+        }
+    }
+
+    fn draw_agents_sidebar(&mut self, frame: &mut Frame, area: Rect) {
+        let is_focused = self.focus == FocusPane::Agents;
+        let border_color = if is_focused {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        let title_style = if is_focused {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(" Agents ", title_style))
+            .border_style(Style::default().fg(border_color));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        if inner.height == 0 || inner.width < 4 {
+            return;
+        }
+        let entries = self.agent_tree_entries();
+        if entries.is_empty() {
+            let empty = Paragraph::new(Line::from(Span::styled(
+                " Press n to create",
+                Style::default().fg(Color::DarkGray),
+            )));
+            frame.render_widget(empty, inner);
+            return;
+        }
+
+        let selected_entry = entries
+            .iter()
+            .position(|entry| matches!(entry, AgentTreeEntry::Agent { index } if *index == self.selected_agent))
+            .unwrap_or(0);
+        let visible_height = inner.height as usize;
+        if selected_entry < self.agent_scroll {
+            self.agent_scroll = selected_entry;
+        } else if selected_entry >= self.agent_scroll + visible_height {
+            self.agent_scroll = selected_entry + 1 - visible_height;
+        }
+        let end = (self.agent_scroll + visible_height).min(entries.len());
+        let width = inner.width as usize;
+
+        let mut lines = Vec::with_capacity(visible_height);
+        for entry in &entries[self.agent_scroll..end] {
+            match entry {
+                AgentTreeEntry::Group { label } => {
+                    lines.push(Line::from(Span::styled(
+                        format!(" {label}"),
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                }
+                AgentTreeEntry::Agent { index } => {
+                    let agent = &self.snapshot.agents[*index];
+                    let is_selected = *index == self.selected_agent;
+                    let marker = if agent.parse_error.is_some() {
+                        " !"
+                    } else if agent.in_writable {
+                        " *"
+                    } else {
+                        ""
+                    };
+                    let prefix = if is_selected { "▸ " } else { "  " };
+                    let max_name = width.saturating_sub(prefix.chars().count() + marker.len() + 1);
+                    let display = format!("{prefix}{}{marker}", truncate(&agent.name, max_name));
+                    let padded = format!("{display:<width$}");
+                    let style = if is_selected && is_focused {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_selected {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else if agent.parse_error.is_some() {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+                    lines.push(Line::from(Span::styled(padded, style)));
+                }
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn draw_capabilities_list(&mut self, frame: &mut Frame, area: Rect) {
+        let is_focused = self.focus == FocusPane::Capabilities;
+        let border_color = if is_focused {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        let title = match self.focused_agent() {
+            Some(agent) => format!(" {} ({}) ", agent.name, agent.origin_tag()),
+            None => " Capabilities ".to_owned(),
+        };
+        let title_style = if is_focused {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(Span::styled(title, title_style))
+            .border_style(Style::default().fg(border_color));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        if inner.height < 3 || inner.width < 16 {
+            return;
+        }
+        let Some(agent) = self.focused_agent().cloned() else {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "  No agent selected.",
+                    Style::default().fg(Color::DarkGray),
+                ))),
+                inner,
+            );
+            return;
+        };
+
+        let width = inner.width as usize;
+        let desc_line = Line::from(Span::styled(
+            format!(" {}", truncate(&agent.description, width.saturating_sub(2))),
+            Style::default().fg(Color::DarkGray),
+        ));
+        let divider = Line::from(Span::styled(
+            "─".repeat(width),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        let body_height = (inner.height as usize).saturating_sub(2);
+        if self.rows.is_empty() {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    desc_line,
+                    divider,
+                    Line::from(Span::styled(
+                        "  No items match filter.",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                ]),
+                inner,
+            );
+            return;
+        }
+
+        if self.selected_row < self.row_scroll {
+            self.row_scroll = self.selected_row;
+            if self.row_scroll > 0
+                && matches!(self.rows[self.row_scroll - 1], MatrixRow::Section { .. })
+            {
+                self.row_scroll -= 1;
+            }
+        } else if self.selected_row >= self.row_scroll + body_height {
+            self.row_scroll = self.selected_row + 1 - body_height;
+        }
+
+        let label_col = self
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                MatrixRow::Item(item) => Some(item.label.chars().count()),
+                MatrixRow::Section { .. } => None,
+            })
+            .max()
+            .unwrap_or(16)
+            .clamp(16, 24);
+
+        let mut lines = Vec::with_capacity(body_height + 2);
+        lines.push(desc_line);
+        lines.push(divider);
+
+        let row_end = (self.row_scroll + body_height).min(self.rows.len());
+        for row_index in self.row_scroll..row_end {
+            match &self.rows[row_index] {
+                MatrixRow::Section { kind, note } => {
+                    let mut spans = vec![Span::styled(
+                        format!(" {}", kind.title()),
+                        Style::default()
+                            .fg(Color::Blue)
+                            .add_modifier(Modifier::BOLD),
+                    )];
+                    if let Some(note) = note {
+                        spans.push(Span::styled(
+                            format!("  ({note})"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+                MatrixRow::Item(item) => {
+                    let is_selected = row_index == self.selected_row;
+                    let state = self.cell_state(&agent, item);
+                    let (box_text, box_style) = checkbox_parts(state, is_selected && is_focused);
+                    let cursor = if is_selected && is_focused {
+                        " ▸ "
+                    } else if is_selected {
+                        " · "
+                    } else {
+                        "   "
+                    };
+                    let label_text = truncate(&item.label, label_col);
+                    let label_style = if is_selected && is_focused {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else if item.kind == RowKind::BuiltinToolsToggle {
+                        Style::default().fg(Color::White)
+                    } else if item.provided_by.is_some() {
+                        Style::default().fg(Color::DarkGray)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    };
+
+                    let mut spans = vec![
+                        Span::styled(
+                            cursor,
+                            if is_selected && is_focused {
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::DarkGray)
+                            },
+                        ),
+                        Span::styled(box_text, box_style),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("{label_text:<width$}", width = label_col),
+                            label_style,
+                        ),
+                    ];
+
+                    let used_cols = 3 + 3 + 1 + label_col + 2;
+                    let desc_budget = width.saturating_sub(used_cols);
+                    if desc_budget > 6 {
+                        let inline = self.inline_item_note(&agent, item);
+                        spans.push(Span::raw("  "));
+                        spans.push(Span::styled(
+                            truncate(&inline, desc_budget),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                    lines.push(Line::from(spans));
+                }
+            }
+        }
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn inline_item_note(&self, agent: &AgentColumn, item: &RowItem) -> String {
+        if item.kind == RowKind::BuiltinToolsToggle {
+            let enabled = self
+                .snapshot
+                .discovered_tools
+                .keys()
+                .filter(|tool| agent.tools.iter().any(|name| name == *tool))
+                .count();
+            return format!(
+                "[{enabled}/{}] {}",
+                self.snapshot.discovered_tools.len(),
+                item.description
+            );
+        }
+        if item.section == SectionKind::Skills
+            && let Some(role) = agent.inherited_skills.get(&item.name)
+        {
+            return format!("[from {role}] {}", item.description);
+        }
+        if item.section == SectionKind::Mcp
+            && let Some(tools) = self.snapshot.mcp_tools.get(&item.name)
+        {
+            return format!("({} tools) {}", tools.len(), item.description);
+        }
+        item.description.clone()
     }
 
     fn draw_side_preview(&self, frame: &mut Frame, area: Rect) {
@@ -2192,204 +2611,6 @@ impl App {
             }
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
-    fn draw_matrix(&mut self, frame: &mut Frame, area: Rect) {
-        let block = Block::default()
-            .borders(Borders::TOP | Borders::BOTTOM)
-            .border_style(Style::default().fg(Color::DarkGray));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-
-        if inner.height < 3 || inner.width < 24 {
-            return;
-        }
-
-        let label_width = self
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                MatrixRow::Item(item) => Some(item.label.chars().count() + 4),
-                MatrixRow::Section { .. } => None,
-            })
-            .max()
-            .unwrap_or(MIN_LABEL_WIDTH)
-            .clamp(MIN_LABEL_WIDTH, MAX_LABEL_WIDTH)
-            .min((inner.width as usize).saturating_sub(AGENT_COL_WIDTH + 2).max(12));
-
-        let remaining_width = (inner.width as usize).saturating_sub(label_width + 2);
-        let visible_cols = (remaining_width / AGENT_COL_WIDTH).max(1);
-        let agent_count = self.snapshot.agents.len();
-
-        if agent_count == 0 {
-            let empty = Paragraph::new(Line::from(Span::styled(
-                "  No agents found. Press n to create your first agent.",
-                Style::default().fg(Color::DarkGray),
-            )));
-            frame.render_widget(empty, inner);
-            return;
-        }
-
-        if self.selected_agent < self.col_scroll {
-            self.col_scroll = self.selected_agent;
-        } else if self.selected_agent >= self.col_scroll + visible_cols {
-            self.col_scroll = self.selected_agent + 1 - visible_cols;
-        }
-        let col_end = (self.col_scroll + visible_cols).min(agent_count);
-
-        // Header line (agent names) + divider + scrollable body.
-        let mut header_spans = Vec::new();
-        let left_arrow = if self.col_scroll > 0 { "◀ " } else { "  " };
-        header_spans.push(Span::styled(
-            format!("{left_arrow:<width$}", width = label_width),
-            Style::default().fg(Color::DarkGray),
-        ));
-        for index in self.col_scroll..col_end {
-            let agent = &self.snapshot.agents[index];
-            let marker = if agent.parse_error.is_some() {
-                "!"
-            } else if agent.in_writable {
-                "*"
-            } else {
-                ""
-            };
-            let max_name = (AGENT_COL_WIDTH - 1).saturating_sub(marker.len());
-            let title = format!("{}{marker}", truncate(&agent.name, max_name));
-            let centered = format!("{title:^width$}", width = AGENT_COL_WIDTH);
-            let style = if index == self.selected_agent {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else if agent.parse_error.is_some() {
-                Style::default().fg(Color::Red)
-            } else {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            };
-            header_spans.push(Span::styled(centered, style));
-        }
-        if col_end < agent_count {
-            header_spans.push(Span::styled("▶", Style::default().fg(Color::DarkGray)));
-        }
-
-        let divider = Line::from(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(Color::DarkGray),
-        ));
-
-        let body_height = (inner.height as usize).saturating_sub(2);
-        if self.rows.is_empty() {
-            let lines = vec![
-                Line::from(header_spans),
-                divider,
-                Line::from(Span::styled(
-                    "  No rows match filter.",
-                    Style::default().fg(Color::DarkGray),
-                )),
-            ];
-            frame.render_widget(Paragraph::new(lines), inner);
-            return;
-        }
-
-        // Keep selected row (and its section header when moving up) in view.
-        if self.selected_row < self.row_scroll {
-            self.row_scroll = self.selected_row;
-            if self.row_scroll > 0
-                && matches!(self.rows[self.row_scroll - 1], MatrixRow::Section { .. })
-            {
-                self.row_scroll -= 1;
-            }
-        } else if self.selected_row >= self.row_scroll + body_height {
-            self.row_scroll = self.selected_row + 1 - body_height;
-        }
-
-        let mut lines = Vec::with_capacity(body_height + 2);
-        lines.push(Line::from(header_spans));
-        lines.push(divider);
-
-        let row_end = (self.row_scroll + body_height).min(self.rows.len());
-        for row_index in self.row_scroll..row_end {
-            match &self.rows[row_index] {
-                MatrixRow::Section { kind, note } => {
-                    let mut spans = vec![Span::styled(
-                        format!("  {}", kind.title()),
-                        Style::default()
-                            .fg(Color::Blue)
-                            .add_modifier(Modifier::BOLD),
-                    )];
-                    if let Some(note) = note {
-                        spans.push(Span::styled(
-                            format!("  ({note})"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                    lines.push(Line::from(spans));
-                }
-                MatrixRow::Item(item) => {
-                    let is_selected_row = row_index == self.selected_row;
-                    let label_text = truncate(&item.label, label_width.saturating_sub(4));
-                    let prefix = if is_selected_row { "  ▸ " } else { "    " };
-                    let label_style = if is_selected_row {
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    } else if item.kind == RowKind::BuiltinToolsToggle {
-                        Style::default().fg(Color::White)
-                    } else if item.provided_by.is_some() {
-                        Style::default().fg(Color::DarkGray)
-                    } else {
-                        Style::default().fg(Color::Gray)
-                    };
-                    let mut spans = vec![Span::styled(
-                        format!(
-                            "{prefix}{label_text:<width$}",
-                            width = label_width.saturating_sub(4)
-                        ),
-                        label_style,
-                    )];
-
-                    for col_index in self.col_scroll..col_end {
-                        let agent = &self.snapshot.agents[col_index];
-                        let state = self.cell_state(agent, item);
-                        let is_focused = is_selected_row && col_index == self.selected_agent;
-                        let symbol = match state {
-                            CellState::Direct => "●",
-                            CellState::Partial => "◐",
-                            CellState::Inherited => "○",
-                            CellState::Off => "·",
-                        };
-                        if is_focused {
-                            let pad_left = (AGENT_COL_WIDTH.saturating_sub(3)) / 2;
-                            let pad_right = AGENT_COL_WIDTH.saturating_sub(3 + pad_left);
-                            spans.push(Span::raw(" ".repeat(pad_left)));
-                            spans.push(Span::styled(
-                                format!(" {symbol} "),
-                                Style::default()
-                                    .fg(Color::Black)
-                                    .bg(Color::Cyan)
-                                    .add_modifier(Modifier::BOLD),
-                            ));
-                            spans.push(Span::raw(" ".repeat(pad_right)));
-                        } else {
-                            let cell_style = match state {
-                                CellState::Direct => Style::default().fg(Color::Green),
-                                CellState::Partial => Style::default().fg(Color::Yellow),
-                                CellState::Inherited => Style::default().fg(Color::Cyan),
-                                CellState::Off => Style::default().fg(Color::DarkGray),
-                            };
-                            spans.push(Span::styled(
-                                format!("{symbol:^width$}", width = AGENT_COL_WIDTH),
-                                cell_style,
-                            ));
-                        }
-                    }
-                    lines.push(Line::from(spans));
-                }
-            }
-        }
-
-        frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn draw_info(&self, frame: &mut Frame, area: Rect) {
@@ -2528,16 +2749,28 @@ impl App {
     }
 
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
-        let hints = [
-            ("Space", "toggle"),
-            ("t", "hidden tools"),
-            ("Tab", "section"),
-            ("v", "view"),
-            ("e/E", "edit"),
-            ("n", "new"),
-            ("/", "filter"),
-            ("q", "quit"),
-        ];
+        let hints: &[(&str, &str)] = match self.focus {
+            FocusPane::Agents => &[
+                ("↑↓", "agent"),
+                ("→/Enter", "capabilities"),
+                ("e", "edit agent"),
+                ("n", "new"),
+                ("r", "reset"),
+                ("d", "delete"),
+                ("t", "hidden tools"),
+                ("q", "quit"),
+            ],
+            FocusPane::Capabilities => &[
+                ("←", "agents"),
+                ("Space", "toggle"),
+                ("t", "hidden tools"),
+                ("a", "skills"),
+                ("e/E", "edit item/agent"),
+                ("v", "preview"),
+                ("/", "filter"),
+                ("q", "quit"),
+            ],
+        };
         let mut spans = vec![Span::raw(" ")];
         for (index, (key, label)) in hints.iter().enumerate() {
             if index > 0 {
@@ -3056,6 +3289,29 @@ fn parse_tools_listing(output: &str) -> ToolsDiscovery {
     discovery
 }
 
+fn checkbox_parts(state: CellState, highlighted: bool) -> (&'static str, Style) {
+    let text = match state {
+        CellState::Direct => "[●]",
+        CellState::Partial => "[◐]",
+        CellState::Inherited => "[○]",
+        CellState::Off => "[ ]",
+    };
+    let style = if highlighted {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        match state {
+            CellState::Direct => Style::default().fg(Color::Green),
+            CellState::Partial => Style::default().fg(Color::Yellow),
+            CellState::Inherited => Style::default().fg(Color::Cyan),
+            CellState::Off => Style::default().fg(Color::DarkGray),
+        }
+    };
+    (text, style)
+}
+
 fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
@@ -3163,6 +3419,7 @@ mcp locked:
             nvim_args: Vec::new(),
         })
         .unwrap();
+        app.focus = FocusPane::Capabilities;
 
         assert_eq!(app.snapshot.agents.len(), 1);
         assert_eq!(
@@ -3275,6 +3532,7 @@ mcp locked:
             nvim_args: Vec::new(),
         })
         .unwrap();
+        app.focus = FocusPane::Capabilities;
 
         let skill_index = app
             .rows
@@ -3318,13 +3576,28 @@ mcp locked:
             other => panic!("expected agent overlay, got {other:?}"),
         }
 
-        // `Esc` returns to matrix, `E` returns EditSkill for the focused skill row.
+        // `Esc` returns to normal mode, `e` (when focused in Capabilities) returns EditSkill.
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.mode, Mode::Normal);
-        let action = app.handle_key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
         assert!(matches!(
             action,
             Some(EditAction::Skill { ref name, .. }) if name == "tx-artifacts"
         ));
+
+        // `h` returns focus to Agents sidebar and switches preview + `e` to the agent.
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Agents);
+        assert_eq!(app.preview_target, PreviewTarget::Agent);
+        let agent_action = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(matches!(
+            agent_action,
+            Some(EditAction::Agent { ref name, .. }) if name == "developer"
+        ));
+
+        // `l` returns focus to Capabilities and switches preview back to focused row.
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.focus, FocusPane::Capabilities);
+        assert_eq!(app.preview_target, PreviewTarget::Row);
     }
 }

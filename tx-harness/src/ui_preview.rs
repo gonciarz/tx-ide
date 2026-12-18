@@ -261,7 +261,7 @@ impl NvimBridge {
             fs::create_dir_all(&preview_dir).map_err(|error| error.to_string())?;
             let socket = preview_dir.join("nvim.sock");
             let mut command = Command::new("tmux");
-            command.args(["split-window", "-h", "-d", "-p", "48", "--", "nvim", "--listen"]);
+            command.args(["split-window", "-h", "-d", "-l", "48%", "--", "nvim", "--listen"]);
             command.arg(&socket);
             command.arg("-R");
             for arg in nvim_args {

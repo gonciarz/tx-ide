@@ -11,6 +11,19 @@ connects over a shared compressed SSH ControlMaster and renders each opened remo
 normal local `tx` tmux session (`remote--<host>--<agent>`, labeled `<host>:<agent>` with its
 separate `remote:<host>` tag).
 
+## Host requirements: raise sshd `MaxSessions`
+
+All traffic to a host shares one SSH ControlMaster connection (socket under `/tmp/tx-<uid>/`). Each
+open remote pane holds one SSH session on it for as long as the pane stays open, and every
+`tx remote` RPC takes one more briefly. sshd allows only `MaxSessions` sessions per connection
+(default 10); past that, opening a pane fails with `channel N: open failed: administratively
+prohibited`. On every remote host serving more than a handful of open panes, raise it in
+`/etc/ssh/sshd_config` (or a drop-in under `/etc/ssh/sshd_config.d/`) and reload sshd:
+
+```
+MaxSessions 64
+```
+
 ## Discover hosts and running remote agents
 
 ```bash

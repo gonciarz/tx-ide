@@ -115,7 +115,6 @@ impl Verb for RemoteSyncVerb {
             }
         };
         let directory = cache_directory(core);
-        let run_directory = &core.config().directories.run;
         let mut had_error = false;
         for (host_name, host) in &core.config().remotes {
             if filter_host.is_some_and(|only| only != host_name) {
@@ -125,7 +124,7 @@ impl Verb for RemoteSyncVerb {
                 remove_host_cache(&directory, host_name);
                 continue;
             }
-            match ssh::list_full_agents(run_directory, host_name, host) {
+            match ssh::list_full_agents(host_name, host) {
                 Ok(records) => {
                     let remote_tag = host.effective_tag(host_name);
                     let agents = records
@@ -148,7 +147,7 @@ impl Verb for RemoteSyncVerb {
                         let _ = writeln!(io.stderr, "tx _remote-sync: {host_name}: {error}");
                     }
                     // Best-effort: hosts without the timeline plugin keep working for agent sync.
-                    if let Ok(timeline) = ssh::fetch_timeline_json(run_directory, host_name, host, 14) {
+                    if let Ok(timeline) = ssh::fetch_timeline_json(host_name, host, 14) {
                         let _ = write_host_timeline_cache(&directory, host_name, &timeline);
                     }
                 }
@@ -189,10 +188,9 @@ fn list_hosts(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
         );
         return Ok(0);
     }
-    let run_directory = &core.config().directories.run;
     for (host_name, host) in remotes {
         let enabled = if host.enabled { "enabled" } else { "disabled" };
-        let connection = if ssh::is_connected(run_directory, host_name, host) {
+        let connection = if ssh::is_connected(host_name, host) {
             "connected"
         } else {
             "idle"
@@ -223,7 +221,7 @@ fn set_host_enabled(
     config_edit::write_remote_enabled(&config_path, host_name, new_enabled)
         .map_err(VerbError::Failed)?;
     if !new_enabled {
-        let _ = ssh::disconnect(&core.config().directories.run, host_name, host);
+        let _ = ssh::disconnect(host_name, host);
         remove_host_cache(&cache_directory(core), host_name);
     }
     let label = if new_enabled { "enabled" } else { "disabled" };
@@ -271,12 +269,11 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
             .collect(),
     };
 
-    let run_directory = &core.config().directories.run;
     let mut json_rows = Vec::new();
     let mut had_error = false;
     for (host_name, host) in targets {
         let remote_tag = host.effective_tag(host_name);
-        match ssh::list_agents(run_directory, host_name, host, ended) {
+        match ssh::list_agents(host_name, host, ended) {
             Ok(agents) => {
                 for agent in agents {
                     let mut tags = vec![remote_tag.clone()];
@@ -381,7 +378,7 @@ fn open_remote_agent(
     let session = proxy_session_name(host_name, agent);
     if !ui.has_session(&session) {
         // Validate the remote agent is live before creating a local proxy session.
-        ssh::where_agent(&core.config().directories.run, host_name, &host, agent)
+        ssh::where_agent(host_name, &host, agent)
             .map_err(|error| VerbError::Failed(error.to_string()))?;
         let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
         let remote_tag = host.effective_tag(host_name);
@@ -450,7 +447,7 @@ fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     for argument in rest {
         forwarded.push(argument.as_str());
     }
-    let output = ssh::run_tx(&core.config().directories.run, host_name, &host, &forwarded)
+    let output = ssh::run_tx(host_name, &host, &forwarded)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
@@ -474,7 +471,7 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     for argument in rest {
         forwarded.push(argument.as_str());
     }
-    let output = ssh::run_tx(&core.config().directories.run, host_name, &host, &forwarded)
+    let output = ssh::run_tx(host_name, &host, &forwarded)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
@@ -493,7 +490,7 @@ fn forward_single_target(
     };
     let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let output = ssh::run_tx(&core.config().directories.run, host_name, &host, &[verb, agent])
+    let output = ssh::run_tx(host_name, &host, &[verb, agent])
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
@@ -506,7 +503,7 @@ fn disconnect_host(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Resul
         return Ok(2);
     };
     let host = resolve_host(core, host_name)?;
-    let closed = ssh::disconnect(&core.config().directories.run, host_name, host)
+    let closed = ssh::disconnect(host_name, host)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     if closed {
         let _ = writeln!(io.stdout, "{host_name}: disconnected");

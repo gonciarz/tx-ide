@@ -28,8 +28,8 @@ commands:
       scaffold a starter agents/<name>.md (or clone an existing visible agent)
   ui [--writable DIR] [--tools-cmd CMD] [--nvim] [--nvim-server SOCK] [--nvim-arg ARG]...
      [--root DIR]... [--project DIR]
-      open the interactive capability matrix; with --nvim (inside tmux) or --nvim-server,
-      syncs a live side-by-side Neovim preview pane with the focused row or agent
+      open the interactive single-agent workspace (agents sidebar + capabilities panel);
+      with --nvim (inside tmux) or --nvim-server, syncs a live side-by-side Neovim preview pane
   check [NAME]... [--root DIR]... [--project DIR]
       validate agents, roles, skills and mcp.json; path:line per problem, exit 1 on errors
   import <source>... [--into DIR] [--only KIND:NAME[,KIND:NAME]...] [--once] [--force] [--dry-run]
@@ -732,7 +732,14 @@ fn execute(
             }
             #[cfg(not(feature = "ui"))]
             {
-                let _ = (harness, writable_root, tools_command, nvim_pane, nvim_server, nvim_args);
+                let _ = (
+                    harness,
+                    writable_root,
+                    tools_command,
+                    nvim_pane,
+                    nvim_server,
+                    nvim_args,
+                );
                 Err(HarnessError::new(
                     Path::new(""),
                     None,

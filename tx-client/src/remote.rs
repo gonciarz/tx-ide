@@ -7,7 +7,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,11 @@ pub const REMOTE_SYNC_VERB: &str = "_remote-sync";
 const REMOTES_CACHE_DIR: &str = "remotes";
 const REFRESH_STAMP_FILE: &str = ".refresh";
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Tracks the last background `tx _remote-sync` child spawned by this process so long-lived
+/// resident views (`tx-home`, `tx-graph`, `tx-timeline`) always reap finished children instead of
+/// accumulating zombies across refresh ticks.
+static ACTIVE_REFRESH: Mutex<Option<Child>> = Mutex::new(None);
 
 /// One cached remote agent mirrored from a remote host's `tx` store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -234,9 +240,19 @@ pub fn cached_timelines(core: &TxCore) -> Vec<(String, String, serde_json::Value
 }
 
 /// Triggers an asynchronous background refresh (`tx _remote-sync`) at most once every
-/// [`REFRESH_MIN_INTERVAL`]. Never blocks the caller; no-op when `remote` is disabled or no
-/// hosts are enabled.
+/// [`REFRESH_MIN_INTERVAL`]. Never blocks the caller, reaps any previously finished refresh child,
+/// skips spawning while a prior refresh is still running, and is a no-op when `remote` is disabled
+/// or no hosts are enabled.
 pub fn trigger_refresh(core: &TxCore) {
+    let mut active_refresh = ACTIVE_REFRESH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(child) = active_refresh.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(_)) | Err(_) => *active_refresh = None,
+        }
+    }
     if !available(core) || core.verb(REMOTE_SYNC_VERB).is_none() {
         return;
     }
@@ -252,13 +268,16 @@ pub fn trigger_refresh(core: &TxCore) {
     }
     let _ = std::fs::create_dir_all(&directory);
     let _ = std::fs::write(&stamp, b"");
-    let _ = Command::new(tx_core::sdk::tx_bin())
+    if let Ok(child) = Command::new(tx_core::sdk::tx_bin())
         .args(core.config().cli_arguments())
         .arg(REMOTE_SYNC_VERB)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        *active_refresh = Some(child);
+    }
 }
 
 /// Ensures the local tmux proxy session for `<host>:<agent>` exists, returning its local tmux

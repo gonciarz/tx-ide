@@ -187,20 +187,20 @@ backup of the file (`config.yaml.bak.<seconds>`, comments and all). A value the 
 wrote that is no longer the default stays, and `--minimize` lists each with today's default:
 delete the line to follow tx, or keep it if it is your choice. One marked `breaks tx create`, as
 the old `agent.roles: [COMMON, DEVELOPER]` is, names a role that no longer exists: delete that
-line. tx now ships tmux's own keys (prefix
-`C-b`); the first `tx update` of an older install keeps its prefix, `C-a`, in
-`~/.config/tx-ide/tmux.conf`, yours to edit or delete, unless that file is already there, and
-says which of the two it did (when your own file sets no prefix, or it can't write the file, it
-prints the three lines for you to add). The
-splits (`|`/`-`) and `hjkl` resize keys tx shipped before are in this repository's
-`config/tx-ide/tmux.conf`: copy the ones you want into that file.
+line.
+
+The IDE now defaults to `Ctrl+a`. If an earlier update added a prefix block to
+`~/.config/tx-ide/tmux.conf`, you can remove that block and any matching `|` and `-` splits.
+Keep your other overrides. For the old `Ctrl+b` prefix, see
+[Your own tmux.conf](docs-site/guide/src/tmux-and-views.md#your-own-tmuxconf).
 
 When developing locally, `tx update --bundles plugins --binaries target/debug --link` symlinks
 shipped plugins directly to your checkout and debug build.
 
 ## First steps
 
-The prefix is tmux's own, `C-b`, unless your `~/.config/tx-ide/tmux.conf` sets another.
+Press `Ctrl+a` and release it before the next key. Your `~/.config/tx-ide/tmux.conf` can set
+a different prefix.
 
 ```sh
 tx ui attach
@@ -225,14 +225,14 @@ lands on the home screen and warms `tx-assistant` in the background.
 
 ## Keys
 
-The prefix is tmux's own (`C-b` unless your `~/.config/tx-ide/tmux.conf` sets another). Every key
-in this table except the last belongs to a plugin, is a setting of it (`tx config` lists them) and
-disappears if that plugin is disabled. tmux's own keys (splits, layouts, copy mode) are tmux's
-defaults; see [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop a key or
-add your own.
+The default prefix is `Ctrl+a`. Press it twice to send it to the program or nested tmux session.
+Press it once and then plain `a` for artifacts. The stock `%` and `"` splits remain available.
+See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop a key or add your own.
 
 | keys | does |
 |---|---|
+| `prefix+\|` | split side by side in the current pane’s directory (`ide`) |
+| `prefix+-` | split top and bottom in the current pane’s directory (`ide`) |
 | `prefix+m` | the home in a popup (`home`) |
 | `prefix+t` | the session picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
 | `prefix+n` | new-agent form (`spawn`) |
@@ -310,11 +310,9 @@ owning plugin's `harness/` subtree, and publish to `<data>/harness/`. Your own o
 tx's defaults come with the binary and the installed plugins; yours live in `~/.config/tx-ide`,
 where tx never writes on its own. What you put there is laid over the defaults, so it survives
 every update, and a default tx changes later still reaches you for every key you left alone. tx
-writes there only when you run one of these: `tx switch` (prefix+P) and a settings panel such as
-the timeline's `C`, which each set one key of `config.yaml`; `tx config --minimize`;
-`tx layout save`; `tx tune apply`; `install --link-dotfiles`; and, once, the `tx update` of an
-install older than the split, which keeps the `C-a` prefix in `tmux.conf`
-([Files and directories](docs-site/guide/src/files.md#what-lives-where) has the whole list).
+writes there when you change settings, save a layout, apply a tune, link dotfiles or run an
+update that moves older definitions or roles into the harness. See
+[Files and directories](docs-site/guide/src/files.md#what-lives-where) for the full list.
 
 | file | what it changes |
 |---|---|

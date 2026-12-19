@@ -714,13 +714,7 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
     stand_ins(home.path());
     for output in [dry_run(home.path(), &[]), real_run(home.path())] {
         let closing = closing_text(&output);
-        for absent in [
-            "tx-old",
-            "old install",
-            "older install",
-            "C-a",
-            "This upgrade",
-        ] {
+        for absent in ["tx-old", "old install", "older install", "This upgrade"] {
             assert!(!closing.contains(absent), "{absent}:\n{closing}");
         }
         assert!(
@@ -745,11 +739,10 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
     assert!(!closing.contains("This upgrade"), "{closing}");
 }
 
-/// The upgrade of an install from before the config split: the closing text says that the run
-/// kept the C-a prefix, and where, and names `tx config --minimize` with the count `tx update`
-/// gave.
+/// An older install gets the IDE defaults without a personal override. The closing
+/// text still names the values that `tx config --minimize` can drop.
 #[test]
-fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
+fn an_upgrade_reports_the_default_prefix_and_minimize() {
     if !tools() {
         return;
     }
@@ -766,14 +759,9 @@ fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
 
     let output = real_run(home.path());
     let closing = closing_text(&output);
-    let file = config.join("tmux.conf").display().to_string();
+    assert!(!config.join("tmux.conf").exists());
     assert!(closing.contains("\nThis upgrade:\n"), "{closing}");
-    assert!(
-        closing.contains(&format!(
-            "This run kept your C-a prefix in\n    {file}, which it wrote"
-        )),
-        "{closing}"
-    );
+    assert!(closing.contains("The IDE defaults to C-a"), "{closing}");
     assert!(
         closing.contains(&format!(
             "1 of the values in {} only repeat tx's\n",
@@ -781,29 +769,10 @@ fn after_an_upgrade_the_closing_text_names_the_kept_prefix_and_minimize() {
         )) && closing.contains("run `tx config --minimize` to"),
         "{closing}"
     );
-    assert!(
-        closing.contains("this upgrade, once: the tmux.conf that keeps your C-a prefix."),
-        "{closing}"
-    );
-    assert!(
-        std::fs::read_to_string(&file)
-            .unwrap()
-            .contains("set -g prefix C-a")
-    );
-
-    // The next run has nothing to keep; the values are still there to drop.
-    let output = real_run(home.path());
-    let closing = closing_text(&output);
-    assert!(!closing.contains("C-a"), "{closing}");
-    assert!(
-        closing.contains("run `tx config --minimize` to"),
-        "{closing}"
-    );
 }
 
-/// An upgrade that did not keep the prefix says so: the user's own `tmux.conf` sets none.
 #[test]
-fn after_an_upgrade_that_left_the_users_tmux_conf_the_closing_text_says_the_prefix_changed() {
+fn an_upgrade_leaves_the_users_tmux_conf_alone() {
     if !tools() {
         return;
     }
@@ -816,15 +785,7 @@ fn after_an_upgrade_that_left_the_users_tmux_conf_the_closing_text_says_the_pref
 
     let output = real_run(home.path());
     let closing = closing_text(&output);
-    assert!(
-        closing.contains(&format!("Your own {}\n", file.display()))
-            && closing.contains("sets no prefix, so the IDE's prefix is now C-b"),
-        "{closing}"
-    );
-    assert!(!closing.contains("--minimize` to"), "{closing}");
-    assert!(
-        output.contains("        set -g prefix C-a\n"),
-        "the lines to add:\n{output}"
-    );
+    assert!(closing.contains("The IDE defaults to C-a"), "{closing}");
+    assert!(!closing.contains("This upgrade"), "{closing}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "set -g mouse on\n");
 }

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
+# keys: send_prefix split_right split_below
 # keys: pane_left pane_down pane_up pane_right
 # root-keys: pane_left pane_down pane_up pane_right scroll_up scroll_down
 # root-keys: window_next window_previous select_pane
-# unset: @tx-attach-to-session @tx-screens @tx-screen-title-mark
+# unset: @tx-attach-to-session @tx-screens @tx-screen-title-mark prefix
 # unhook: client-dark-theme client-light-theme client-attached client-detached
-# tx key plugin `ide`: the IDE's root-table keys and global look. Run by `run-shell` from the
+# tx key plugin `ide`: prefix passthrough, pane splits and navigation. Run by `run-shell` from the
 # server's tmux.conf, which `tx update` writes (first, before the other plugins' fragments).
 #
 # Which key runs what is the plugin's `keys` setting (`tx config`); `tx update` writes each into
 # the option @tx-key-ide-<action> before this runs, and an empty option binds nothing. Defaults:
+#   prefix C-a      send the active prefix to the pane
+#   prefix | / -    split right / below in the pane's working directory
 #   C-h/j/k/l       seamless nav: nvim splits <-> panes <-> nested sessions (bin/tmux-nav)
 #   C-u / C-d       PageUp / PageDown in agent panes (Claude Code / Codex)
 #   C-Tab / C-S-Tab next / previous window
@@ -20,9 +23,8 @@
 #
 # The status bar, status-right included, is conf/tmux.conf's.
 #
-# It binds nothing in the prefix table except nav's prefix escapes (a nav key after the prefix),
-# which are part of the nav keys. Composes a tmux.conf fragment and source-file's it, so tmux's
-# own parser handles multi-command binds correctly (shell-quoted `;` confuses tmux when
+# Composes a tmux.conf fragment and source-file's it, so tmux's own parser handles
+# multi-command binds correctly (shell-quoted `;` confuses tmux when
 # `bind-key` is invoked directly). The user's own <config>/tmux.conf is sourced after every
 # fragment, so anything it re-binds wins.
 set -u
@@ -50,6 +52,17 @@ set-hook -g client-dark-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply da
 set-hook -g client-light-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply light >/dev/null 2>&1 || true\""
 EOF2
 fi
+
+# --- Prefix passthrough and pane splits ---
+while IFS=':' read -r action note command; do
+  key=$(tmux show-option -gqv "@tx-key-ide-$action")
+  [ -n "$key" ] || continue
+  printf "bind -N '%s' '%s' %s\n" "$note" "$key" "$command" >>"$CONF"
+done <<'PREFIX'
+send_prefix:Send the prefix to the program:send-prefix
+split_right:Split side by side:split-window -h -c "#{pane_current_path}"
+split_below:Split top and bottom:split-window -v -c "#{pane_current_path}"
+PREFIX
 
 # --- Agent scrolling ---
 # Agent scroll: inside an agent (Claude Code / Codex) pane, the scroll keys (C-u/C-d) scroll the

@@ -182,7 +182,7 @@ fn prefix_m_opens_the_home_popup_and_q_closes_it() {
     floor(&cli);
     assert!(cli.wait_for(5, || home_shown(&cli)), "{}", screen(&cli));
     let popup_shown = || screen(&cli).contains("q close");
-    press(&cli, &["C-b", "m"]);
+    press(&cli, &["C-a", "m"]);
     assert!(cli.wait_for(5, popup_shown), "no popup:\n{}", screen(&cli));
     press(&cli, &["q"]);
     assert!(

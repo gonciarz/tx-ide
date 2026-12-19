@@ -47,9 +47,9 @@ fragments it finds under `<data>/keys`. In order, that file:
    server's environment (what a plugin program started from a key or a pane runs `tx` with), and
    sets one `@tx-key-<plugin>-<action>` option per entry of every fragment's plugin's key table
    (see [Keys](#keys));
-2. sources `conf/tmux.conf` and the theme: options only (mouse, vi copy mode, status line,
-   history, clipboard, indexing); no key of tmux's own is changed;
-3. runs `keys/ide.tmux` (pane navigation, paging, window cycling, pane selection) and then every
+2. sources `conf/tmux.conf` and the theme for the prefix, mouse, vi copy mode, status line,
+   history, clipboard and indexing;
+3. runs `keys/ide.tmux` (prefix passthrough, splits, navigation, paging and window cycling) and every
    other `keys/<id>.tmux`, by name; each binds the keys its options hold;
 4. sources your own `<config>/tmux.conf` (`~/.config/tx-ide/tmux.conf`) if it exists
    (`source-file -q`).
@@ -169,23 +169,20 @@ tmux silently drops a popup asked for while another is up.
 
 ## Keys
 
-tx ships tmux's own keys unchanged: the prefix is `C-b`, and splits, layouts, copy mode and the
-rest are tmux's defaults. On top of them each plugin binds the keys of its functions, and
-disabling the plugin removes them. An install older than this had tx's own prefix, `C-a`: its
-first `tx update` (update step 3) keeps it in `<config>/tmux.conf`, unless that file is already
-there, until you delete it. The step knows such an install by what its IDE left under `<data>`
-(`keys/.installed`, or the server config it composed, `tmux.conf`), so a `<config>` synced to a
-machine where no IDE ran gets nothing. Its line in what `tx update` prints names the file and
-says which of these happened: it wrote the file, no older IDE ran here, or the file is your own
-and was left as it is. When your own file sets no prefix, or the file can't be written (a
-read-only `<config>`), the step prints the three lines for you to add yourself and is done. Only
-the prefix is kept, since a key bound there would beat a plugin's binding of the same key; the
-splits and resize keys
-tx shipped before are in the repository's `config/tx-ide/tmux.conf`. These are the defaults
-(`plugin` · `keys.<action>`):
+The IDE prefix is `C-a` (Ctrl+a). Release Ctrl before pressing the next key. For example,
+`Ctrl+a` then `a` opens artifacts. Press `Ctrl+a` twice to send the prefix to the program in
+the pane. In a nested session, follow that with `d` to detach the inner client.
+
+Both new splits start in the active pane's working directory. The stock `%` and `"` splits
+still work. The `-` split takes the place of tmux's `delete-buffer`. Set `split_below` to
+`null` to restore it. The optional `h/j/k/l` resize bindings in `config/tx-ide/tmux.conf`
+replace `l` for last-window only if you install them.
 
 | keys | does | setting |
 |---|---|---|
+| prefix+C-a | send the active prefix to the pane | `ide` · `send_prefix` |
+| prefix+\| | split side by side, opening a pane on the right | `ide` · `split_right` |
+| prefix+- | split top and bottom, opening a pane below | `ide` · `split_below` |
 | prefix+m | the home screen in a popup | `home` · `open` |
 | prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
 | prefix+n | new agent: the form, then the agent | `spawn` · `new_agent` |
@@ -210,11 +207,12 @@ tx shipped before are in the repository's `config/tx-ide/tmux.conf`. These are t
 | M-1 … M-9 | select pane 1-9 | `ide` · `select_pane` (`M-`: modifiers only, the digit is added) |
 
 Several of these replace what tmux binds there by default (`/` describe a key, `f` find window,
-`m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys);
-the `ide` keys work without the prefix, so a shell or agent in a pane never receives them.
+`m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys).
+The last four rows work without the prefix, so a shell or agent in a pane never receives them.
 `tx config` lists every key with its current value (`tx config --defaults` with a comment on each),
-and prefix+? shows the prefix keys as they are bound; the home screen's `?` lists them as they
-were when the home started.
+and prefix+? shows the live bindings. In that popup, look for `-` in the base layer, press Tab
+for `|` in the Shift layer and Tab again for `C-a` in the Control layer. The home screen's `?`
+lists the keys as they were when the home started.
 
 ### Moving or dropping a key
 
@@ -242,18 +240,18 @@ old key at once, and what tmux itself binds on that key comes back with it: no r
 
 ### Your own tmux.conf
 
-Everything else is tmux's own language in `~/.config/tx-ide/tmux.conf` (`<config>/tmux.conf`). tx
-never writes it on its own: only the update step above does, once, to keep an older install's
-`C-a` when you have no such file, and `install --link-dotfiles`, which links it to the
-repository's. The composed config sources it last, so anything it sets or binds wins over what
-tx ships, including a tx key:
+The IDE sources `~/.config/tx-ide/tmux.conf` last, so your settings and bindings win.
+`tx update` leaves this file alone. If a past update wrote a `C-a` block there, you can
+remove the block and any duplicate split bindings. `install --link-dotfiles` links this file
+to the repository's `config/tx-ide/tmux.conf`.
+
+To use tmux's original prefix and send it by pressing it twice, put these lines in your file
+and run `tx update`.
 
 ```tmux
-set -g prefix C-a                 # your prefix
-unbind C-b
-bind C-a send-prefix
-bind | split-window -h -c "#{pane_current_path}"
-bind t display-message "mine"     # takes prefix+t from the picker
+set -g prefix C-b
+unbind C-a
+bind C-b send-prefix
 ```
 
 Keys tx re-sends (the prefix before a nav key, the artifacts key into a nested session) use

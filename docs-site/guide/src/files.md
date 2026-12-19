@@ -58,8 +58,7 @@ It writes there only when you run one of these:
 - `tx layout save <name>` writes `layouts/<name>.yaml`;
 - `tx tune apply` writes a changed agent definition to `harness/agents/<name>.md`;
 - `tx update`, once, on an install older than the update step: step 1 moves `definitions/` to
-  `harness/`, and step 3 writes `tmux.conf` with the `C-a` prefix, when an older IDE ran on
-  the machine and you have no such file;
+  `harness/`, and step 4 moves `roles/` to `harness/roles/`;
 - `install --link-dotfiles` links `tmux.conf` to the repository's own.
 
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may

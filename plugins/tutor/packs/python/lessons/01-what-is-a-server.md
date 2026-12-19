@@ -22,13 +22,14 @@ You are inside a tx **view** called `tutor-python`: a tmux session with four pan
 How keys are written in these lessons:
 
 - `C-l` means hold **Ctrl** and press `l` — one chord, **no prefix** first.
-- `prefix+t` means press your tmux **prefix** (tmux's own `C-b` unless your
-  `~/.config/tx-ide/tmux.conf` sets another; the cheat sheet shows yours), release it, then
-  press `t`.
+- `prefix+t` means press your tmux **prefix** (Ctrl+a by default), release it, then press
+  `t`. The cheat sheet shows your prefix if you changed it in `~/.config/tx-ide/tmux.conf`.
 - These are tx-ide's default keys. Each is a setting you can move (`tx config` lists them all);
   if you moved one, use yours wherever a lesson names the default.
-- Careful: if your tmux config binds `prefix` + `h/j/k/l` to resize panes (a common setup),
-  pressing the prefix before `C-h/j/k/l` resizes instead of moving. Just use Ctrl alone.
+- `prefix+|` splits side by side and `prefix+-` splits top and bottom. Both open a shell
+  in the current pane's directory. Keep the four tutorial panes in place for these lessons.
+- Use `C-h/j/k/l` alone to move. The prefix followed by one of those Ctrl chords sends
+  that chord to the program in the pane.
 
 - `C-l` moves right, `C-h` moves left, `C-j` / `C-k` move down / up (try `C-j` to reach the
   cheat sheet). The same keys

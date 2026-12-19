@@ -5,9 +5,12 @@ tier: ide
 needs: [tmux]
 settings:
   default_view: home             # the view `tx ui attach` lands on without a name
-  # The IDE's root-table keys: they work without the prefix, so a shell or an agent in a pane
-  # never receives them. `null` gives one back.
   keys:
+    # After the prefix (C-a). Set an action to null to release its key.
+    send_prefix: C-a             # send the active prefix to the program or nested tmux client
+    split_right: "|"             # split side by side in the pane's working directory
+    split_below: "-"             # split top and bottom in the pane's working directory
+    # Without the prefix. Set an action to null to pass its key to the program.
     pane_left: C-h               # the pane (or nvim split) to the left; the prefix, then C-h, sends C-h itself
     pane_down: C-j               # the pane below; the prefix, then C-j, sends C-j itself
     pane_up: C-k                 # the pane above; the prefix, then C-k, sends C-k itself

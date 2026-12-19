@@ -33,6 +33,10 @@ pub enum UiError {
     Spawn(std::io::Error),
     #[error("no terminal client to switch")]
     NoClient,
+    #[error("invalid popup dimension: {0}")]
+    InvalidDimension(String),
+    #[error("terminal too small for a popup")]
+    PopupTooSmall,
 }
 
 impl UiError {
@@ -82,6 +86,14 @@ fn non_empty(value: &str) -> Option<String> {
 
 /// Inner session name → every pane surfacing it, in first-seen order.
 pub type AttachmentMap = Vec<(String, Vec<Location>)>;
+
+/// Usable window on one terminal client.
+pub struct PopupArea {
+    pub columns: usize,
+    pub rows: usize,
+    status: usize,
+    client_pid: u32,
+}
 
 impl Ui {
     /// Bound to the core's server. Like core's own tmux calls, its calls are made without the
@@ -606,7 +618,55 @@ impl Ui {
             .map_err(|error| error.to_string())
     }
 
-    /// Opens a `width`×`height` popup on `client` running `command`; returns when it closes.
+    /// The window visible on this client, excluding its status rows. A shared window can
+    /// be larger than the client. `display-message -c` can expand another client's formats.
+    pub fn popup_area(&self, client: &str) -> Option<PopupArea> {
+        let (_, clients) = self.quiet(&[
+            "list-clients", "-F",
+            "#{client_name}\t#{client_width}\t#{client_height}\t#{window_width}\t#{window_height}\t#{status}\t#{client_pid}",
+        ]);
+        clients.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            (fields.next()? == client).then_some(())?;
+            let columns: usize = fields.next()?.parse().ok()?;
+            let rows: usize = fields.next()?.parse().ok()?;
+            let width = fields.next()?.parse().ok()?;
+            let height = fields.next()?.parse().ok()?;
+            let status = match fields.next()? {
+                "off" => 0,
+                "on" => 1,
+                count => count.parse().ok()?,
+            };
+            Some(PopupArea {
+                columns: columns.min(width),
+                rows: rows.saturating_sub(status).min(height),
+                status,
+                client_pid: fields.next()?.parse().ok()?,
+            })
+        })
+    }
+
+    /// Fit a bordered popup to the firing client before asking tmux to display it.
+    /// `options` ends with the shell command and may include -EE, a title or a target pane.
+    pub fn popup(
+        &self,
+        client: &str,
+        width: &str,
+        height: &str,
+        y: &str,
+        options: &[&str],
+    ) -> Result<(), UiError> {
+        let area = self.popup_area(client).ok_or(UiError::NoClient)?;
+        let popup = popup_args(area, client, width, height, y, options)?;
+        let result = self.run(&popup.args());
+        // A failed display-popup skips any following tmux commands in the same list.
+        if let Some(cleanup) = popup.cleanup() {
+            self.run(&cleanup)?;
+        }
+        result.map(drop)
+    }
+
+    /// A centred popup with the shared theme's title.
     pub fn display_popup(
         &self,
         client: &str,
@@ -615,42 +675,99 @@ impl Ui {
         title: &str,
         command: &str,
     ) -> Result<(), UiError> {
-        let args = popup_args(client, width, height, title, command);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run(&args).map(drop)
+        self.popup(
+            client,
+            width,
+            height,
+            "C",
+            &["-E", "-T", &crate::theme::popup_title(title), command],
+        )
     }
 }
 
-/// The argv of a `width`×`height` popup centred on `client`. Its border and colours are the
-/// server's popup options, which the theme sets.
-pub fn popup_args(
+/// Percentages are relative to the usable window. A border needs at least one cell inside.
+fn dimension(request: &str, available: usize) -> Result<usize, UiError> {
+    if available < 3 {
+        return Err(UiError::PopupTooSmall);
+    }
+    let percent = request.strip_suffix('%');
+    let value = percent
+        .unwrap_or(request)
+        .parse::<usize>()
+        .map_err(|_| UiError::InvalidDimension(request.to_owned()))?;
+    let size = if percent.is_some() {
+        available * value.min(100) / 100
+    } else {
+        value
+    };
+    Ok(size.clamp(3, available))
+}
+
+pub(crate) struct PopupCommand {
+    words: Vec<String>,
+    hook: Option<String>,
+}
+
+impl PopupCommand {
+    pub fn args(&self) -> Vec<&str> {
+        self.words.iter().map(String::as_str).collect()
+    }
+
+    pub fn cleanup(&self) -> Option<[&str; 3]> {
+        self.hook.as_deref().map(|name| ["set-hook", "-gu", name])
+    }
+}
+
+pub(crate) fn popup_args(
+    area: PopupArea,
     client: &str,
     width: &str,
     height: &str,
-    title: &str,
-    command: &str,
-) -> Vec<String> {
-    let title = crate::theme::popup_title(title);
-    [
-        "display-popup",
-        "-c",
-        client,
-        "-E",
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-w",
-        width,
-        "-h",
-        height,
-        "-T",
-        &title,
-        command,
-    ]
-    .iter()
-    .map(|word| (*word).to_owned())
-    .collect()
+    y: &str,
+    options: &[&str],
+) -> Result<PopupCommand, UiError> {
+    let width = dimension(width, area.columns)?;
+    let height = dimension(height, area.rows)?;
+    // Numeric -y is the popup's bottom edge. A value smaller than its height pins it to the top.
+    let bottom = match y {
+        "C" => (area.rows + height) / 2,
+        _ => dimension(y, area.rows)?.max(height),
+    };
+    let mut words = Vec::new();
+    // tmux resizes an open popup against the entire terminal and has no in-place resize
+    // command. Dismiss only this client's popup if its bottom would overlap the status bar.
+    let hook = (area.status > 0).then(|| {
+        let name = format!("client-resized[{}]", std::process::id());
+        let pid = area.client_pid;
+        let minimum = bottom + area.status;
+        // A nested attach can be tmux's current client during the outer resize.
+        // Look up the original client in the client loop and target it explicitly.
+        let condition = "#{L:#{?#{==:#{client_pid},PID},#{<:#{client_height},MINIMUM},}}"
+            .replace("PID", &pid.to_string())
+            .replace("MINIMUM", &minimum.to_string());
+        let command = format!(
+            r#"if-shell -F "{condition}" {{ display-popup -C -c {} }}"#,
+            shell_quote(client)
+        );
+        words.extend(["set-hook", "-g", &name, &command, ";"].map(str::to_owned));
+        name
+    });
+    words.extend(
+        [
+            "display-popup",
+            "-c",
+            client,
+            "-w",
+            &width.to_string(),
+            "-h",
+            &height.to_string(),
+            "-y",
+            &bottom.to_string(),
+        ]
+        .map(str::to_owned),
+    );
+    words.extend(options.iter().map(|word| (*word).to_owned()));
+    Ok(PopupCommand { words, hook })
 }
 
 /// The popup's attach command: this server's socket, `$TMUX` cleared, no fallback shell, so
@@ -819,9 +936,27 @@ mod tests {
 
     #[test]
     fn popups_are_centred_and_run_the_command_last() {
-        let args = popup_args("/dev/ttys1", "40", "10", " a ", "cmd");
-        assert_eq!(args[..4], ["display-popup", "-c", "/dev/ttys1", "-E"]);
-        assert_eq!(args.last().unwrap(), "cmd");
+        let area = PopupArea {
+            columns: 80,
+            rows: 19,
+            status: 1,
+            client_pid: 123,
+        };
+        let popup = popup_args(area, "/dev/ttys1", "40", "30", "C", &["-E", "cmd"]).unwrap();
+        let args = popup.args();
+        assert!(args.ends_with(&[
+            "display-popup",
+            "-c",
+            "/dev/ttys1",
+            "-w",
+            "40",
+            "-h",
+            "19",
+            "-y",
+            "19",
+            "-E",
+            "cmd"
+        ]));
     }
 
     fn ui() -> Ui {

@@ -147,8 +147,16 @@ fn draw(frame: &mut Frame, app: &App) {
         .clamp(3.0, 7.0);
     let column = |quarters: u16| (f32::from(quarters) * columns_per_unit / 4.0).round() as u16;
     let board_width = column(WIDTH_IN_QUARTERS);
-    let board_height = 5 * 3;
-    let content_height = 4 + board_height + 1 + 2 + CAPTION_HEIGHT;
+    // Keep all five rows and the selected shortcut visible on short terminals.
+    let controls_height = 2 + 1 + CAPTION_HEIGHT;
+    let key_height = if area.height >= controls_height + 5 * 3 {
+        3
+    } else {
+        1
+    };
+    let board_height = 5 * key_height;
+    let gap = u16::from(area.height >= controls_height + board_height + 4);
+    let content_height = controls_height + board_height + 4 * gap;
     let top = area.y + area.height.saturating_sub(content_height) / 2;
     let left = area.x + area.width.saturating_sub(board_width) / 2;
     let row = |y: u16, height: u16| {
@@ -161,8 +169,8 @@ fn draw(frame: &mut Frame, app: &App) {
         .intersection(area)
     };
 
-    draw_switches(frame, app, row(top, 1), row(top + 2, 1));
-    let board_top = top + 4;
+    draw_switches(frame, app, row(top, 1), row(top + 1 + gap, 1));
+    let board_top = top + 2 + 2 * gap;
     for cap in &app.caps {
         let x = left + column(cap.start);
         let width = column(cap.start + cap.width) - column(cap.start) - 1;
@@ -172,17 +180,17 @@ fn draw(frame: &mut Frame, app: &App) {
             cap,
             Rect {
                 x,
-                y: board_top + cap.row * 3,
+                y: board_top + cap.row * key_height,
                 width,
-                height: 3,
+                height: key_height,
             },
         );
     }
-    let legend_y = board_top + board_height + 1;
+    let legend_y = board_top + board_height + gap;
     frame.render_widget(legend(app), row(legend_y, 1));
     frame.render_widget(
         Paragraph::new(caption(app)),
-        row(legend_y + 2, CAPTION_HEIGHT),
+        row(legend_y + 1 + gap, CAPTION_HEIGHT),
     );
 }
 
@@ -274,14 +282,17 @@ fn draw_cap(frame: &mut Frame, app: &App, cap: &Cap, area: Rect) {
         return;
     }
     let buffer = frame.buffer_mut();
+    let middle = area.y + area.height / 2;
     for x in area.left()..area.right().min(screen.right()) {
-        buffer[(x, area.y)].set_symbol("▄").set_fg(palette(fill));
-        buffer[(x, area.y + 1)]
-            .set_symbol(" ")
-            .set_bg(palette(fill));
-        buffer[(x, area.y + 2)]
-            .set_symbol("▀")
-            .set_fg(palette(fill));
+        buffer[(x, middle)].set_symbol(" ").set_bg(palette(fill));
+        if area.height == 3 {
+            buffer[(x, middle - 1)]
+                .set_symbol("▄")
+                .set_fg(palette(fill));
+            buffer[(x, middle + 1)]
+                .set_symbol("▀")
+                .set_fg(palette(fill));
+        }
     }
     let symbol = key.as_ref().map_or(cap.symbol, |(_, symbol)| symbol);
     let symbol_x = area.x + area.width.saturating_sub(symbol.chars().count() as u16) / 2;
@@ -294,7 +305,7 @@ fn draw_cap(frame: &mut Frame, app: &App, cap: &Cap, area: Rect) {
         .fg(palette(symbol_color))
         .bg(palette(fill))
         .add_modifier(weight);
-    buffer.set_string(symbol_x, area.y + 1, symbol, symbol_style);
+    buffer.set_string(symbol_x, middle, symbol, symbol_style);
     // In the base mode a dot at the right says the shifted key is bound too.
     if app.mode != Mode::Base || area.width < 3 {
         return;
@@ -312,7 +323,7 @@ fn draw_cap(frame: &mut Frame, app: &App, cap: &Cap, area: Rect) {
     };
     buffer.set_string(
         area.right() - 1,
-        area.y + 1,
+        middle,
         "•",
         Style::new().fg(palette(dot)).bg(palette(fill)),
     );

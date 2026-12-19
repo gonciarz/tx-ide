@@ -164,25 +164,8 @@ fn open_popup(core: &TxCore, pane: &str, client: &str) -> Result<i32, VerbError>
     parts.push("ui".to_owned());
     parts.push(shell_quote(agent_id.as_str()));
     let command = parts.join(" ");
-    let title = tx_client::theme::popup_title("tune");
-    ui.run(&[
-        "display-popup",
-        "-c",
-        client,
-        "-E",
-        "-w",
-        POPUP_COLUMNS,
-        "-h",
-        POPUP_ROWS,
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-T",
-        &title,
-        &command,
-    ])
-    .map_err(|error| VerbError::Failed(error.to_string()))?;
+    ui.display_popup(client, POPUP_COLUMNS, POPUP_ROWS, "tune", &command)
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
     Ok(0)
 }
 

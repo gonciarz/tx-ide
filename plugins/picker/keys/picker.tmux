@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # keys: open
 # tx key plugin `picker`: opens the tx session picker in a popup. `tx pick` finds its client and
-# the pane it was opened from by asking tmux directly (`display-message -p`), so the bind plumbs
-# nothing through. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
+# the pane it was opened from by asking tmux directly (`display-message -p`), so only the popup launcher
+# needs the firing client. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
 # The picker's TAB roles panel runs in this popup's own terminal (fzf hands it over), since a
 # tmux popup cannot open inside another; its normal mode needs no tmux keys of its own.
 #
-# The popup is `-w 118`: wide enough for NAME + the 25-col LOCATION + STARTED/IDLE/ROLE + tag
+# The popup is 118 columns: wide enough for NAME + the 25-col LOCATION + STARTED/IDLE/ROLE + tag
 # chips without wrapping, with ~5 cols of extra NAME headroom. Keep it in lockstep with
 # `LOCATION_W` and `picker_namew` in tx-client's render.rs.
 #
@@ -29,7 +29,7 @@ CONF=$(mktemp -t tx-picker-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Find an agent or view" '$KEY' display-popup -E -w 118 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · pick ' "$TX pick"
+bind -N "Find an agent or view" '$KEY' run-shell -b "$TX ui _popup '#{client_name}' 118 30 1 pick pick >/dev/null 2>&1 || true"
 EOF2
 
 tmux source-file "$CONF"

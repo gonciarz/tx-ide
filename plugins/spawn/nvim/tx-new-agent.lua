@@ -104,6 +104,12 @@ function M.open()
     end
   end
 
+  -- The lists start at row 12 and need a border and a help line below them.
+  -- When even a single choice cannot fit, show the focused panel on its own.
+  local help_row = math.min(list_height + 14, vim.o.lines - 2)
+  local compact = help_row <= 14 or agent_width < 1
+  list_height = help_row - 14
+
   local panels = {
     { label = "Name", field = "name", row = 0, col = 0, width = width, height = 1, above = "Engine", below = "Tags" },
     {
@@ -186,7 +192,7 @@ function M.open()
   local help_buffer = vim.api.nvim_create_buf(false, true)
   local help_window = vim.api.nvim_open_win(help_buffer, false, {
     relative = "editor",
-    row = list_height + 14,
+    row = math.max(0, help_row),
     col = 0,
     width = width + 2,
     height = 1,
@@ -225,7 +231,7 @@ function M.open()
     if panel.counter then
       text = (" [%d] %s %s "):format(panel.number, panel.label, position(panel))
     end
-    return { title = { { text, group } }, title_pos = "center" }
+    return { title = { { text, group } }, title_pos = "center", hide = compact and not is_active }
   end
 
   -- A one-line picker: the picked option between arrows, centred; its position is in the title.
@@ -356,6 +362,11 @@ function M.open()
   end
 
   for number, panel in ipairs(panels) do
+    if compact then
+      panel.row, panel.col = 0, 0
+      panel.width = math.max(1, width)
+      panel.height = math.max(1, help_row - 2)
+    end
     panel.number = number
     panel.buffer = vim.api.nvim_create_buf(false, true)
     panel.window = vim.api.nvim_open_win(

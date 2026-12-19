@@ -243,6 +243,25 @@ fn prefix_shift_t_opens_the_resident_popup_and_q_detaches() {
         "the resident stays warm"
     );
 
+    // Reopen on a shorter terminal. The bottom row belongs to the outer tx status
+    // line, and the resident must fit inside both rows of the popup border.
+    for (option, value) in [("status", "on"), ("status-format[0]", "STATUS-VISIBLE")] {
+        assert!(
+            cli.tmux(&["set-option", "-t", "=home:", option, value])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        outer(&cli, &["resize-window", "-t", "=outer:", "-y", "16"])
+            .status
+            .success()
+    );
+    assert!(cli.wait_for(5, || cli.tmux_out(&[
+        "list-clients",
+        "-F",
+        "#{client_height}"
+    ]) == "16"));
     press(&["C-b", "T"]);
     assert!(
         settled(&["home", "tx-timeline"]),
@@ -253,6 +272,17 @@ fn prefix_shift_t_opens_the_resident_popup_and_q_detaches() {
         cli.tmux_out(&["list-panes", "-t", "=tx-timeline:", "-F", "#{pane_pid}"]),
         resident,
         "the second popup reuses the same resident"
+    );
+    assert!(
+        cli.wait_for(5, || {
+            let screen = outer(&cli, &["capture-pane", "-p", "-t", "=outer:"]);
+            let text = String::from_utf8_lossy(&screen.stdout);
+            text.contains("Timeline")
+                && text.lines().last() == Some("STATUS-VISIBLE")
+                && cli.tmux_out(&["list-panes", "-t", "=tx-timeline:", "-F", "#{pane_height}"])
+                    == "13"
+        }),
+        "the 16-row client must show the timeline and status line together"
     );
     press(&["q"]);
     assert!(settled(&["home"]), "{:?}", client_sessions(&cli));

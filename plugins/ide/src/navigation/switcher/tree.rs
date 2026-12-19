@@ -8,11 +8,11 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, List, ListState, Paragraph};
 use tx_client::palette::{ACCENT, ON_ACCENT, palette};
 
-use super::instances::{Instance, Session};
+use super::instances::{Instance, View};
 
 struct Row<'a> {
     instance: &'a Instance,
-    view: Option<&'a Session>,
+    view: Option<&'a View>,
     title: String,
 }
 
@@ -40,8 +40,9 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn target(&self) -> (&'a Instance, &'a Session) {
-        (self.instance, self.view.unwrap_or(&self.instance.landing))
+    fn target(&self) -> Option<(&'a Instance, &'a View)> {
+        let view = self.view.or_else(|| self.instance.landing())?;
+        Some((self.instance, view))
     }
 }
 
@@ -49,30 +50,39 @@ fn rows<'a>(instances: &'a [Instance], current: &str) -> Vec<Row<'a>> {
     let mut rows = Vec::new();
     let temporary = std::env::temp_dir();
     for (index, instance) in instances.iter().enumerate() {
-        let marker = if index == 0 { " (current)" } else { "" };
         let count = instance.views.len();
-        let noun = if count == 1 { "view" } else { "views" };
-        let label = instance.label();
-        let label = match std::path::Path::new(label).strip_prefix(&temporary) {
-            Ok(path) if temporary.as_os_str().len() > "$TMPDIR".len() => {
-                format!("$TMPDIR/{}", path.display())
+        if index != 0 {
+            let noun = if count == 1 { "view" } else { "views" };
+            let label = instance.label();
+            let label = match std::path::Path::new(label).strip_prefix(&temporary) {
+                Ok(path) if temporary.as_os_str().len() > "$TMPDIR".len() => {
+                    format!("$TMPDIR/{}", path.display())
+                }
+                _ => label.to_owned(),
+            };
+            let mut title = format!("{label}  {count} {noun}");
+            if let Some(view) = instance.landing() {
+                title.push_str(&format!("  → {}", view.name));
             }
-            _ => label.to_owned(),
-        };
-        let mut title = format!("{label}{marker}  {count} {noun}");
-        if index != 0 || count > 0 {
-            title.push_str(&format!("  → {}", instance.landing.name));
+            rows.push(Row {
+                instance,
+                view: None,
+                title,
+            });
+        } else if count == 0 {
+            rows.push(Row {
+                instance,
+                view: None,
+                title: "No local views".into(),
+            });
         }
-        rows.push(Row {
-            instance,
-            view: None,
-            title,
-        });
         for (number, view) in instance.views.iter().enumerate() {
-            let branch = if number + 1 == count {
-                "└─"
+            let branch = if index == 0 {
+                ""
+            } else if number + 1 == count {
+                "└─ "
             } else {
-                "├─"
+                "├─ "
             };
             let marker = if index == 0 && view.name == current {
                 "*"
@@ -84,7 +94,7 @@ fn rows<'a>(instances: &'a [Instance], current: &str) -> Vec<Row<'a>> {
                 instance,
                 view: Some(view),
                 title: format!(
-                    "{branch} {}{marker}  {}  {}w{attached}",
+                    "{branch}{}{marker}  {}  {}w{attached}",
                     view.name, view.kind, view.windows
                 ),
             });
@@ -111,9 +121,10 @@ fn find(rows: &[Row<'_>], selected: usize, query: &str, backwards: bool) -> Opti
 pub(super) fn choose<'a>(
     instances: &'a [Instance],
     current: &str,
-) -> io::Result<Option<(&'a Instance, &'a Session)>> {
+) -> io::Result<Option<(&'a Instance, &'a View)>> {
     let rows = rows(instances, current);
-    let mut expanded = HashSet::from([instances[0].server]);
+    let local_count = instances[0].views.len().max(1);
+    let mut expanded = HashSet::new();
     let mut selected = rows
         .iter()
         .position(|row| {
@@ -134,31 +145,35 @@ pub(super) fn choose<'a>(
             let visible: Vec<_> = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| row.view.is_none() || expanded.contains(&row.instance.server))
+                .filter(|(index, row)| {
+                    *index < local_count
+                        || row.view.is_none()
+                        || expanded.contains(&row.instance.server)
+                })
                 .map(|(index, _)| index)
                 .collect();
             let position = visible.iter().position(|index| *index == selected).unwrap();
-            state.select(Some(position));
+            // The section heading is neither a destination nor a numbered shortcut.
+            state.select(Some(position + usize::from(position >= local_count)));
             let row = &rows[selected];
-            let (instance, session) = row.target();
+            let instance = row.instance;
+            let target = row.target();
             // Typing in the search prompt should not spawn tmux once per character.
-            let empty = instance.server == instances[0].server && instance.views.is_empty();
             if preview && captured != Some(selected) {
-                capture = if empty {
-                    "No open views here. Use the full session tree or choose another instance."
-                        .into()
-                } else {
-                    instance
-                        .preview(session)
-                        .unwrap_or_else(|| "Preview unavailable".into())
+                capture = match target {
+                    Some((server, view)) => server
+                        .preview(view)
+                        .unwrap_or_else(|| "Preview unavailable".into()),
+                    None => "No open views on this instance.".into(),
                 };
                 captured = Some(selected);
             }
-            let footer = match &search {
-                Some(text) => format!("Search: {text}█"),
-                None if !message.is_empty() => message.clone(),
-                None if instance.server != instances[0].server => {
-                    let prefix = &session.prefix;
+            let footer = match (&search, target) {
+                (Some(text), _) => format!("Search: {text}█"),
+                (None, _) if !message.is_empty() => message.clone(),
+                (None, None) => " No views   │   Tab instance   q cancel".into(),
+                (None, Some((_, view))) if instance.server != instances[0].server => {
+                    let prefix = &view.prefix;
                     if instance.switch_key.is_empty() {
                         format!(
                             " {prefix} d returns here   ·   No switcher there   │   Enter switch   q cancel"
@@ -170,7 +185,7 @@ pub(super) fn choose<'a>(
                         )
                     }
                 }
-                None => HELP.into(),
+                _ => HELP.into(),
             };
             terminal.draw(|frame| {
                 let area = frame.area();
@@ -185,10 +200,13 @@ pub(super) fn choose<'a>(
                     Constraint::Length(1),
                 ])
                 .areas(area);
-                let lines = visible
-                    .iter()
-                    .enumerate()
-                    .map(|(number, &index)| rows[index].line(number, &expanded));
+                let mut lines = Vec::new();
+                for (number, &index) in visible.iter().enumerate() {
+                    if number == local_count {
+                        lines.push(Line::from(" Other instances").fg(palette(ACCENT)).bold());
+                    }
+                    lines.push(rows[index].line(number, &expanded));
+                }
                 let highlight = Style::new().bg(palette(ACCENT)).fg(palette(ON_ACCENT));
                 frame.render_stateful_widget(
                     // Leave room to see the children when expanding the last visible row.
@@ -205,7 +223,7 @@ pub(super) fn choose<'a>(
                         .lines()
                         .count()
                         .saturating_sub(usize::from(height - 1));
-                    let title = if empty { "No views" } else { &session.name };
+                    let title = target.map_or("No views", |(_, view)| view.name.as_str());
                     let panel = Block::new()
                         .borders(Borders::TOP)
                         .title(format!(" {title} "));
@@ -245,10 +263,12 @@ pub(super) fn choose<'a>(
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(None);
                     }
-                    KeyCode::Enter => return Ok(Some(row.target())),
+                    KeyCode::Enter if target.is_some() => return Ok(target),
                     KeyCode::Char(digit @ '0'..='9') => {
-                        if let Some(&index) = visible.get((digit as u8 - b'0') as usize) {
-                            return Ok(Some(rows[index].target()));
+                        if let Some(&index) = visible.get((digit as u8 - b'0') as usize)
+                            && let Some(choice) = rows[index].target()
+                        {
+                            return Ok(Some(choice));
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -265,10 +285,10 @@ pub(super) fn choose<'a>(
                             .find(|(_, item)| item.view.is_none())
                             .map_or(0, |(index, _)| index);
                     }
-                    KeyCode::Right | KeyCode::Char('+') => {
+                    KeyCode::Right | KeyCode::Char('+') if selected >= local_count => {
                         expanded.insert(instance.server);
                     }
-                    KeyCode::Left | KeyCode::Char('-') => {
+                    KeyCode::Left | KeyCode::Char('-') if selected >= local_count => {
                         expanded.remove(&instance.server);
                         selected = rows
                             .iter()
@@ -291,7 +311,7 @@ pub(super) fn choose<'a>(
                 let found = find(&rows, selected, &query, backwards);
                 if let Some(index) = found {
                     selected = index;
-                    if rows[index].view.is_some() {
+                    if index >= local_count && rows[index].view.is_some() {
                         expanded.insert(rows[index].instance.server);
                     }
                 } else {

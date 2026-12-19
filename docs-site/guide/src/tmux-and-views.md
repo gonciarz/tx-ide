@@ -169,21 +169,22 @@ tmux silently drops a popup asked for while another is up.
 
 ## Switching views and local instances
 
-Press **prefix+s** to see a tree of running tx instances. Each instance occupies the place of
-a tmux session and each view the place of a window. The current instance comes first, expanded,
-with `*` on your view. Other instances start collapsed. **prefix+S** still opens tmux’s full
-labelled tree, including agents, windows and panes.
+Press **prefix+s** to see this instance’s open views, with home views first and `*` on your
+current view. **Other instances** lists the other running tx servers below. Expand a server
+to see its views. **prefix+S** opens tmux’s full labelled tree, including agents, windows and
+panes.
 
 Use the arrows to move and **Enter** to switch, or press a row’s digit to choose it immediately.
 **Tab** jumps to the next instance. Press **+** to see its views and **-** to collapse it.
 **Ctrl+s** searches names across the whole tree, including collapsed views. Enter finishes
 the search and a second Enter switches. Use **n** and **N** to repeat the search, **v** to
-toggle the active pane preview, and **q** or **Esc** to leave.
+toggle the preview, and **q** or **Esc** to leave. A split workspace or a nested tmux client
+shows a pane overview so the active agent’s conversation stays out of the preview.
 
 To visit a test build, select its instance and press Enter to go to its most recently attached
-view. An instance without views opens its most recently attached session. To return to a specific
-view, use the test build’s switcher and expand the original instance. Check the footer before
-switching. It shows the destination’s prefix and the key to open its tree. If that build lacks
+view. A server with no views remains listed with no selectable destination. The switcher never
+falls back to an agent. To return to a specific view, use the test build’s switcher
+and expand the original instance. Check the footer before switching. It shows the destination’s prefix and the key to open its tree. If that build lacks
 the switcher, detach with its **prefix+d** to return. For example, `C-b d` means press Ctrl+b,
 release both keys, then press d. The terminal attaches directly to each
 server. Other clients stay attached where they were.

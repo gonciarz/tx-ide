@@ -1,4 +1,4 @@
-//! prefix+s: instances and their views occupy the two levels of a tmux-style tree.
+//! prefix+s: local views followed by expandable tx instances.
 mod instances;
 mod tree;
 
@@ -22,7 +22,7 @@ pub(crate) fn run(core: &TxCore, client: &str) -> Result<i32, VerbError> {
     };
     let source = &instances[0];
     let result = if destination.server == source.server {
-        if source.views.is_empty() || session.name == current {
+        if session.name == current {
             return Ok(0);
         }
         ui.run(&["switch-client", "-c", &terminal, "-t", &session.id])
@@ -31,8 +31,7 @@ pub(crate) fn run(core: &TxCore, client: &str) -> Result<i32, VerbError> {
         // another session if a test server was restarted while the tree was open.
         let Some(fresh) = Instance::read(&destination.socket).filter(|fresh| {
             fresh.server == destination.server
-                && (fresh.landing.id == session.id
-                    || fresh.views.iter().any(|view| view.id == session.id))
+                && fresh.views.iter().any(|view| view.id == session.id)
         }) else {
             ui.display_status(&terminal, "The selected tx destination closed");
             return Ok(1);

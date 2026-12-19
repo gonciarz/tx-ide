@@ -203,6 +203,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
     let target = Cli::new();
     target.write_yaml("plugins:\n  ide: { settings: { keys: { views: null } } }\n");
     target.ok(&["update"]);
+    target.create("hidden-agent");
     for name in ["first", "second"] {
         target.ok(&[
             "ui", "view", "open", name, "--kind", "shell", "--", "sleep", "60",
@@ -236,6 +237,8 @@ fn switch_to_a_view_on_another_instance_and_back() {
         "{}",
         tree()
     );
+    assert!(tree().contains("(0)   original*"), "{}", tree());
+    assert!(tree().contains("Other instances"));
     assert!(!tree().contains("outer.sock"));
     assert!(!tree().contains("second"));
     press(&source, "outer", &["Tab", "+"]);
@@ -244,6 +247,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
         "{}",
         tree()
     );
+    assert!(!tree().contains("hidden-agent"), "{}", tree());
     assert!(tree().contains("C-a d returns here"), "{}", tree());
     press(&source, "outer", &["Down", "Down", "Enter"]);
     assert!(

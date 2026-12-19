@@ -10,8 +10,7 @@ use std::time::Duration;
 
 use wait_timeout::ChildExt;
 
-#[derive(Clone)]
-pub(super) struct Session {
+pub(super) struct View {
     pub id: String,
     pub name: String,
     pub kind: String,
@@ -19,15 +18,14 @@ pub(super) struct Session {
     pub windows: String,
     pub attached: bool,
     last_attached: u64,
+    overview: bool,
 }
 
 pub(super) struct Instance {
     pub socket: String,
     pub server: u32,
     pub switch_key: String,
-    pub views: Vec<Session>,
-    // A test IDE can be running before it has a view. Keep only its landing session.
-    pub landing: Session,
+    pub views: Vec<View>,
 }
 
 // A stopped server may still have its socket open. Drain output concurrently so a large
@@ -66,7 +64,7 @@ fn tmux(socket: &str, arguments: &[&str]) -> Option<String> {
 }
 
 const TX_FILTER: &str = "#{&&:#{@tx-bin},#{&&:#{@tx-data},#{@tx-arguments}}}";
-const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{session_windows}\t#{session_attached}\t#{@tx-view}\t#{@tx-view-kind}\t#{session_name}";
+const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{session_windows}\t#{session_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{pane_current_command}\t#{window_panes}\t#{session_name}";
 
 impl Instance {
     pub fn read(socket: &str) -> Option<Self> {
@@ -74,9 +72,8 @@ impl Instance {
         let (server, rest) = listing.split_once('\t')?;
         let (switch_key, _) = rest.split_once('\t')?;
         let mut views = Vec::new();
-        let mut fallback = None::<Session>;
         for line in listing.lines() {
-            let fields: Vec<_> = line.splitn(10, '\t').collect();
+            let fields: Vec<_> = line.splitn(12, '\t').collect();
             let [
                 _,
                 _,
@@ -85,14 +82,19 @@ impl Instance {
                 last,
                 windows,
                 attached,
-                marker,
+                "1",
                 kind,
+                command,
+                panes,
                 name,
             ] = fields.as_slice()
             else {
                 continue;
             };
-            let session = Session {
+            if kind.is_empty() {
+                continue;
+            }
+            views.push(View {
                 id: id.to_string(),
                 name: name.to_string(),
                 kind: kind.to_string(),
@@ -100,30 +102,25 @@ impl Instance {
                 windows: windows.to_string(),
                 attached: *attached != "0",
                 last_attached: last.parse().unwrap_or(0),
-            };
-            if *marker == "1" && !kind.is_empty() {
-                views.push(session);
-            } else if fallback
-                .as_ref()
-                .is_none_or(|old| session.last_attached > old.last_attached)
-            {
-                fallback = Some(session);
-            }
+                overview: *panes != "1" || *command == "tmux" || *kind == "remote",
+            });
         }
-        views.sort_by(|left, right| left.name.cmp(&right.name));
-        let landing = views
-            .iter()
-            .rev()
-            .max_by_key(|view| view.last_attached)
-            .cloned()
-            .or(fallback)?;
+        views.sort_by_key(|view| view.kind != "home");
         Some(Self {
             socket: socket.to_owned(),
             server: server.parse().ok()?,
             switch_key: switch_key.to_owned(),
             views,
-            landing,
         })
+    }
+
+    // A server without a view has no destination. In particular, never fall back to
+    // an agent simply because it was the last session attached.
+    pub fn landing(&self) -> Option<&View> {
+        self.views
+            .iter()
+            .rev()
+            .max_by_key(|view| view.last_attached)
     }
 
     pub fn label(&self) -> &str {
@@ -132,11 +129,22 @@ impl Instance {
             .unwrap_or(&self.socket)
     }
 
-    pub fn preview(&self, session: &Session) -> Option<String> {
-        tmux(
-            &self.socket,
-            &["capture-pane", "-p", "-t", &format!("{}:", session.id)],
-        )
+    pub fn preview(&self, view: &View) -> Option<String> {
+        let target = format!("{}:", view.id);
+        // A single pane capture of a workspace often shows only the nested agent.
+        if view.overview {
+            return tmux(
+                &self.socket,
+                &[
+                    "list-panes",
+                    "-t",
+                    &target,
+                    "-F",
+                    "#{?pane_active,*, } Pane #{pane_index}   #{pane_current_command}   #{pane_width}×#{pane_height}",
+                ],
+            );
+        }
+        tmux(&self.socket, &["capture-pane", "-p", "-t", &target])
     }
 }
 

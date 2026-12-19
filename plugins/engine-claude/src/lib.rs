@@ -1,7 +1,7 @@
 //! The Claude Code engine for tx-core: `claude <conversation> [--model M] --effort E --no-chrome
 //! --strict-mcp-config --setting-sources "" --tools <tools> [--disallowedTools <tools>]
-//! [--mcp-config <servers>] [--plugin-dir <cwd>/.claude/tx-plugin] [--append-system-prompt
-//! <profile text>] --settings <launch settings> --dangerously-skip-permissions [prompt]`.
+//! [--mcp-config <servers>] [--plugin-dir <cwd>/.claude/tx-plugin] [--append-system-prompt-file
+//! <profile path>] --settings <launch settings> --dangerously-skip-permissions [prompt]`.
 //!
 //! The launch is a clean slate: Claude Code's own system prompt with the profile text appended,
 //! only the built-in tools of [`tools`] offered (the agent definition's, else [`BASE_TOOLS`], plus
@@ -77,7 +77,7 @@ pub const SESSION_ID_FLAG: &str = "--session-id";
 pub const FORK_SESSION_FLAG: &str = "--fork-session";
 pub const EFFORT_FLAG: &str = "--effort";
 pub const NO_CHROME_FLAG: &str = "--no-chrome";
-pub const APPEND_SYSTEM_PROMPT_FLAG: &str = "--append-system-prompt";
+pub const APPEND_SYSTEM_PROMPT_FLAG: &str = "--append-system-prompt-file";
 pub const TOOLS_FLAG: &str = "--tools";
 /// Drops every MCP server not passed with `--mcp-config`, the claude.ai connectors included.
 pub const STRICT_MCP_CONFIG_FLAG: &str = "--strict-mcp-config";
@@ -353,10 +353,11 @@ impl ClaudeAdapter {
                     .into_owned(),
             ]);
         }
+        // Plugin instructions can push inline profiles over tmux's 16 KiB command limit.
         if !request.profile.text().is_empty() {
             args.extend([
                 APPEND_SYSTEM_PROMPT_FLAG.to_owned(),
-                request.profile.text().to_owned(),
+                request.profile.file().to_string_lossy().into_owned(),
             ]);
         }
         args.extend([
@@ -1491,8 +1492,8 @@ mod tests {
                     &["--resume", "chat-42", "--effort", "high"][..],
                     &MINIMAL[..],
                     &[
-                        "--append-system-prompt",
-                        "role",
+                        "--append-system-prompt-file",
+                        &profile.file().to_string_lossy(),
                         "--settings",
                         SETTINGS,
                         "--dangerously-skip-permissions",
@@ -1842,8 +1843,8 @@ mod tests {
                 "Bash,Read,Edit,Write,Skill",
                 "--plugin-dir",
                 &plugin_dir.to_string_lossy(),
-                "--append-system-prompt",
-                "# Role\nbe good",
+                "--append-system-prompt-file",
+                &profile.file().to_string_lossy(),
                 "--settings",
                 SETTINGS,
                 "--dangerously-skip-permissions",

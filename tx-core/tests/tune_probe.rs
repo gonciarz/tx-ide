@@ -26,7 +26,7 @@ messages = [{"role": "user", "content": [
 def ask():
     body = {
         "model": after("--model"), "max_tokens": 7, "stream": False,
-        "system": [{"type": "text", "text": seen + "\n\n" + after("--append-system-prompt")}],
+        "system": [{"type": "text", "text": seen + "\n\n" + open(after("--append-system-prompt-file")).read()}],
         "tools": [{"name": name, "description": "A tool."} for name in after("--tools").split(",")],
         "messages": messages,
     }

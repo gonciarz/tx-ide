@@ -73,7 +73,7 @@ sections of the first engine that can list MCP tools (`tools`; here Codex, throu
 
 **`engine-claude`** registers the Claude Code adapter. It launches a minimal session,
 `claude --session-id <tx id> --strict-mcp-config --setting-sources "" --tools
-Bash,Read,Edit,Write --append-system-prompt <profile> --dangerously-skip-permissions …`
+Bash,Read,Edit,Write --append-system-prompt-file <profile path> --dangerously-skip-permissions …`
 (or `--resume`, or `--resume … --fork-session` for a fork): the profile is appended to Claude
 Code's own system prompt, and no setting source is read, so no user or project settings, CLAUDE.md,
 auto-memory, MCP servers, claude.ai connectors, or synced or bundled skills reach the session.

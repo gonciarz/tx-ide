@@ -26,13 +26,8 @@ pub const POPUP_SESSION: &str = "tx-timeline";
 const POPUP_LOCK: &str = "popup.lock";
 const DEFAULT_SNAPSHOT_COLUMNS: u16 = 120;
 const DEFAULT_SNAPSHOT_ROWS: u16 = 40;
-/// prefix+T's popup.
 const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
-/// The inside of prefix+T's popup (118×30 less its border): the resident's
-/// window is exactly this, or the popup clips its right columns (now, `▸`) and its footer.
-const POPUP_INSIDE_COLUMNS: &str = "116";
-const POPUP_INSIDE_ROWS: &str = "28";
 
 const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
@@ -276,15 +271,14 @@ fn ensure_resident(core: &TxCore, ui: &Ui) -> Result<(), VerbError> {
                 .map_err(failed)?;
         }
     }
-    let window = format!("={POPUP_SESSION}:");
+    // The attaching terminal is the popup interior, already minus its border.
     ui.run(&[
-        "resize-window",
+        "set-option",
+        "-w",
         "-t",
-        &window,
-        "-x",
-        POPUP_INSIDE_COLUMNS,
-        "-y",
-        POPUP_INSIDE_ROWS,
+        &format!("={POPUP_SESSION}:"),
+        "window-size",
+        "latest",
     ])
     .map_err(failed)?;
     Ok(())
@@ -313,23 +307,13 @@ impl Verb for TimelineOpen {
         // the mark, then the name without the `·` the shared popup title puts between them
         let title = "#[#{@tx-accent-style}] #{@tx-mark}#[default] Timeline ";
         Ui::from_core(core)
-            .run(&[
-                "display-popup",
-                "-c",
+            .popup(
                 client,
-                "-E",
-                "-w",
                 POPUP_COLUMNS,
-                "-h",
                 POPUP_ROWS,
-                "-x",
-                "C",
-                "-y",
                 "1",
-                "-T",
-                title,
-                &command,
-            ])
+                &["-E", "-T", title, &command],
+            )
             .map_err(failed)?;
         Ok(0)
     }

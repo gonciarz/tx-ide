@@ -110,21 +110,8 @@ impl Verb for UsageOpen {
             .map(|word| shell_quote(word))
             .collect::<Vec<_>>()
             .join(" ");
-        let title = tx_client::theme::popup_title("usage");
         Ui::from_core(core)
-            .run(&[
-                "display-popup",
-                "-c",
-                client,
-                "-E",
-                "-w",
-                POPUP_WIDTH,
-                "-h",
-                POPUP_HEIGHT,
-                "-T",
-                &title,
-                &command,
-            ])
+            .display_popup(client, POPUP_WIDTH, POPUP_HEIGHT, "usage", &command)
             .map_err(failed)?;
         Ok(0)
     }

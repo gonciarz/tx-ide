@@ -22,7 +22,7 @@ pub const SESSION_OPTION: &str = "@tx-attach-to-session";
 pub const MESSAGE: &str = "attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels";
 /// Seconds [`Ui::show_popup`] gives a caller running in a popup to exit before closing it.
 const CALLER_EXIT: &str = "0.05";
-/// A session popup covers the whole terminal.
+/// A session popup fills the usable window.
 const POPUP_SIZE: &str = "100%";
 
 /// How a session is shown.
@@ -176,6 +176,18 @@ impl Ui {
         let footer = format!(" #[bold]{prefix} d#[nobold,dim] close, the session keeps running");
         let target = format!("={session}:");
         let shown = format!("={session}");
+        let area = self.popup_area(&outer).ok_or("no terminal client")?;
+        let attach = crate::tmux::popup_attach_command(&self.socket_text(), &shown);
+        let title = crate::theme::popup_title(title);
+        let popup = popup_args(
+            area,
+            &outer,
+            POPUP_SIZE,
+            POPUP_SIZE,
+            "C",
+            &["-E", "-T", &title, &attach],
+        )
+        .map_err(|error| error.to_string())?;
         let options = [
             ("status", "on".to_owned()),
             ("status-style", "bg=default,fg=default".to_owned()),
@@ -185,14 +197,14 @@ impl Ui {
             self.run(&["set-option", "-t", &target, option, value])
                 .map_err(|error| error.to_string())?;
         }
-        let attach = crate::tmux::popup_attach_command(&self.socket_text(), &shown);
-        let popup = popup_args(&outer, POPUP_SIZE, POPUP_SIZE, title, &attach);
-        let popup: Vec<&str> = popup.iter().map(String::as_str).collect();
         let mut script = vec![
             format!("sleep {CALLER_EXIT}"),
             self.shell_command(&["display-popup", "-C", "-c", &outer]),
-            self.shell_command(&popup),
+            self.shell_command(&popup.args()),
         ];
+        if let Some(cleanup) = popup.cleanup() {
+            script.push(self.shell_command(&cleanup));
+        }
         // The whole `status-format` array: unsetting only `[0]` blanks the global status line.
         for option in ["status", "status-style", "status-format"] {
             script.push(self.shell_command(&["set-option", "-u", "-t", &target, option]));

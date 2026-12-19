@@ -125,16 +125,14 @@ impl Binds {
 pub fn fzf_args(
     own: &str,
     tx: &str,
-    socket: &Path,
+    client: &str,
     namew: i64,
     query: &str,
     hidden: &[&str],
     binds: Binds,
 ) -> Vec<String> {
     let namew = namew.max(0) as usize;
-    let socket = socket.display();
     let reload = format!("reload({own} _list)");
-    let edit_tag = format!("{tx} _edit-tag {{1}}");
     let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
     let choose = |choice: Choice| format!("print({})+accept", choice.name());
     let header_cols = format!(
@@ -220,9 +218,8 @@ pub fn fzf_args(
         args.push("--bind=A:ignore".to_owned());
     }
     if binds.edit_tag {
-        let edit_tag_bind = format!(
-            "execute(tmux -S {socket} display-popup -E -h 4 -w 60% \"{edit_tag}\")+{reload}"
-        );
+        let edit_tag_bind =
+            format!("execute({tx} ui _popup '{client}' 60% 4 C tag _edit-tag {{1}})+{reload}");
         args.push(format!("--bind=ctrl-t:{edit_tag_bind}"));
         args.push(format!("--bind=t:{edit_tag_bind}"));
     } else {
@@ -410,6 +407,9 @@ impl Verb for Pick {
         let own = own_command(core)?;
         let tx = tx_command(core);
         let binds = Binds::of(core);
+        let client = ui
+            .display_message("#{client_name}", None)
+            .unwrap_or_default();
         let mut query = query;
         let mut start_in_search = !query.is_empty();
         let mut focus_target: Option<String> = None;
@@ -431,7 +431,7 @@ impl Verb for Pick {
             let hidden = &listing.hidden;
             let _ = std::fs::write(&chips_file, format!("{}\n", chips_line(hidden)));
             let text = listing.feed(&ui, namew);
-            let mut args = fzf_args(&own, &tx, core.socket_path(), namew, &query, hidden, binds);
+            let mut args = fzf_args(&own, &tx, &client, namew, &query, hidden, binds);
             let mut load_actions = Vec::new();
             if start_in_search && query.is_empty() {
                 load_actions.push(format!(
@@ -899,8 +899,6 @@ impl Verb for RolesPanel {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     const HEADER: &str = "NAME           LOCATION                  STARTED IDLE   ROLE  TAGS";
@@ -915,7 +913,7 @@ mod tests {
         fzf_args(
             "/x/tx-picker --data-dir /s",
             "/x/tx --data-dir /s",
-            Path::new("/k/tmux.sock"),
+            "/dev/ttys1",
             12,
             "",
             &["shell"],
@@ -1001,10 +999,10 @@ mod tests {
             "--bind=A:print(artifacts)+accept".into(),
             "--bind=alt-A:print(artifacts-search)+accept".into(),
             format!(
-                "--bind=ctrl-t:execute(tmux -S /k/tmux.sock display-popup -E -h 4 -w 60% \"{tx} _edit-tag {{1}}\")+{reload}"
+                "--bind=ctrl-t:execute({tx} ui _popup '/dev/ttys1' 60% 4 C tag _edit-tag {{1}})+{reload}"
             ),
             format!(
-                "--bind=t:execute(tmux -S /k/tmux.sock display-popup -E -h 4 -w 60% \"{tx} _edit-tag {{1}}\")+{reload}"
+                "--bind=t:execute({tx} ui _popup '/dev/ttys1' 60% 4 C tag _edit-tag {{1}})+{reload}"
             ),
             format!(
                 "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({arm})"
@@ -1029,15 +1027,7 @@ mod tests {
 
     #[test]
     fn a_query_starts_in_search_mode() {
-        let actual = fzf_args(
-            "/x/tx-picker",
-            "/x/tx",
-            Path::new("/k/tmux.sock"),
-            12,
-            "foo",
-            &[],
-            ALL,
-        );
+        let actual = fzf_args("/x/tx-picker", "/x/tx", "/dev/ttys1", 12, "foo", &[], ALL);
         assert!(actual.contains(&"--prompt=  / ".to_owned()));
         assert!(actual.contains(&format!("--footer={}", search_footer())));
         let start = bind_of(&actual, "start").unwrap();

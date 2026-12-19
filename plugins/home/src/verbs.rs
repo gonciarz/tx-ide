@@ -440,24 +440,8 @@ fn open(core: &TxCore, ui: &Ui, pane: &str, client: &str) -> Result<i32, VerbErr
     let command = tx.shell(&[TUI_VERB, pane, "--popup", "--choice", &choice_path]);
     // -EE: a home that fails keeps its popup open, showing why.
     let title = tx_client::theme::popup_title("home");
-    ui.run(&[
-        "display-popup",
-        "-c",
-        client,
-        "-EE",
-        "-w",
-        "80%",
-        "-h",
-        "80%",
-        "-x",
-        "C",
-        "-y",
-        "C",
-        "-T",
-        &title,
-        &command,
-    ])
-    .map_err(failed)?;
+    ui.popup(client, "80%", "80%", "C", &["-EE", "-T", &title, &command])
+        .map_err(failed)?;
     let text = std::fs::read_to_string(&choice).unwrap_or_default();
     if let Some(action) = Action::decode(&text) {
         let performer = Performer {
@@ -491,24 +475,13 @@ struct Popup<'a> {
 
 fn popup(ui: &Ui, client: &str, spec: &Popup<'_>, command: &str) {
     let title = tx_client::theme::popup_title(spec.title);
-    let args = [
-        "display-popup",
-        "-c",
+    if let Err(error) = ui.popup(
         client,
-        "-E",
-        "-w",
         spec.width,
-        "-h",
         spec.height,
-        "-x",
-        "C",
-        "-y",
         spec.y,
-        "-T",
-        &title,
-        command,
-    ];
-    if let Err(error) = ui.run(&args) {
+        &["-E", "-T", &title, command],
+    ) {
         status(ui, client, &format!("tx home: {error}"));
     }
 }

@@ -7,10 +7,5 @@ TX="$(tmux show-option -gv @tx-bin) $(tmux show-option -gv @tx-arguments)"
 pane_id="$1"
 client_name="$2"
 
-# run-shell expands pane/client formats before the popup starts. display-popup's
-# shell-command does not expand them, so pass the captured pane and client as literal arguments.
-# Centred on the client screen; the nvim form (the spawn plugin's tx-new-agent.lua) needs 92
-# columns and 21 rows. The popup closes when the form exits; the outcome is on the status line.
-printf -v new_agent_command '%s _new-agent %q %q' "$TX" "$pane_id" "$client_name"
-exec tmux display-popup -c "$client_name" -E -w 94 -h 23 -x C -y C \
-  -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · new agent ' "$new_agent_command"
+# tx update checks that the binary and argument paths are safe to split.
+exec $TX ui _popup "$client_name" 94 23 C 'new agent' _new-agent "$pane_id" "$client_name"

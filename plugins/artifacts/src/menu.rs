@@ -390,7 +390,12 @@ impl Nav<'_> {
     /// hint inside a border; then the terminal it is shown on. `_artifact-pick` asks again, so
     /// both lay the list out for the same width.
     fn popup_area(&self, client: &str) -> (String, usize, usize) {
-        let size = |client: &str| tm::client_size(&self.ui, client).unwrap_or(DEFAULT_SIZE);
+        let size = |client: &str| {
+            self.ui
+                .popup_area(client)
+                .map(|area| (area.columns, area.rows))
+                .unwrap_or(DEFAULT_SIZE)
+        };
         let (columns, rows) = size(client);
         if rows > CHROME_ROWS + POPUP_BORDER_ROWS && columns >= HINT.chars().count() + POPUP_FRAME {
             return (client.to_owned(), columns, rows);

@@ -6,9 +6,7 @@ use std::collections::HashSet;
 use tx_client::tmux::Ui;
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
-use crate::screen::{
-    self, Direction, OuterClient, PlatformBackend, Screen, TmuxSnapshot, WindowQuery,
-};
+use super::{Direction, OuterClient, PlatformBackend, Screen, TmuxSnapshot, WindowQuery};
 
 const USAGE: &str = "usage: tx _screen tag | hop {L|R} <pane> [<client_tty>]\n";
 const SCREENS_OPTION: &str = "@tx-screens";
@@ -28,7 +26,7 @@ impl Verb for ScreenVerb {
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let ui = Ui::from_core(core);
-        let backend = screen::default_backend();
+        let backend = super::default_backend();
         match argv {
             [subcommand] if subcommand == "tag" => {
                 run_tag(&ui, &backend);
@@ -76,7 +74,7 @@ fn fetch_snapshot(ui: &Ui) -> Option<TmuxSnapshot> {
     if !ok {
         return None;
     }
-    Some(screen::parse_tmux_snapshot(&output))
+    Some(super::parse_tmux_snapshot(&output))
 }
 
 fn query_screens<B: PlatformBackend>(
@@ -84,20 +82,25 @@ fn query_screens<B: PlatformBackend>(
     clients: &[OuterClient],
     backend: &B,
 ) -> Option<Vec<Screen<B::Handle>>> {
-    let application_pids: Vec<u32> = clients.iter().map(|client| client.application_pid).collect();
+    let application_pids: Vec<u32> = clients
+        .iter()
+        .map(|client| client.application_pid)
+        .collect();
     let unique_pids: HashSet<u32> = application_pids.iter().copied().collect();
     let distinct_applications = unique_pids.len() == clients.len();
 
     match backend.list_windows(&application_pids, distinct_applications) {
-        WindowQuery::Windows(windows) => {
-            Some(screen::match_and_order_screens(clients, windows, &snapshot.mark))
-        }
+        WindowQuery::Windows(windows) => Some(super::match_and_order_screens(
+            clients,
+            windows,
+            &snapshot.mark,
+        )),
         WindowQuery::PermissionRequired => None,
     }
 }
 
 fn write_tags_if_changed<H>(ui: &Ui, snapshot: &TmuxSnapshot, screens: &[Screen<H>]) {
-    let next_tags = screen::format_screen_tags(screens);
+    let next_tags = super::format_screen_tags(screens);
     if next_tags != snapshot.current_tags {
         ui.quiet(&["set-option", "-g", SCREENS_OPTION, &next_tags]);
     }
@@ -107,7 +110,7 @@ fn run_tag<B: PlatformBackend>(ui: &Ui, backend: &B) {
     let Some(snapshot) = fetch_snapshot(ui) else {
         return;
     };
-    let clients = screen::outer_clients(&snapshot, backend);
+    let clients = super::outer_clients(&snapshot, backend);
     if clients.len() < 2 {
         write_tags_if_changed::<B::Handle>(ui, &snapshot, &[]);
         return;
@@ -130,8 +133,8 @@ fn run_hop<B: PlatformBackend>(
     let Some(session_id) = snapshot.pane_sessions.get(pane) else {
         return;
     };
-    let clients = screen::outer_clients(&snapshot, backend);
-    let Some(own_client) = screen::resolve_origin_client(&clients, session_id, client_tty) else {
+    let clients = super::outer_clients(&snapshot, backend);
+    let Some(own_client) = super::resolve_origin_client(&clients, session_id, client_tty) else {
         return;
     };
     if clients.len() < 2 {
@@ -143,7 +146,7 @@ fn run_hop<B: PlatformBackend>(
         ui.display_status(&own_client.tty, ACCESSIBILITY_HINT);
         return;
     };
-    if let Some(target) = screen::neighbor_screen(&screens, &own_client.tty, direction) {
+    if let Some(target) = super::neighbor_screen(&screens, &own_client.tty, direction) {
         backend.focus(target);
     }
     write_tags_if_changed(ui, &snapshot, &screens);

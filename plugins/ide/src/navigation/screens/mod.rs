@@ -6,6 +6,8 @@
 //! (with visible session-title and single-window fallbacks), ordered left to right by window
 //! position, tagged in `@tx-screens`, and focused natively through a [`PlatformBackend`].
 
+pub(super) mod commands;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(target_os = "macos"))]

@@ -21,5 +21,8 @@ tempfile.workspace = true
 libc = "0.2"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 
+[dev-dependencies]
+tx-tests.workspace = true
+
 [lints]
 workspace = true

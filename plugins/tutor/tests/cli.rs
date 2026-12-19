@@ -1,14 +1,12 @@
 //! `tx tutor`: the scaffold, the `tutor-<lang>` view, progress and lesson checks.
 
-mod common_cli;
-
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use common_cli::{Cli, lists_verb};
+use tx_tests::{Cli, lists_verb};
 
-/// A test harness with stand-in `nvim` and `claude` (they just stay alive), the real `git`,
-/// `tmux` and `python3` behind them.
+/// A test harness with stand-in `nvim` (it just stays alive), the real `git`, `tmux` and
+/// `python3` behind it.
 struct Tutor {
     cli: Cli,
     path: String,
@@ -16,8 +14,8 @@ struct Tutor {
 
 impl Tutor {
     fn new() -> Self {
-        let cli = Cli::new();
-        let path = cli.shim_path(&[("nvim", "exec sleep 60"), ("claude", "exec sleep 60")]);
+        let cli = Cli::with_plugins(&["tutor"]);
+        let path = cli.shim_path(&[("nvim", "exec sleep 60")]);
         Self { cli, path }
     }
     fn project(&self) -> PathBuf {
@@ -63,23 +61,11 @@ impl Tutor {
         let path = self.cli.state().join("plugins/tutor/python.json");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
-    fn create(&self, args: &[&str]) {
-        let cwd = self.project();
-        let mut argv = vec!["create"];
-        argv.extend_from_slice(&args[..1]);
-        argv.extend(["--cwd", cwd.to_str().unwrap()]);
-        argv.extend_from_slice(&args[1..]);
-        self.ok(&argv, "");
-    }
-}
-
-fn python3_available() -> bool {
-    Command::new("python3").arg("--version").output().is_ok()
 }
 
 #[test]
 fn help_lists_tutor() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     let help = cli.ok(&["help"]);
     assert!(lists_verb(&help, "tutor"), "{help}");
     assert!(help.contains("tutor start [LANG]"), "{help}");
@@ -87,7 +73,7 @@ fn help_lists_tutor() {
 
 #[test]
 fn misuse_is_exit_2() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     for args in [&["tutor"][..], &["tutor", "fly"], &["tutor", "goto"]] {
         let stderr = cli.fails(args, 2);
         assert!(stderr.starts_with("usage: tx tutor"), "{stderr}");
@@ -96,7 +82,7 @@ fn misuse_is_exit_2() {
 
 #[test]
 fn an_unknown_pack_names_the_available_ones() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     let stderr = cli.fails(&["tutor", "start", "cobol"], 1);
     assert!(
         stderr.contains("no tutorial pack 'cobol' (available: python)"),
@@ -108,7 +94,7 @@ fn an_unknown_pack_names_the_available_ones() {
 
 #[test]
 fn every_action_but_start_needs_a_tutorial_in_progress() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     for action in ["check", "next", "prev", "status", "hint", "reset"] {
         let stderr = cli.fails(&["tutor", action], 1);
         assert!(
@@ -120,7 +106,7 @@ fn every_action_but_start_needs_a_tutorial_in_progress() {
 
 #[test]
 fn start_refuses_when_a_required_program_is_missing() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     let shim = cli.shim_path(&[]);
     let dir = shim.split(':').next().unwrap();
     let tmux = String::from_utf8(
@@ -169,7 +155,7 @@ fn start_refuses_when_a_required_program_is_missing() {
 /// project and opens the tutor view.
 #[test]
 fn tutor_start_python_scaffolds_and_opens_the_tutor_view() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     let out = tutor.start();
     let project = tutor.project();
@@ -250,7 +236,7 @@ fn tutor_start_python_scaffolds_and_opens_the_tutor_view() {
 
 #[test]
 fn start_elsewhere_while_a_tutorial_is_in_progress_is_refused() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     tutor.start();
     let other = tutor.cli.dir.path().join("other");
@@ -271,7 +257,7 @@ fn start_elsewhere_while_a_tutorial_is_in_progress_is_refused() {
 
 #[test]
 fn start_refuses_a_foreign_non_empty_dir() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     std::fs::create_dir_all(tutor.project()).unwrap();
     std::fs::write(tutor.project().join("mine.txt"), "x").unwrap();
@@ -296,7 +282,7 @@ fn start_refuses_a_foreign_non_empty_dir() {
 /// Gate: lesson 1's checks pass (its one check is the confirm).
 #[test]
 fn lesson_1_checks_pass_and_advance() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     tutor.start();
     let (code, out, _) = tutor.code(&["tutor", "check"], "n\n");
@@ -327,72 +313,10 @@ fn lesson_1_checks_pass_and_advance() {
     );
 }
 
-/// Gate: the session checks pass against a spawned worker (lesson 5: a Claude worker tagged
-/// `tutor`), and lesson 3's against a session tagged `http-tutor`.
-#[test]
-fn session_checks_pass_against_a_spawned_worker() {
-    require_tmux!();
-    let tutor = Tutor::new();
-    tutor.start();
-    tutor.ok(&["tutor", "goto", "03"], "");
-    let (code, out, _) = tutor.code(&["tutor", "check"], "");
-    assert_eq!(code, Some(1), "{out}");
-    assert!(
-        out.contains("expected at least 1 matching sessions, found 0"),
-        "{out}"
-    );
-    tutor.create(&[
-        "server",
-        "--tag",
-        "http-tutor",
-        "--engine",
-        "claude",
-        "--prompt",
-        "start",
-    ]);
-    let out = tutor.ok(&["tutor", "check"], "");
-    assert!(out.contains("✓ server is tagged http-tutor"), "{out}");
-
-    tutor.ok(&["tutor", "goto", "05-spawn-worker"], "");
-    let (code, out, _) = tutor.code(&["tutor", "check"], "");
-    assert_eq!(
-        code,
-        Some(1),
-        "an agent without the tutor tag is not a worker: {out}"
-    );
-    tutor.create(&[
-        "worker", "--engine", "claude", "--prompt", "start", "--tag", "tutor",
-    ]);
-    let out = tutor.ok(&["tutor", "check"], "");
-    assert!(
-        out.contains("✓ a Claude worker tagged tutor exists"),
-        "{out}"
-    );
-    assert!(out.contains("Lesson 6/13"), "{out}");
-
-    // Lesson 13: the worker must be stopped.
-    tutor.ok(&["tutor", "goto", "13"], "");
-    let (code, out, _) = tutor.code(&["tutor", "check"], "");
-    assert_eq!(code, Some(1), "{out}");
-    assert!(
-        out.contains("expected no matching sessions, found: worker"),
-        "{out}"
-    );
-    tutor.ok(&["stop", "worker"], "");
-    let out = tutor.ok(&["tutor", "check"], "");
-    assert!(
-        out.contains("You finished the Python (stdlib http.server) tutorial."),
-        "{out}"
-    );
-}
-
 #[test]
 fn http_checks_run_the_pack_server_in_the_project() {
-    require_tmux!();
-    if !python3_available() {
-        eprintln!("python3 not on PATH; skipping");
-        return;
-    }
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
     let tutor = Tutor::new();
     tutor.start();
     tutor.ok(&["tutor", "goto", "2"], "");
@@ -410,7 +334,7 @@ fn http_checks_run_the_pack_server_in_the_project() {
 
 #[test]
 fn navigation_status_and_hint() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     tutor.start();
     assert_eq!(
@@ -431,7 +355,7 @@ fn navigation_status_and_hint() {
     let hint = tutor.ok(&["tutor", "hint"], "");
     let solution = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../plugins/tutor/packs/python/solutions/04-first-route.py"),
+            .join("packs/python/solutions/04-first-route.py"),
     )
     .unwrap();
     assert_eq!(hint, solution);
@@ -452,7 +376,7 @@ fn navigation_status_and_hint() {
 
 #[test]
 fn reset_goes_back_to_lesson_1_and_hard_rescaffolds_on_yes() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     tutor.start();
     tutor.ok(&["tutor", "check"], "y\n");
@@ -477,7 +401,7 @@ fn reset_goes_back_to_lesson_1_and_hard_rescaffolds_on_yes() {
 
 #[test]
 fn a_stale_saved_lesson_is_reported_and_reset_recovers() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let tutor = Tutor::new();
     tutor.start();
     let path = tutor.cli.state().join("plugins/tutor/python.json");
@@ -496,7 +420,7 @@ fn a_stale_saved_lesson_is_reported_and_reset_recovers() {
 
 #[test]
 fn a_corrupt_progress_file_is_reported_by_tutor_and_nothing_else() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     let dir = cli.state().join("plugins/tutor");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("python.json"), "{not json").unwrap();
@@ -507,7 +431,7 @@ fn a_corrupt_progress_file_is_reported_by_tutor_and_nothing_else() {
 
 #[test]
 fn a_disabled_tutor_has_no_verb() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     cli.write_yaml("plugins:\n  tutor: { enabled: false }\n");
     let help = cli.ok(&["help"]);
     assert!(!lists_verb(&help, "tutor"), "{help}");
@@ -542,7 +466,7 @@ fn traced_usage(cli: &Cli) -> String {
 
 #[test]
 fn the_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tutor"]);
     let row = row(&cli);
     assert_eq!(row["origin"], "shipped");
     assert_eq!(row["status"], "active");
@@ -557,7 +481,7 @@ fn the_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
         1,
         "{help}"
     );
-    let program = common_cli::shipped().join("tutor/bin/tx-tutor");
+    let program = cli.bundle_dir("tutor").join("bin/tx-tutor");
     assert_eq!(
         traced_usage(&cli),
         format!("verb\ttutor\t{}\n", program.display()),

@@ -1956,6 +1956,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -1968,6 +1969,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2089,10 +2091,12 @@ name = "tx-layouts"
 version = "0.3.1"
 dependencies = [
  "serde",
+ "serde_json",
  "serde_norway",
  "thiserror 2.0.21",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2198,6 +2202,7 @@ dependencies = [
  "tx-chat",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2222,6 +2227,7 @@ dependencies = [
  "tx-chat",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2236,6 +2242,7 @@ dependencies = [
  "toml",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2249,6 +2256,7 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
  "wait-timeout",
 ]
 

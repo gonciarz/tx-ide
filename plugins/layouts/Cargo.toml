@@ -18,5 +18,9 @@ serde.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tx-tests.workspace = true
+
 [lints]
 workspace = true

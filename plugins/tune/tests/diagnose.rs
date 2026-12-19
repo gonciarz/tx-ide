@@ -1,16 +1,14 @@
 //! `tx tune diagnose <agent>`: CLI integration tests through the real `tx` and `tx-tune` binaries.
 
-mod common_cli;
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-use common_cli::{Cli, lists_verb};
 use serde_json::{Value, json};
+use tx_tests::{Cli, lists_verb};
 
 fn write_record(cli: &Cli, id: &str, record: &Value) {
-    let path = common_cli::record_path(cli, id);
+    let path = tx_tests::record_path(cli, id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, record.to_string()).unwrap();
 }
@@ -31,7 +29,7 @@ fn serve_health(body: &'static str, requests: usize) -> String {
 
 #[test]
 fn help_usage_and_unknown_agent() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tune"]);
     assert!(lists_verb(&cli.ok(&["help"]), "tune"));
     cli.fails(&["tune", "diagnose"], 2);
     cli.fails(&["tune", "diagnose", "alice", "--bogus"], 2);
@@ -43,7 +41,7 @@ fn help_usage_and_unknown_agent() {
 
 #[test]
 fn diagnoses_live_claude_archived_neywa_mismatched_server_and_unsupported_engine() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["tune", "engine-claude"]);
 
     // 1. Live Claude session
     let claude_id = "11111111-1111-4111-8111-111111111111";
@@ -81,7 +79,7 @@ fn diagnoses_live_claude_archived_neywa_mismatched_server_and_unsupported_engine
 
     // 2. Archived Neywa session (disabled engine fallback + matching server /health + signals)
     let neywa_id = "22222222-2222-4222-8222-222222222222";
-    let archived = common_cli::record_path(&cli, neywa_id)
+    let archived = tx_tests::record_path(&cli, neywa_id)
         .parent()
         .unwrap()
         .join("archive")

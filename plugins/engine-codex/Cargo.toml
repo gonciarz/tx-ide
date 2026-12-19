@@ -19,6 +19,7 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tx-tests.workspace = true
 
 [lints]
 workspace = true

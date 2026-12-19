@@ -70,3 +70,4 @@ resources:
   - keys/ide.tmux
   - bin/tmux-nav
   - bin/tmux-system-resources
+  - harness/roles/COMMON.d/navigation.md

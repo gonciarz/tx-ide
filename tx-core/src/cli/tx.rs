@@ -496,18 +496,8 @@ fn harness_ui(global: &Global, project: bool, no_nvim: bool) -> Result<ExitCode,
         command.arg("--nvim");
         let nvim_runtime = installation.config.directories.data.join("nvim");
         let nvim_user_file = installation.config.directories.config.join("nvim/tx.lua");
-        if nvim_runtime.is_dir() {
-            let runtime = nvim_runtime
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace(',', "\\,")
-                .replace(' ', "\\ ");
-            let user_file = nvim_user_file.to_string_lossy().replace('\'', "''");
-            let setup_cmd = format!(
-                "let g:tx_user_file = '{user_file}' | set rtp^={runtime} | runtime plugin/tx.lua"
-            );
-            command.args(["--nvim-arg", "-c", "--nvim-arg", &setup_cmd]);
-        }
+        let startup = crate::host::nvim::startup(&nvim_runtime, &nvim_user_file);
+        command.args(["--nvim-arg", "-c", "--nvim-arg", &startup]);
     }
 
     let status = command.status().map_err(|error| {

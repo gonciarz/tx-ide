@@ -2169,6 +2169,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-tests"
+version = "0.3.1"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "tx-core",
+]
+
+[[package]]
 name = "tx-timeline"
 version = "0.3.1"
 dependencies = [

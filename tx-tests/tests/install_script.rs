@@ -100,8 +100,8 @@ fn stand_ins(home: &Path) {
         (
             home.join("cargo/bin/tx"),
             format!(
-                "[ \"$1\" = update ] && exec {} update\nexit 0\n",
-                env!("CARGO_BIN_EXE_tx")
+                "[ \"$1\" = update ] && exec '{}' update\nexit 0\n",
+                tx_tests::tx_bin().display()
             ),
         ),
     ];

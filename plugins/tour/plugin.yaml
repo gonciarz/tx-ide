@@ -2,7 +2,7 @@ api: 1
 id: tour
 description: Code tours, artifacts of kind `tour` opened as nvim views of their stops.
 tier: extra
-requires: [artifacts, ide]
+requires: [artifacts, ide, nvim]
 needs: [nvim]
 
 verbs:
@@ -12,6 +12,7 @@ verbs:
     args: [tour]
 
 resources:
+  - nvim/lua/tx-tour.lua
   - harness/roles/COMMON.d/tour.md
   - harness/skills/tx-code-tours/SKILL.md
   - harness/skills/tx-code-tours/scripts/apply_tour.py

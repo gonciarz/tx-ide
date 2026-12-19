@@ -311,6 +311,10 @@ if ((DRY_RUN)); then
     else
       ok "recorded" "a list of plugins"
       SELECTED=$(jq -r '.plugins[]' "$SELECTION_FILE")
+      old_runtime="$TX_DATA/shipped/ide/nvim/plugin/tx.lua"
+      if selected ide && ! selected nvim && [[ -f "$old_runtime" || -L "$old_runtime" ]]; then
+        SELECTED+=$'\n'nvim
+      fi
     fi
   elif [[ -n "$PRESET" ]]; then
     dry_preset "$PRESET"

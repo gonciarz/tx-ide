@@ -1,0 +1,13 @@
+api: 1
+id: nvim
+description: Neovim integration for tx views, agent questions and Diffview.
+tier: ide
+needs: [nvim]
+
+resources:
+  - nvim/plugin/tx.lua
+  - nvim/lua/tx-ask.lua
+  - nvim/lua/tx-diffview-focus.lua
+  - nvim/lua/tx-diffview-return.lua
+  - harness/roles/COMMON.d/nvim.md
+  - harness/skills/tx-nvim/SKILL.md

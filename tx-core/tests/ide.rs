@@ -220,15 +220,19 @@ fn the_ide_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_progra
     assert_eq!(row["directory"], bundle.to_str().unwrap());
     assert_eq!(row["tier"], "ide");
     assert_eq!(row["requires"], serde_json::json!([]));
-    assert_eq!(row["needs"], serde_json::json!(["tmux", "nvim"]));
+    assert_eq!(row["needs"], serde_json::json!(["tmux"]));
     assert_eq!(
         row["verbs"],
         serde_json::json!([
             "ui",
             "_resource",
+            "_theme-apply",
+            "_show-session",
+            "_attach-to-pane",
+            "_refresh-screen-tags",
+            "_focus-adjacent-screen",
             "_show",
             "_attach-into",
-            "_theme-apply",
             "_screen"
         ])
     );
@@ -1532,7 +1536,7 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
     assert_eq!(option("remain-on-exit-format"), "");
 }
 
-/// `tx _show <client> attach-to <session> <pane>` from a terminal attached through an outer
+/// `tx _show-session <client> attach-to <session> <pane>` from a terminal attached through an outer
 /// tmux: the `tx-attach-to` table takes the terminal's keys under a gold border, a pane number
 /// attaches directly (one with no pane, and a stray key, stay in the mode).
 #[test]
@@ -1561,7 +1565,7 @@ fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
     assert!(
         cli.wait_for(5, || cli
             .tmux_out(&["list-keys", "-T", "tx-attach-to", "Enter"])
-            .contains("_attach-into")),
+            .contains("_attach-to-pane")),
         "tx-attach-to never bound"
     );
     let sock = cli.sock().display().to_string();
@@ -1618,7 +1622,7 @@ fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
         assert!(sent.status.success(), "{sent:?}");
     };
 
-    cli.ok(&["_show", &client, "attach-to", "target", first]);
+    cli.ok(&["_show-session", &client, "attach-to", "target", first]);
     assert_eq!(table(), "tx-attach-to");
     let signal = cli.tmux_out(&["show-option", "-gv", "@tx-picking-style"]);
     assert!(!signal.is_empty(), "theme never set @tx-picking-style");

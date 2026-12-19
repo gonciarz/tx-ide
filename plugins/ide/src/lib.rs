@@ -1,16 +1,13 @@
 //! tx-core plugin `ide`: the nested-tmux workspace layer. Its updater (run by `tx update`)
 //! composes the server's config from the key fragments every active plugin publishes; `ui attach`
 //! enters the IDE's server and `ui view` manages its views. It publishes the IDE's own resources:
-//! theme, base keys, helper scripts, and the nvim runtime (`nvim/`) that every nvim view gets on
-//! its runtimepath. The tmux and views code it runs on is the library `tx-client`.
+//! theme, navigation keys and helper scripts. The tmux and views library is tx-client.
 
 pub mod artifacts_verb;
 pub mod install;
 pub mod message_verb;
+pub mod navigation;
 mod popup_verb;
-pub mod screen;
-pub mod screen_verb;
-pub mod show_verb;
 pub mod sysres;
 pub mod view_verb;
 
@@ -34,9 +31,7 @@ impl Plugin for IdePlugin {
         r.updater(Arc::new(install::IdeUpdater));
         r.verb(Arc::new(install::ResourceVerb));
         r.verb(Arc::new(install::ThemeApplyVerb));
-        r.verb(Arc::new(screen_verb::ScreenVerb));
-        r.verb(Arc::new(show_verb::ShowVerb));
-        r.verb(Arc::new(show_verb::AttachIntoVerb));
+        navigation::register(r);
         Ok(())
     }
 }

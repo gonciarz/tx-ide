@@ -191,7 +191,7 @@ fn guard(ui: &Ui, name: &str) -> Result<(), ViewError> {
     Ok(())
 }
 
-fn is_nvim(program: &str) -> bool {
+pub fn is_nvim(program: &str) -> bool {
     Path::new(program)
         .file_name()
         .is_some_and(|name| name == "nvim")
@@ -227,11 +227,7 @@ fn nvim_socket_path(runtime_dir: &Path, view_name: &str) -> PathBuf {
     PathBuf::from(format!("/tmp/tx-nvim-{digest:016x}.sock"))
 }
 
-/// What a view's program runs with: `arguments`, and for nvim an optional `--listen <socket>` plus
-/// a startup command that puts `nvim_runtime` first on the runtimepath and sources its
-/// `plugin/tx.lua`, which ends by running `nvim_user_file` when the user has one. It is `-c`, run
-/// after the user's init, not `--cmd`: lazy.nvim resets the runtimepath during init and would drop
-/// an entry added before it.
+/// Neovim gets a listen socket and the same post-init startup as the harness preview.
 fn program_arguments_with_socket(
     program: &str,
     arguments: &[String],
@@ -247,17 +243,8 @@ fn program_arguments_with_socket(
             words.push("--listen".to_owned());
             words.push(socket.to_string_lossy().into_owned());
         }
-        // `:set` ends a value at an unescaped space.
-        let runtime = nvim_runtime
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace(' ', "\\ ");
-        // A Vim literal string: only the quote itself is escaped, by doubling it.
-        let user_file = nvim_user_file.to_string_lossy().replace('\'', "''");
         words.push("-c".to_owned());
-        words.push(format!(
-            "let g:tx_user_file = '{user_file}' | set rtp^={runtime} | runtime plugin/tx.lua"
-        ));
+        words.push(tx_core::host::nvim::startup(nvim_runtime, nvim_user_file));
     }
     words
 }
@@ -471,32 +458,41 @@ fn session_vanished(error: &UiError) -> bool {
     stderr.starts_with("can't find session:") || stderr.starts_with("no such session:")
 }
 
+/// Run a noninteractive Neovim request without letting a stalled init or socket
+/// block the caller. A failed request leaves the caller to use its fallback.
+pub fn run_nvim_quietly(command: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(NVIM_POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Best-effort clean shutdown of an nvim view via its `--listen` socket so its `--embed` server
 /// exits cleanly instead of surviving as a `PPID=1` orphan after `tmux kill-session`.
 fn shutdown_nvim(socket: &str, session_gone: impl Fn() -> bool) {
     let socket_path = Path::new(socket);
     if socket_path.exists()
-        && let Ok(mut child) = Command::new("nvim")
-            .args(["--server", socket, "--remote-send", "<C-\\><C-n>:qa!<CR>"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        && run_nvim_quietly(
+            Command::new("nvim").args(["--server", socket, "--remote-send", "<C-\\><C-n>:qa!<CR>"]),
+            NVIM_REMOTE_TIMEOUT,
+        )
     {
-        let deadline = Instant::now() + NVIM_REMOTE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(NVIM_POLL_INTERVAL);
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
         let exit_deadline = Instant::now() + NVIM_EXIT_WAIT;
         while Instant::now() < exit_deadline && socket_path.exists() && !session_gone() {
             std::thread::sleep(NVIM_POLL_INTERVAL);
@@ -729,11 +725,10 @@ mod tests {
         let arguments = ["/a/plan.md".to_owned()];
         let runtime = Path::new("/d/tx ide/nvim");
         let user_file = Path::new("/c/it's mine/nvim/tx.lua");
-        let expected = [
-            "/a/plan.md",
-            "-c",
-            "let g:tx_user_file = '/c/it''s mine/nvim/tx.lua' | set rtp^=/d/tx\\ ide/nvim | runtime plugin/tx.lua",
-        ];
+        let startup = tx_core::host::nvim::startup(runtime, user_file);
+        assert!(startup.contains("/d/tx ide/nvim"));
+        assert!(startup.contains("/c/it's mine/nvim/tx.lua"));
+        let expected = ["/a/plan.md", "-c", &startup];
         assert_eq!(
             program_arguments("nvim", &arguments, runtime, user_file),
             expected
@@ -759,7 +754,7 @@ mod tests {
                 "--listen",
                 "/run/nvim-doc.sock",
                 "-c",
-                "let g:tx_user_file = '/c/it''s mine/nvim/tx.lua' | set rtp^=/d/tx\\ ide/nvim | runtime plugin/tx.lua",
+                &startup,
             ]
         );
         // Caller-provided --listen is respected without adding a second one.
@@ -821,7 +816,7 @@ mod tests {
                 "nvim",
                 "plan.md",
                 "-c",
-                "let g:tx_user_file = '/c/nvim/tx.lua' | set rtp^=/d/nvim | runtime plugin/tx.lua",
+                &tx_core::host::nvim::startup(Path::new("/d/nvim"), Path::new("/c/nvim/tx.lua")),
             ]
         );
         let shell = SplitRequest {

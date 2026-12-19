@@ -1,5 +1,5 @@
-//! `tx _show <client> focus|attach-to|popup <session> [<pane>]` ([`Ui::show_session`]) and
-//! `tx _attach-into <client> <session> <pane>` (attach-to's Enter, [`Ui::attach_into`]): showing
+//! `tx _show-session <client> focus|attach-to|popup <session> [<pane>]` ([`Ui::show_session`]) and
+//! `tx _attach-to-pane <client> <session> <pane>` (attach-to's Enter, [`Ui::attach_into`]): showing
 //! a session for plugins and key binds that go through `tx`. A failure goes to `client`'s status
 //! line as well.
 
@@ -8,8 +8,9 @@ use tx_core::{TxCore, Verb, VerbError, VerbIo};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 
-const SHOW_USAGE: &str = "usage: tx _show <client> focus|attach-to|popup <session> [<pane>]\n";
-const ATTACH_INTO_USAGE: &str = "usage: tx _attach-into <client> <session> <pane>\n";
+const SHOW_USAGE: &str =
+    "usage: tx _show-session <client> focus|attach-to|popup <session> [<pane>]\n";
+const ATTACH_TO_PANE_USAGE: &str = "usage: tx _attach-to-pane <client> <session> <pane>\n";
 
 fn usage(io: &mut VerbIo<'_>, text: &str) -> Result<i32, VerbError> {
     io.stderr
@@ -29,15 +30,22 @@ fn reported(ui: &Ui, client: &str, session: &str, outcome: Result<(), String>) -
     }
 }
 
-pub struct ShowVerb;
+pub(super) struct ShowSession(pub(super) &'static str);
 
-impl Verb for ShowVerb {
+impl Verb for ShowSession {
     fn name(&self) -> &'static str {
-        "_show"
+        self.0
     }
 
     fn usage(&self) -> &'static str {
-        "_show <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+        match self.0 {
+            "_show" => {
+                "_show <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+            }
+            _ => {
+                "_show-session <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+            }
+        }
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -55,20 +63,27 @@ impl Verb for ShowVerb {
     }
 }
 
-pub struct AttachIntoVerb;
+pub(super) struct AttachToPane(pub(super) &'static str);
 
-impl Verb for AttachIntoVerb {
+impl Verb for AttachToPane {
     fn name(&self) -> &'static str {
-        "_attach-into"
+        self.0
     }
 
     fn usage(&self) -> &'static str {
-        "_attach-into <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
+        match self.0 {
+            "_attach-into" => {
+                "_attach-into <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
+            }
+            _ => {
+                "_attach-to-pane <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
+            }
+        }
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let [client, session, pane] = argv else {
-            return usage(io, ATTACH_INTO_USAGE);
+            return usage(io, ATTACH_TO_PANE_USAGE);
         };
         let ui = Ui::from_core(core);
         let outcome = ui.attach_into(pane, session);

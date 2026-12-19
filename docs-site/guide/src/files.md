@@ -92,8 +92,8 @@ writes).
 
 **`nvim/tx.lua`** is plain Lua, run last in every nvim that a tx view starts (an editor view
 whose program is `nvim`, a diff, a tour): after your own nvim config and after tx's runtime.
-tx's `<leader>aq` and `<leader>aQ` (questions for an agent) are set by then, so the file can
-replace or delete them. Plugins that your own config loads lazily still load after it, and a
+This override also runs when the nvim plugin is disabled. With the plugin enabled, the
+file can replace or delete the `<leader>aq` and `<leader>aQ` question mappings. Plugins that your own config loads lazily still load after it, and a
 tour sets its own keys (`]n`, `[n`, `<leader>cn`, `<leader>cN`, `<leader>cl`) when it opens,
 which is after the file too. An example:
 
@@ -105,7 +105,9 @@ vim.opt.relativenumber = true                             -- an option, for tx's
 vim.keymap.set("n", "<leader>w", "<cmd>write<cr>", { desc = "Save" })
 
 -- tx's own mappings are set by now, so one can be dropped or moved.
-vim.keymap.del({ "n", "x" }, "<leader>aQ")                -- tx-ask: queue a question
+if vim.g.tx_ask_loaded then
+  vim.keymap.del({ "n", "x" }, "<leader>aQ")
+end
 ```
 
 The file applies to newly opened nvim views: `tx update` does not reload it in an nvim that is
@@ -190,6 +192,11 @@ an install that recorded nothing becomes `full`. A recorded preset whose file is
 stop it: its plugins are kept as a list and `"preset": null` is recorded, and so is one whose
 file does not read (named on stderr). Only an install that recorded nothing stops at a `full.yaml`
 that does not read, as every run that implies `full` does.
+
+The Neovim runtime moved from ide into nvim. Run `install --upgrade` to refresh the selection.
+The ide and full presets include nvim. A recorded explicit list containing ide gains nvim
+once if the old ide bundle supplied the runtime. Custom presets keep their exact selection.
+If yours names individual plugins, include nvim for editor integration and tours.
 
 Each file goes in through a temporary file and a rename, so a program that is running keeps the
 file it started from, and a file that did not change is left alone. A file a plugin no longer

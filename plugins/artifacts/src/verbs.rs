@@ -703,11 +703,15 @@ impl Ctx<'_, '_> {
             self.editor,
         )?;
         let line = match &artifact.kind {
-            Kind::Diff { base, .. } => format!(
-                "Opened diff artifact {artifact_id} in nvim view '{}' (diffview vs {} in {})",
+            Kind::Diff { base, .. } if view.kind == tx_client::views::ViewKind::Diff => format!(
+                "Opened diff artifact {artifact_id} in nvim view '{}' (base {} in {})",
                 view.name,
                 &base[..base.len().min(7)],
                 view.working_directory.display()
+            ),
+            Kind::Diff { .. } => format!(
+                "Opened diff artifact {artifact_id} as a patch in view '{}'",
+                view.name
             ),
             _ => format!(
                 "Opened artifact {artifact_id} in nvim view '{}' ({})",

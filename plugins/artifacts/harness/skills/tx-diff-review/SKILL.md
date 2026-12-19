@@ -19,7 +19,8 @@ tx artifact open <id>                                                     # a bo
   `--base <sha>` to choose another). Never base on `main` itself — once main moves ahead,
   every commit you don't have shows as a deletion.
 - `open` rewrites the patch and opens a view of kind `diff` running `DiffviewOpen <base>` in the
-  worktree; `--tag <tag>` gives the view your scope tag, so the pair surfaces together in the
+  worktree. Without Neovim integration or Diffview, the editor shows the saved patch.
+  `--tag <tag>` gives the view your scope tag, so the pair surfaces together in the
   operator's filters.
 - The patch under `tx artifact path <id>` outlives the worktree: opened after the worktree is
   gone, tx checks the base out into a temporary worktree and applies the patch.

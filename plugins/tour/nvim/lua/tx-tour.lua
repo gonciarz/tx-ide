@@ -3,8 +3,39 @@
 -- ({file, line, label, message, severity}) and opens at stop 1. Spawned by
 -- `tx artifact open` on a tour artifact, or applied into a running nvim over RPC
 -- by the tx-code-tours skill's apply_tour.py.
+local clear_active
+local cleared_list
+
+local function quickfix_version(id)
+  return vim.fn.getqflist({ id = id, changedtick = 0 }).changedtick
+end
+
+-- A buffer-local mapping can hide the global mapping that the tour replaces.
+local function global_mappings()
+  local mappings = {}
+  for _, mapping in ipairs(vim.fn.maplist()) do
+    if mapping.buffer == 0 and (mapping.mode == "n" or mapping.mode == " ") then
+      mappings[mapping.lhsraw] = mapping
+    end
+  end
+  return mappings
+end
+
+local function select_quickfix(id)
+  local target = vim.fn.getqflist({ id = id, nr = 0 }).nr
+  if target and target > 0 then
+    local offset = target - vim.fn.getqflist({ nr = 0 }).nr
+    if offset ~= 0 then
+      vim.cmd(("silent %s %d"):format(offset > 0 and "cnewer" or "colder", math.abs(offset)))
+    end
+  end
+end
+
 return function(stops_path)
   local tour_stops = dofile(stops_path)
+  if clear_active then
+    clear_active()
+  end
   local namespace = vim.api.nvim_create_namespace("tx_code_tour")
   vim.diagnostic.reset(namespace)
 
@@ -59,14 +90,19 @@ return function(stops_path)
     namespace = namespace,
     stops = tour_stops,
   }
-  _G.__tx_code_tour = tour_state
 
-  local function set_quickfix()
-    vim.fn.setqflist({}, " ", {
-      title = "Code tour",
-      items = quickfix_items,
-    })
+  -- Reuse the cleared slot unless someone has edited it. Appending on every
+  -- refresh would eventually evict the operator's lists from quickfix history.
+  local previous_list = vim.fn.getqflist({ id = 0 }).id
+  if cleared_list and quickfix_version(cleared_list.id) == cleared_list.version then
+    select_quickfix(cleared_list.id)
+    vim.fn.setqflist({}, "r", { title = "Code tour", items = quickfix_items })
+  else
+    vim.fn.setqflist({}, " ", { nr = "$", title = "Code tour", items = quickfix_items })
   end
+  cleared_list = nil
+  local tour_list = vim.fn.getqflist({ id = 0 }).id
+  local tour_version = quickfix_version(tour_list)
 
   local function open_stop(index)
     if index < 1 or index > #tour_state.stops then
@@ -102,15 +138,21 @@ return function(stops_path)
     return tour_state.index
   end
 
-  set_quickfix()
+  local previous = global_mappings()
+  local bindings = {}
+  local function bind(key, callback, options)
+    local raw = vim.api.nvim_replace_termcodes(key, true, true, true)
+    bindings[raw] = { previous = previous[raw], callback = callback }
+    vim.keymap.set("n", key, callback, options)
+  end
 
-  vim.keymap.set("n", "]n", function()
+  bind("]n", function()
     open_stop(current_index() + vim.v.count1)
   end, { desc = "Next tour stop" })
-  vim.keymap.set("n", "[n", function()
+  bind("[n", function()
     open_stop(current_index() - vim.v.count1)
   end, { desc = "Previous tour stop" })
-  vim.keymap.set("n", "<leader>cn", function()
+  bind("<leader>cn", function()
     vim.diagnostic.open_float(nil, {
       namespace = namespace,
       scope = "line",
@@ -118,23 +160,41 @@ return function(stops_path)
       source = false,
     })
   end, { desc = "Show tour note" })
-  vim.keymap.set("n", "<leader>cN", function()
+  bind("<leader>cN", function()
     open_stop(1)
   end, { desc = "Restart code tour" })
-  vim.keymap.set("n", "<leader>cl", function()
-    set_quickfix()
+  bind("<leader>cl", function()
+    select_quickfix(tour_list)
     vim.cmd("copen")
     vim.wo.wrap = true
   end, { desc = "List tour stops" })
 
-  vim.api.nvim_create_user_command("TourClear", function()
+  clear_active = function()
     vim.diagnostic.reset(namespace)
-    vim.fn.setqflist({}, "f")
-    for _, mapping in ipairs({ "]n", "[n", "<leader>cn", "<leader>cN", "<leader>cl" }) do
-      vim.keymap.del("n", mapping)
+    local current = global_mappings()
+    for raw, binding in pairs(bindings) do
+      local mapping = current[raw]
+      if mapping and mapping.callback == binding.callback then
+        vim.keymap.del("n", mapping.lhs)
+        if binding.previous then
+          vim.fn.mapset("n", false, binding.previous)
+        end
+      end
     end
-    _G.__tx_code_tour = nil
-  end, { force = true })
+
+    -- The "f" action would free the operator's entire quickfix history.
+    local selected = vim.fn.getqflist({ id = 0 }).id
+    if quickfix_version(tour_list) == tour_version then
+      vim.fn.setqflist({}, "r", { id = tour_list, items = {}, title = "" })
+      cleared_list = { id = tour_list, version = quickfix_version(tour_list) }
+      if selected == tour_list and previous_list ~= 0 then
+        select_quickfix(previous_list)
+      end
+    end
+    vim.api.nvim_del_user_command("TourClear")
+    clear_active = nil
+  end
+  vim.api.nvim_create_user_command("TourClear", clear_active, {})
 
   open_stop(1)
   return "tour applied"

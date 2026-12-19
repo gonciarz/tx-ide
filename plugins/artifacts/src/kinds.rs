@@ -99,16 +99,14 @@ impl Cleanup {
     }
 }
 
-/// nvim's arguments for a diff: diffview against `base`, then, on `VimEnter` (once every `-c` has
-/// run, tx-client's runtime one included), tx-client's `tx-diffview-focus` moves focus from the
-/// file panel to the working-tree side, where `i` edits. `++nested` lets the window change fire
-/// its own autocommands.
-fn diffview_arguments(base: &str) -> Vec<String> {
+/// Check the actual editor after init. A bare Neovim can always show the saved patch.
+/// VimEnter runs after tx has put the focus helper on the runtimepath.
+fn diffview_arguments(base: &str, current: &Path) -> Vec<String> {
+    let base = serde_json::to_string(base).unwrap();
+    let patch = serde_json::to_string(&current.to_string_lossy()).unwrap();
     vec![
         "-c".to_owned(),
-        format!("DiffviewOpen {base}"),
-        "-c".to_owned(),
-        "autocmd VimEnter * ++once ++nested lua require('tx-diffview-focus')()".to_owned(),
+        format!("autocmd VimEnter * ++once ++nested lua require('tx-diffview-focus')({base}, {patch})"),
     ]
 }
 
@@ -211,6 +209,16 @@ pub fn patch(worktree: &Path, base: &str) -> Result<Vec<u8>, KindError> {
     Ok(out)
 }
 
+/// Open a document or a saved patch directly, without creating a checkout.
+pub fn file_view(path: &Path) -> Opened {
+    Opened {
+        working_directory: path.parent().expect("a file has a directory").to_path_buf(),
+        arguments: vec![path.to_string_lossy().into_owned()],
+        diffview: false,
+        cleanup: None,
+    }
+}
+
 /// The view for the artifact. `current` is its working copy (`current<ext>`); `worktrees_root`
 /// is where a diff's temporary worktree goes when its own is gone.
 pub fn open(
@@ -218,12 +226,6 @@ pub fn open(
     current: &Path,
     worktrees_root: &Path,
 ) -> Result<Opened, KindError> {
-    let file_view = |path: &Path| Opened {
-        working_directory: path.parent().expect("a file has a directory").to_path_buf(),
-        arguments: vec![path.to_string_lossy().into_owned()],
-        diffview: false,
-        cleanup: None,
-    };
     let Kind::Diff {
         worktree,
         base,
@@ -234,7 +236,7 @@ pub fn open(
     };
     let diffview = |working_directory: PathBuf, cleanup: Option<Cleanup>| Opened {
         working_directory,
-        arguments: diffview_arguments(base),
+        arguments: diffview_arguments(base, current),
         diffview: true,
         cleanup,
     };
@@ -542,20 +544,13 @@ mod tests {
         let artifact = artifact("d1234567-rest", kind, DIFF_PATCH);
         let worktrees_root = dir.parent().unwrap().join("worktrees");
         let live = open(&artifact, &current, &worktrees_root).unwrap();
-        assert_eq!(
-            live,
-            Opened {
-                working_directory: worktree.clone(),
-                arguments: vec![
-                    "-c".into(),
-                    format!("DiffviewOpen {base}"),
-                    "-c".into(),
-                    "autocmd VimEnter * ++once ++nested lua require('tx-diffview-focus')()".into(),
-                ],
-                diffview: true,
-                cleanup: None,
-            }
-        );
+        assert_eq!(live.working_directory, *worktree);
+        assert!(live.diffview);
+        assert_eq!(live.cleanup, None);
+        assert_eq!(live.arguments[0], "-c");
+        assert!(live.arguments[1].contains(base));
+        assert!(live.arguments[1].contains("tx-diffview-focus"));
+        assert!(live.arguments[1].contains(current.to_str().unwrap()));
 
         git_ok(
             main,

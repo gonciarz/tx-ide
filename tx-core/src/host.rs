@@ -5,5 +5,6 @@
 pub mod args;
 pub mod bundle;
 pub mod engine_program;
+pub mod nvim;
 pub mod setup;
 pub mod user_config;

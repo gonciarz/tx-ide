@@ -1,9 +1,11 @@
-//! An artifact's nvim view, bound to the artifact through `@tx-view-bound`: for a document a
+//! An artifact's editor view, bound to the artifact through `@tx-view-bound`: for a document a
 //! tx-client view of kind `editor` running the editor on `current<ext>`; for a diff one of kind
 //! `diff` running diffview against the base in the worktree (`kinds::open` decides). No core
 //! record. Shared by `artifact open` and prefix+a.
 
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use tx_client::tmux::Ui;
 use tx_client::views::{self, View, ViewKind, ViewRequest, sanitize};
@@ -73,6 +75,31 @@ fn failed(error: impl std::fmt::Display) -> VerbError {
     VerbError::Failed(error.to_string())
 }
 
+/// A live checkout needs no preparation. Only probe a configured Neovim ahead of
+/// time when opening the diff would otherwise create a temporary worktree.
+fn use_diffview(ui: &Ui, editor: &str, artifact: &Artifact) -> bool {
+    let Some(worktree) = artifact.kind.worktree() else {
+        return false;
+    };
+    if !views::is_nvim(editor) || !ui.nvim_runtime().join("plugin/tx.lua").is_file() {
+        return false;
+    }
+    worktree.is_dir()
+        || views::run_nvim_quietly(
+            Command::new(editor).args([
+                "--headless",
+                "-n",
+                "-i",
+                "NONE",
+                "-c",
+                "if exists(':DiffviewOpen') != 2 | cquit | endif",
+                "-c",
+                "qa!",
+            ]),
+            Duration::from_secs(5),
+        )
+}
+
 /// Starts the view, bound to the artifact, and logs the open. Close steps left by earlier views
 /// of the artifact that have ended run first; the one this open leaves (a diff's temporary
 /// worktree) is recorded under the view's name. `cwd` overrides where a document's editor runs.
@@ -92,7 +119,9 @@ pub fn open(
     artifacts
         .close_stale(&artifact.id, &|name| ui.has_session(name))
         .map_err(failed)?;
-    let (artifact, opened) = artifacts.open(&artifact.id, &actor).map_err(failed)?;
+    let (artifact, opened) = artifacts
+        .open(&artifact.id, &actor, use_diffview(ui, editor, artifact))
+        .map_err(failed)?;
     let tags = tags
         .or_else(|| (!opener.tags.is_empty()).then(|| opener.tags.clone()))
         .unwrap_or_else(|| vec!["artifact".to_owned()]);

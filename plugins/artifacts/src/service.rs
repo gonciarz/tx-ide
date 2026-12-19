@@ -540,14 +540,23 @@ impl ArtifactService {
     /// Decide the view for an artifact: a diff whose worktree exists is re-snapshotted first (so
     /// the view and the record agree), then the kind says where nvim runs and what it opens. The
     /// caller starts the view, records the close step and logs the open.
-    pub fn open(&self, artifact_id: &str, session_id: &str) -> Result<(Artifact, Opened)> {
+    pub fn open(
+        &self,
+        artifact_id: &str,
+        session_id: &str,
+        use_diffview: bool,
+    ) -> Result<(Artifact, Opened)> {
         let _lock = self.lock(artifact_id)?;
         let mut artifact = self.require(artifact_id)?;
         if artifact.kind.worktree().is_some_and(Path::is_dir) {
             artifact = self.refresh(artifact, session_id, None)?;
         }
         let current = self.files.current_path(&artifact);
-        let opened = kinds::open(&artifact, &current, &self.worktrees_root())?;
+        let opened = if use_diffview {
+            kinds::open(&artifact, &current, &self.worktrees_root())?
+        } else {
+            kinds::file_view(&current)
+        };
         Ok((artifact, opened))
     }
 

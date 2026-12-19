@@ -157,6 +157,19 @@ pub(super) fn choose<'a>(
             let footer = match &search {
                 Some(text) => format!("Search: {text}█"),
                 None if !message.is_empty() => message.clone(),
+                None if instance.server != instances[0].server => {
+                    let prefix = &session.prefix;
+                    if instance.switch_key.is_empty() {
+                        format!(
+                            " {prefix} d returns here   ·   No switcher there   │   Enter switch   q cancel"
+                        )
+                    } else {
+                        format!(
+                            " {prefix} {} opens the tree there   │   +/− tree   Tab instance   Enter switch   q cancel",
+                            instance.switch_key
+                        )
+                    }
+                }
                 None => HELP.into(),
             };
             terminal.draw(|frame| {

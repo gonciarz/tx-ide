@@ -244,6 +244,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
         "{}",
         tree()
     );
+    assert!(tree().contains("C-a d returns here"), "{}", tree());
     press(&source, "outer", &["Down", "Down", "Enter"]);
     assert!(
         source.wait_for(5, || !client_on(&target, "second").is_empty()),
@@ -258,6 +259,17 @@ fn switch_to_a_view_on_another_instance_and_back() {
         tree()
     );
     assert!(client_on(&target, "second").is_empty());
+    assert_eq!(
+        source.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            "=original:",
+            "#{pane_in_mode}"
+        ]),
+        "0",
+        "the handoff left the launcher’s exit status in view mode"
+    );
 }
 
 /// Attach-to started on both screens at once: each Enter attaches its own screen's pick.

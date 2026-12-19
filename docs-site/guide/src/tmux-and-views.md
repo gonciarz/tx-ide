@@ -182,8 +182,10 @@ toggle the active pane preview, and **q** or **Esc** to leave.
 
 To visit a test build, select its instance and press Enter to go to its most recently attached
 view. An instance without views opens its most recently attached session. To return to a specific
-view, use prefix+s in the test build and expand the original instance. If the test build lacks
-the switcher, detach with its **prefix+d** to return. The terminal attaches directly to each
+view, use the test build’s switcher and expand the original instance. Check the footer before
+switching. It shows the destination’s prefix and the key to open its tree. If that build lacks
+the switcher, detach with its **prefix+d** to return. For example, `C-b d` means press Ctrl+b,
+release both keys, then press d. The terminal attaches directly to each
 server. Other clients stay attached where they were.
 
 Instances use Unix sockets. The switcher asks `lsof` for this user's tmux sockets and checks

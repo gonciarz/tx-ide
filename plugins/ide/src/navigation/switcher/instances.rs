@@ -15,6 +15,7 @@ pub(super) struct Session {
     pub id: String,
     pub name: String,
     pub kind: String,
+    pub prefix: String,
     pub windows: String,
     pub attached: bool,
     last_attached: u64,
@@ -23,7 +24,7 @@ pub(super) struct Session {
 pub(super) struct Instance {
     pub socket: String,
     pub server: u32,
-    pub switcher: bool,
+    pub switch_key: String,
     pub views: Vec<Session>,
     // A test IDE can be running before it has a view. Keep only its landing session.
     pub landing: Session,
@@ -65,23 +66,37 @@ fn tmux(socket: &str, arguments: &[&str]) -> Option<String> {
 }
 
 const TX_FILTER: &str = "#{&&:#{@tx-bin},#{&&:#{@tx-data},#{@tx-arguments}}}";
-const FORMAT: &str = "#{pid}\t#{?@tx-key-ide-views,1,0}\t#{session_id}\t#{session_last_attached}\t#{session_windows}\t#{session_attached}\t#{@tx-view}\t#{@tx-view-kind}\t#{session_name}";
+const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{session_windows}\t#{session_attached}\t#{@tx-view}\t#{@tx-view-kind}\t#{session_name}";
 
 impl Instance {
     pub fn read(socket: &str) -> Option<Self> {
         let listing = tmux(socket, &["list-sessions", "-f", TX_FILTER, "-F", FORMAT])?;
         let (server, rest) = listing.split_once('\t')?;
+        let (switch_key, _) = rest.split_once('\t')?;
         let mut views = Vec::new();
         let mut fallback = None::<Session>;
         for line in listing.lines() {
-            let fields: Vec<_> = line.splitn(9, '\t').collect();
-            let [_, _, id, last, windows, attached, marker, kind, name] = fields.as_slice() else {
+            let fields: Vec<_> = line.splitn(10, '\t').collect();
+            let [
+                _,
+                _,
+                prefix,
+                id,
+                last,
+                windows,
+                attached,
+                marker,
+                kind,
+                name,
+            ] = fields.as_slice()
+            else {
                 continue;
             };
             let session = Session {
                 id: id.to_string(),
                 name: name.to_string(),
                 kind: kind.to_string(),
+                prefix: prefix.to_string(),
                 windows: windows.to_string(),
                 attached: *attached != "0",
                 last_attached: last.parse().unwrap_or(0),
@@ -105,7 +120,7 @@ impl Instance {
         Some(Self {
             socket: socket.to_owned(),
             server: server.parse().ok()?,
-            switcher: rest.starts_with("1\t"),
+            switch_key: switch_key.to_owned(),
             views,
             landing,
         })

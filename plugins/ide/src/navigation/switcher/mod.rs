@@ -60,7 +60,7 @@ fn handoff(destination: &Instance, target: &str, source: &Instance, current: &st
         shell_quote(&source.socket),
         shell_quote(&format!("={current}"))
     );
-    if destination.switcher {
+    if !destination.switch_key.is_empty() {
         format!("unset TMUX; tmux -N -S {socket} has-session -t {target} && exec {enter}; {resume}")
     } else {
         format!("unset TMUX; {enter}; {resume}")

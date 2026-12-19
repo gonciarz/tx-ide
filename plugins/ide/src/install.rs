@@ -363,8 +363,8 @@ fn stock_lines<'a>(stock: &'a str, taken: &[&Declared]) -> Vec<&'a str> {
 }
 
 /// Gives a running server tmux's own binding back for every key of `taken` that tmux binds
-/// itself: tx ships tmux's keys as they are, so a key a plugin's action has left (moved, set to
-/// `null`, its plugin disabled) is tmux's again at once, not only after the server restarts.
+/// itself. When an action moves, is set to `null` or its plugin is disabled, tmux gets the key
+/// back immediately.
 /// Called after [`take_back`] and before the config is sourced, so a key another action took in
 /// the same update, or one the user's own `tmux.conf` binds, still ends up with that binding.
 /// tmux is asked only when a key was taken back, and reads its own lines back from a file, since
@@ -647,7 +647,7 @@ impl Updater for IdeUpdater {
 /// restarts. The key options (`@tx-key-…`) go with the other options.
 fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
     let installed = core.config().directories.data.join(KEYS_INSTALLED);
-    let entries = match std::fs::read_to_string(&installed) {
+    let mut entries = match std::fs::read_to_string(&installed) {
         Ok(text) => parse_installed(&text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_failed(&installed)(error)),
@@ -657,8 +657,12 @@ fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
     let mut out = format!("{RESET}\n");
     let ui = Ui::from_core(core);
     if ui.quiet(&["list-sessions"]).0 {
-        for (_, declared) in &entries {
+        for (_, declared) in &mut entries {
             take_back(&ui, declared);
+            // The IDE config unbound tmux's send-prefix key when it changed the prefix.
+            if declared.unset.iter().any(|option| option == "prefix") {
+                declared.keys.push("C-b".to_owned());
+            }
         }
         let taken: Vec<&Declared> = entries.iter().map(|(_, declared)| declared).collect();
         if let Err(error) = restore_stock(core, &ui, &taken) {

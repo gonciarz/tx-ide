@@ -31,7 +31,10 @@ fn exe() -> PathBuf {
 
 /// Every default key, as the updater hands them to the fragments: fragment order (`ide` first,
 /// then by name), then each plugin's settings order.
-const DEFAULT_KEYS: &str = "set -g @tx-key-ide-pane_left 'C-h'\n\
+const DEFAULT_KEYS: &str = "set -g @tx-key-ide-send_prefix 'C-a'\n\
+     set -g @tx-key-ide-split_right '|'\n\
+     set -g @tx-key-ide-split_below '-'\n\
+     set -g @tx-key-ide-pane_left 'C-h'\n\
      set -g @tx-key-ide-pane_down 'C-j'\n\
      set -g @tx-key-ide-pane_up 'C-k'\n\
      set -g @tx-key-ide-pane_right 'C-l'\n\
@@ -348,7 +351,7 @@ fn update_materialises_resources() {
             .filter_map(|field| field.strip_prefix("keys=").or(field.strip_prefix("root=")))
             .flat_map(str::split_whitespace)
             .collect();
-        let first = if key.ends_with('-') {
+        let first = if tx_core::keys::is_modifiers(key) {
             format!("{key}1")
         } else {
             key.to_owned()
@@ -483,11 +486,21 @@ fn update_fragment_loads() {
     assert!(bound("prefix", "a").contains("tmux-artifact-menu"));
     assert!(bound("prefix", "T").contains("_timeline-open"));
     assert!(bound("prefix", "m").contains("_home-open"));
-    // Stock tmux keys stay; every tx key is bound from the option the updater wrote, with its note.
-    assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-b");
-    assert!(bound("prefix", "-").contains("delete-buffer"));
+    assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-a");
+    assert!(bound("prefix", "C-a").contains("send-prefix"));
+    assert!(bound("prefix", "C-b").is_empty());
+    for (key, direction) in [("|", "-h"), ("-", "-v")] {
+        let binding = bound("prefix", key);
+        assert!(
+            binding.contains(&format!("split-window {direction}")),
+            "{binding}"
+        );
+        assert!(binding.contains("#{pane_current_path}"), "{binding}");
+    }
+    for key in ["%", "\""] {
+        assert!(bound("prefix", key).contains("split-window"));
+    }
     assert!(bound("prefix", "l").contains("last-window"));
-    assert!(bound("prefix", "|").is_empty());
     assert!(bound("prefix", "M-1").contains("select-layout"));
     assert_eq!(
         cli.tmux_out(&["show-option", "-gv", "@tx-key-picker-open"]),
@@ -512,6 +525,9 @@ fn update_fragment_loads() {
         "Show the shortcuts",
         "Artifacts of this session",
         "Send C-h to the program",
+        "Send the prefix to the program",
+        "Split side by side",
+        "Split top and bottom",
     ] {
         assert!(notes.contains(note), "{note}: {notes}");
     }
@@ -522,7 +538,7 @@ fn update_fragment_loads() {
         .to_owned();
     assert!(
         ide.starts_with(
-            "ide\tkeys=C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
+            "ide\tkeys=C-a | - C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
         ),
         "{ide:?}"
     );
@@ -1673,7 +1689,8 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
     cli.write_yaml(
         "plugins:\n  picker: { settings: { keys: { open: p } } }\n  \
          kill: { settings: { keys: { kill: null } } }\n  \
-         ide: { settings: { keys: { pane_left: M-h, select_pane: C-M- } } }\n",
+         ide: { settings: { keys: { pane_left: M-h, select_pane: C-M-, \
+         split_below: null, split_right: v } } }\n",
     );
     let out = cli.ok(&["update"]);
     assert!(out.contains("reloaded"), "{out:?}");
@@ -1685,6 +1702,9 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
         cli.tmux_out(&["show-option", "-gv", "@tx-key-kill-kill"]),
         ""
     );
+    assert!(bound("prefix", "-").contains("delete-buffer"));
+    assert!(bound("prefix", "|").is_empty());
+    assert!(bound("prefix", "v").contains("split-window -h"));
     assert!(bound("root", "M-h").contains("tmux-nav"));
     assert!(bound("prefix", "M-h").contains("send-prefix"));
     assert!(!bound("root", "C-h").contains("tmux-nav"));
@@ -1876,12 +1896,12 @@ fn the_users_tmux_conf_is_sourced_last_and_wins() {
     );
     // A missing file is silent.
     start_server(&cli);
-    assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-b");
+    assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-a");
     cli.tmux(&["kill-server"]);
 
     std::fs::write(
         config.join("tmux.conf"),
-        "set -g prefix C-a\nbind t display-message mine\n",
+        "set -g prefix C-s\nbind t display-message mine\nbind | display-message custom-split\n",
     )
     .unwrap();
     assert!(
@@ -1890,10 +1910,13 @@ fn the_users_tmux_conf_is_sourced_last_and_wins() {
             .success()
     );
     let mine = || {
-        cli.tmux_out(&["show-option", "-gv", "prefix"]) == "C-a"
+        cli.tmux_out(&["show-option", "-gv", "prefix"]) == "C-s"
             && cli
                 .tmux_out(&["list-keys", "-T", "prefix", "t"])
                 .contains("mine")
+            && cli
+                .tmux_out(&["list-keys", "-T", "prefix", "|"])
+                .contains("custom-split")
     };
     assert!(cli.wait_for(5, mine), "the user's file lost on start");
     assert!(update().contains("reloaded"));
@@ -1926,6 +1949,13 @@ fn one_key_for_two_actions_is_refused_naming_both_settings() {
          home: { settings: { keys: { open: c-t } } }\n",
     );
     assert!(cli.fails(&["update"], 1).contains("is set for both"));
+    cli.write_yaml("plugins:\n  picker: { settings: { keys: { open: C-a } } }\n");
+    let stderr = cli.fails(&["update"], 1);
+    assert!(stderr.contains("prefix+C-a is set for both"), "{stderr}");
+    assert!(
+        stderr.contains("plugins.ide.settings.keys.send_prefix"),
+        "{stderr}"
+    );
     // The root table and the prefix table are separate: only the same table collides.
     cli.write_yaml("plugins:\n  ide: { settings: { keys: { scroll_up: C-d } } }\n");
     let stderr = cli.fails(&["update"], 1);
@@ -1940,7 +1970,7 @@ fn a_key_ending_in_a_dash_is_recorded_and_collides_as_one_key() {
     let cli = Cli::new();
     cli.write_yaml(
         "plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n  \
-         ide: { settings: { keys: { scroll_up: C-- } } }\n",
+         ide: { settings: { keys: { scroll_up: C--, split_below: null } } }\n",
     );
     cli.ok(&["update"]);
     let installed = installed(&cli);
@@ -1953,12 +1983,13 @@ fn a_key_ending_in_a_dash_is_recorded_and_collides_as_one_key() {
         ide.contains(" C-- ") && !ide.contains("C--1") && ide.contains("M-1 "),
         "{ide:?}"
     );
-    cli.write_yaml(
-        "plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n  \
-         home: { settings: { keys: { open: \"-\" } } }\n",
-    );
+    cli.write_yaml("plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n");
     let stderr = cli.fails(&["update"], 1);
     assert!(stderr.contains("prefix+- is set for both"), "{stderr}");
+    assert!(
+        stderr.contains("plugins.ide.settings.keys.split_below"),
+        "{stderr}"
+    );
 }
 
 /// An error in the user's own tmux.conf is reported as tmux words it, file and line, and the
@@ -2050,8 +2081,7 @@ fn a_record_without_root_keys_gets_the_restart_hint() {
     cli.tmux(&["kill-server"]);
 }
 
-/// tx ships tmux's own keys, so a key an action leaves is tmux's again at once: the update gives
-/// the running server tmux's own binding back, and leaves nothing beside the socket.
+/// The update restores tmux's binding on a running server and leaves nothing beside the socket.
 #[test]
 fn a_key_an_action_leaves_gets_the_binding_of_tmux_back_without_a_restart() {
     require_tmux!();
@@ -2112,6 +2142,7 @@ fn retiring_the_ide_gives_the_prefix_table_back_to_tmux() {
     assert!(stock.status.success());
     cli.write_yaml(&config_disabling("ide"));
     cli.ok(&["update"]);
+    assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-b");
     assert_eq!(
         cli.tmux_out(&["list-keys", "-T", "prefix"]),
         String::from_utf8(stock.stdout).unwrap().trim()

@@ -39,9 +39,7 @@
 #        <file>.bak.<stamp> first, everything else in them (the Claude statusLine included)
 #        stays as it is;
 #      - tx doctor --fix-hooks removes what older tx versions wired (when chat is selected).
-#   What is left for you to do is printed at the end. It follows the run: what step 5 kept or
-#   left of an install from before tx shipped tmux's own keys (the C-a prefix, the values
-#   `tx config --minimize` drops), and the old install only where there is one.
+#   The closing notes cover defaults an older install pinned and any old install still present.
 #
 # Honoured: $HOME, $CARGO_INSTALL_ROOT, $CARGO_TARGET_DIR, $TX_APPNAME, $TX_CONFIG_DIR,
 # $TX_DATA_DIR, $XDG_CONFIG_HOME, $XDG_DATA_HOME (tx's directories), $TX_IDE_HOME (the old home,
@@ -439,7 +437,7 @@ fi
 
 # === 7: the operator's nvim and tmux config ===
 # config/ holds one person's editor, default-server tmux config and keys for the IDE's own tmux
-# server (tx ships tmux's stock keys and sources <config>/tmux.conf last); tx needs none of them.
+# server (tx sources <config>/tmux.conf last); tx needs none of them.
 # The links make them live. A link already pointing there is left alone; a link elsewhere is
 # replaced; a real directory or file is moved aside first.
 header "Dotfiles (~/.config/nvim, ~/.tmux.conf and $TX_CONFIG/tmux.conf)"
@@ -632,35 +630,8 @@ else
 fi
 
 # === Final ===
-# What step 5 said of an install from before tx shipped tmux's own keys and kept its defaults out
-# of config.yaml: the line of update step 3, which ends in what it did with the old prefix, and
-# the notice that counts the values `tx config --minimize` drops. A dry run ran no update, and a
-# fresh install has neither line.
+# Step 5 reports how many values an older install pinned in config.yaml.
 UPGRADE_NOTES=()
-# The one file under <config> an update writes unasked, named only when this run wrote it.
-KEPT_PREFIX=""
-OLD_KEYS="The | and - splits and the h j k l resize keys tx shipped before went with the prefix:
-    copy the ones you want from $REPO/config/tx-ide/tmux.conf into that file. A
-    server already running keeps its keys until it restarts."
-case "$(grep -m 1 '^update 3: ' <<<"${UPDATE_OUTPUT:-}")" in
-*"which keeps your C-a prefix")
-  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. This run kept your C-a prefix in
-    $TX_CONFIG/tmux.conf, which it wrote this once: the file is yours, to edit, or
-    to delete for C-b." "$OLD_KEYS")
-  KEPT_PREFIX=", and
-    this upgrade, once: the tmux.conf that keeps your C-a prefix"
-  ;;
-*"it sets no prefix, so the prefix is now C-b")
-  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. Your own $TX_CONFIG/tmux.conf
-    was left as it is and sets no prefix, so the IDE's prefix is now C-b: the three lines
-    that keep C-a are under \`tx update\` above, for you to add to that file." "$OLD_KEYS")
-  ;;
-*"so the prefix is now C-b")
-  UPGRADE_NOTES+=("tx now ships tmux's own keys and prefix, C-b. $TX_CONFIG/tmux.conf could not
-    be written, so the IDE's prefix is now C-b: the three lines that keep C-a are under
-    \`tx update\` above, for you to add to that file." "$OLD_KEYS")
-  ;;
-esac
 repeated=$(sed -n 's/^.*: \([0-9][0-9]*\) of its values only repeat tx.s defaults.*$/\1/p' <<<"${UPDATE_OUTPUT:-}" | head -n 1)
 if [[ -n "$repeated" ]]; then
   UPGRADE_NOTES+=("$repeated of the values in $TX_CONFIG_FILE only repeat tx's
@@ -715,12 +686,12 @@ cat <<EOF
 ${B}Your own config:${X}
   - $DOTFILES
   - $TX_CONFIG is yours, and tx never writes there on its own: only what you run does
-    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`)$KEPT_PREFIX.
+    (\`tx switch\`, a settings panel, \`tx config --minimize\`, \`tx layout save\`).
     What you put there wins over tx's defaults:
       config.yaml     settings, only the keys you change (\`tx config\` shows the result,
                       \`tx config --defaults\` every key)
       tmux.conf       loaded last by the IDE's tmux server: prefix, bindings, status bar.
-                      Without it the IDE's keys are tmux's own, and the prefix is C-b.
+                      The IDE defaults to C-a. Follow it with | or - to split in the pane's directory.
       nvim/tx.lua     run last in every nvim view: mappings over tx's own
       harness/, layouts/, themes/, presets/, plugins/
                       your agents, roles, skills, MCP servers, layouts, themes, presets, plugins

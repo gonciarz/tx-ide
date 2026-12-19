@@ -13,7 +13,7 @@ outlives the pane you started it from.
   **viewer** (bottom right) and the session you pick appears *inside the viewer*; the lesson
   and the shell stay where they are. Picking another session later swaps what the viewer
   shows — the session it showed keeps running in the background.
-- `tx ls` lists sessions in the shell. `prefix+s` shows every tmux session in a tree.
+- `tx ls` lists sessions in the shell. `prefix+S` shows every tmux session in a tree.
 - `prefix+e` opens a small popup form to rename a session or edit its tags and group: a `Name`
   field, a `Tags` field (comma-separated) and a `Group` field. It is modal like vim and opens in
   normal mode: `j`/`k` (or Tab) switch field, `h`/`l` move along the text, `i`/`a`/`A` type,

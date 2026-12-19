@@ -3,6 +3,7 @@
 
 pub mod screens;
 pub mod sessions;
+pub(crate) mod switcher;
 
 use std::sync::Arc;
 

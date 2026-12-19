@@ -167,6 +167,30 @@ safe to call from inside the caller's own popup. The popup is opened from a back
 `run-shell` that first closes the caller's popup, because a client shows one popup at a time and
 tmux silently drops a popup asked for while another is up.
 
+## Switching views and local instances
+
+Press **prefix+s** to see a tree of running tx instances. Each instance occupies the place of
+a tmux session and each view the place of a window. The current instance comes first, expanded,
+with `*` on your view. Other instances start collapsed. **prefix+S** still opens tmux’s full
+labelled tree, including agents, windows and panes.
+
+Use the arrows to move and **Enter** to switch, or press a row’s digit to choose it immediately.
+**Tab** jumps to the next instance. Press **+** to see its views and **-** to collapse it.
+**Ctrl+s** searches names across the whole tree, including collapsed views. Enter finishes
+the search and a second Enter switches. Use **n** and **N** to repeat the search, **v** to
+toggle the active pane preview, and **q** or **Esc** to leave.
+
+To visit a test build, select its instance and press Enter to go to its most recently attached
+view. An instance without views opens its most recently attached session. To return to a specific
+view, use prefix+s in the test build and expand the original instance. If the test build lacks
+the switcher, detach with its **prefix+d** to return. The terminal attaches directly to each
+server. Other clients stay attached where they were.
+
+Instances use Unix sockets. The switcher asks `lsof` for this user's tmux sockets and checks
+each server for the IDE options installed by `tx update`. This includes different application
+names, run directories and explicit `--socket` overrides. Without `lsof`, local views still
+work. See [Files and directories](files.md#resolution) for isolating test builds.
+
 ## Keys
 
 The IDE prefix is `C-a` (Ctrl+a). Release Ctrl before pressing the next key. For example,
@@ -189,7 +213,8 @@ replace `l` for last-window only if you install them.
 | prefix+e | edit the session's name, tags and group | `edit` · `edit` |
 | prefix+X | `tx kill` the agent or view in the pane, after a confirmation | `kill` · `kill` |
 | prefix+f | fork the agent in the pane into a new worktree | `chat` · `fork` |
-| prefix+s | refresh labels, then tmux's session tree | `labels` · `sessions` |
+| prefix+s | switch views and local tx instances | `ide` · `views` |
+| prefix+S | refresh labels, then tmux's session tree | `labels` · `sessions` |
 | prefix+a | the artifacts an agent touched; in an artifact's view, back to the agent | `artifacts` · `menu` |
 | prefix+T | the resident timeline in a popup | `timeline` · `open` |
 | prefix+g | the resident agent graph in a popup | `graph` · `open` |

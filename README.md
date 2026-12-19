@@ -249,7 +249,8 @@ See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop
 | `prefix+Space` | jump to the next agent that needs you (`attention`) |
 | `prefix+P` | switch plugins on and off (`switch`) |
 | `prefix+?` | interactive keyboard of every prefix binding (`keymap`) |
-| `prefix+s` | refresh pane labels, then `choose-tree` (`labels`) |
+| `prefix+s` | switch views or local tx instances in a tree (`ide`) |
+| `prefix+S` | refresh pane labels, then `choose-tree` (`labels`) |
 | `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ide`) |
 | `C-u` / `C-d` | page an agent's scrollback (`ide`) |
 | `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ide`) |

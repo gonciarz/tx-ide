@@ -462,6 +462,9 @@ impl Verb for UiVerb {
             [sub] if sub == "attach" => attach(core, io, &self.settings.default_view),
             [sub, view] if sub == "attach" && !view.starts_with('-') => attach(core, io, view),
             [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
+            [sub, client] if sub == "_switch-views" => {
+                crate::navigation::switcher::run(core, client)
+            }
             [sub, rest @ ..] if sub == "_popup" => popup_verb::run(core, io, rest),
             [sub, rest @ ..] if sub == "message" => message_verb::run(core, io, rest),
             [sub, rest @ ..] if sub == "artifacts" => artifacts_verb::run(core, io, rest),

@@ -1,7 +1,7 @@
 //! tx-core plugin `labels`: what a session is called, seen from tmux. `whoami` and the internal
 //! feeds tmux and fzf call (`_pane-info`, `_tmux-name`, `_relabel`, `_pane-label`,
 //! `_label-program`), plus the
-//! `keys/labels.tmux` fragment: prefix+s session tree, pane-border labels.
+//! `keys/labels.tmux` fragment: prefix+S session tree, pane-border labels.
 
 use std::sync::Arc;
 

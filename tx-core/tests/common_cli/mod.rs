@@ -1,106 +1,11 @@
 //! Shared harness for the CLI suites: one temp dir under /tmp holding all five directories (short socket path), helpers
 //! that run `tx` against it, and a kill-server on drop so no private server outlives its test.
-//! The shipped plugins run as their own programs here, as in an install: every sandbox names one
-//! plugin root linked from this build, [`shipped`], and then its own `<config>/plugins`.
+//! Each sandbox starts with an empty plugin root (`<state>/plugins`) and zero workspace plugins.
 #![allow(dead_code)]
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
-
-use tx_core::plugin::Manifest;
-
-/// The plugin root every sandbox shares: `<target>/<profile>/tx-shipped/<id>/` for each
-/// `plugins/<id>/plugin.yaml` of the workspace, holding links to the manifest, to every resource
-/// and to every program a `bin` names (the script `plugins/<id>/bin/<name>` when there is one,
-/// else the program `<target>/<profile>/<name>`). Links, so a sandbox pays nothing to have them.
-///
-/// Cargo builds another package's program only for that package's own tests, so the first call
-/// in a test process builds every program of the workspace, in the profile and target directory
-/// the test itself was built in. Both steps hold a lock: other test processes link the same
-/// directory.
-pub fn shipped() -> &'static Path {
-    static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(link_shipped)
-}
-
-fn link_shipped() -> PathBuf {
-    let binaries = Path::new(env!("CARGO_BIN_EXE_tx")).parent().unwrap();
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let lock = std::fs::File::create(binaries.join("tx-shipped.lock")).unwrap();
-    lock.lock().unwrap();
-
-    let mut build = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    build
-        .args(["build", "--workspace", "--bins", "--target-dir"])
-        .arg(binaries.parent().unwrap())
-        .current_dir(workspace);
-    match binaries.file_name().unwrap().to_str().unwrap() {
-        "debug" => {}
-        "release" => {
-            build.arg("--release");
-        }
-        profile => {
-            build.args(["--profile", profile]);
-        }
-    }
-    let output = build.output().unwrap();
-    assert!(
-        output.status.success(),
-        "cargo build --workspace --bins: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let root = binaries.join("tx-shipped");
-    std::fs::create_dir_all(&root).unwrap();
-    let mut ids = Vec::new();
-    for entry in std::fs::read_dir(workspace.join("plugins")).unwrap() {
-        let source = entry.unwrap().path();
-        let file = source.join("plugin.yaml");
-        if !file.is_file() {
-            continue;
-        }
-        let manifest = Manifest::read(&file).unwrap_or_else(|error| panic!("{error}"));
-        let bundle = root.join(&manifest.id);
-        link(&file, &bundle.join("plugin.yaml"));
-        for resource in &manifest.resources {
-            link(&source.join(resource), &bundle.join(resource));
-        }
-        for bin in manifest.bins() {
-            let script = source.join("bin").join(bin);
-            let program = if script.is_file() {
-                script
-            } else {
-                binaries.join(bin)
-            };
-            link(&program, &bundle.join("bin").join(bin));
-        }
-        ids.push(manifest.id);
-    }
-    // A bundle whose manifest is gone (another branch was built here before).
-    for entry in std::fs::read_dir(&root).unwrap() {
-        let entry = entry.unwrap();
-        if !ids.contains(&entry.file_name().to_string_lossy().into_owned()) {
-            std::fs::remove_dir_all(entry.path()).unwrap();
-        }
-    }
-    root
-}
-
-/// Makes `link` a symbolic link to `target`, in one step and only when it is not one already:
-/// a test process running next to this one may be reading it.
-fn link(target: &Path, link: &Path) {
-    if std::fs::read_link(link).is_ok_and(|current| current == target) {
-        return;
-    }
-    let directory = link.parent().unwrap();
-    std::fs::create_dir_all(directory).unwrap();
-    let temporary = directory.join(format!(".link-{}", std::process::id()));
-    let _ = std::fs::remove_file(&temporary);
-    std::os::unix::fs::symlink(target, &temporary).unwrap();
-    std::fs::rename(&temporary, link).unwrap();
-}
 
 /// `--plugin-dir DIR` for each of `dirs`.
 pub fn plugin_flags(dirs: &[PathBuf]) -> Vec<std::ffi::OsString> {
@@ -141,6 +46,16 @@ pub fn python3_available() -> bool {
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success())
+}
+
+/// Copies the fixture plugin `tests/fixtures/<id>` into `root/<id>`. Its directory.
+pub fn install_fixture(root: &Path, id: &str) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(id);
+    let directory = root.join(id);
+    copy_directory(&source, &directory);
+    directory
 }
 
 /// Copies the directory `from` to `to`, files with their permissions.
@@ -220,8 +135,7 @@ pub fn stamp_update_steps(state: &std::path::Path) {
 }
 
 impl Cli {
-    /// A sandbox whose plugin roots are the shared [`shipped`] one and then its own
-    /// `<config>/plugins`: every shipped plugin runs as its own program.
+    /// A sandbox whose only plugin root is its own `<state>/plugins` (empty by default).
     pub fn new() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("tx")
@@ -238,11 +152,14 @@ impl Cli {
         // install ships under `<data>/harness`; `tx update` replaces this stand-in.
         stand_in_definition(&dir.path().join("state"));
         stamp_update_steps(&dir.path().join("state"));
-        let plugin_dirs = vec![
-            shipped().to_path_buf(),
-            dir.path().join("state").join("plugins"),
-        ];
+        let plugin_dirs = vec![dir.path().join("state").join("plugins")];
         Self { dir, plugin_dirs }
+    }
+    /// A sandbox with the `fixtures/engine-fake` stand-in engine installed in its plugin root.
+    pub fn with_fake_engine() -> Self {
+        let cli = Self::new();
+        cli.fixture("engine-fake");
+        cli
     }
     /// The sandbox's own plugin root, `<config>/plugins`: where a test writes a plugin.
     pub fn plugins_dir(&self) -> PathBuf {
@@ -255,12 +172,7 @@ impl Cli {
     /// Installs the plugin `tests/fixtures/<id>` into this sandbox's own plugin root: a copy,
     /// so a test may edit it. Its directory.
     pub fn fixture(&self, id: &str) -> PathBuf {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
-            .join(id);
-        let directory = self.plugins_dir().join(id);
-        copy_directory(&source, &directory);
-        directory
+        install_fixture(&self.plugins_dir(), id)
     }
     /// `--profile-dir` for the stand-in default roles, then the state dir's own roles, which win.
     pub fn role_flags(&self) -> Vec<std::ffi::OsString> {
@@ -296,8 +208,7 @@ impl Cli {
             .args(self.role_flags())
             .args(args)
             .env_remove("TMUX")
-            .env_remove("TX_SESSION_ID")
-            .env("CLAUDE_CONFIG_DIR", self.claude_config_dir());
+            .env_remove("TX_SESSION_ID");
         for (key, value) in env {
             command.env(key, value);
         }
@@ -361,18 +272,6 @@ impl Cli {
     }
     pub fn ok(&self, args: &[&str]) -> String {
         let output = self.run(args, &[], "");
-        assert!(
-            output.status.success(),
-            "tx {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-    /// [`Self::ok`] with [`engine_clis_path`] as `PATH`: what `tx engines` says when every
-    /// shipped engine's CLI is installed, whatever this machine has.
-    pub fn ok_with_engine_clis(&self, args: &[&str]) -> String {
-        let path = engine_clis_path(self.dir.path());
-        let output = self.run(args, &[("PATH", path.as_str())], "");
         assert!(
             output.status.success(),
             "tx {args:?}: {}",
@@ -459,17 +358,6 @@ impl Cli {
     pub fn shim_path(&self, shims: &[(&str, &str)]) -> String {
         shim_path_in(&self.dir.path().join("shim"), shims)
     }
-    /// A `claude` that just stays alive, so agent sessions can be created without the engine.
-    pub fn fake_claude_path(&self) -> String {
-        self.shim_path(&[("claude", "exec sleep 60")])
-    }
-    /// `<dir>/claude-config`, made: `command` sets it as `CLAUDE_CONFIG_DIR` unless a test
-    /// overrides it, so trust seeding never reaches the operator's own `~/.claude.json`.
-    pub fn claude_config_dir(&self) -> PathBuf {
-        let dir = self.dir.path().join("claude-config");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
     /// A git repository with one commit under `<dir>/<name>`: an agent's starting checkout.
     pub fn repository(&self, name: &str) -> PathBuf {
         repository_at(&self.dir.path().join(name))
@@ -480,11 +368,13 @@ impl Cli {
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
     }
-    /// A Claude agent named `name`, started from a fresh repository `<dir>/<name>` with the
-    /// fake `claude` on PATH; its id.
+    /// A stand-in `engine-fake` agent named `name`, started from a fresh repository `<dir>/<name>`;
+    /// installs `engine-fake` if not already present, and returns its id.
     pub fn create(&self, name: &str) -> String {
+        if !self.plugins_dir().join("engine-fake").exists() {
+            self.fixture("engine-fake");
+        }
         let cwd = self.repository(name);
-        let path = self.fake_claude_path();
         let output = self.run(
             &[
                 "create",
@@ -492,11 +382,11 @@ impl Cli {
                 "--cwd",
                 cwd.to_str().unwrap(),
                 "--engine",
-                "claude",
+                "fake",
                 "--prompt",
                 "start",
             ],
-            &[("PATH", path.as_str())],
+            &[],
             "",
         );
         assert!(
@@ -506,19 +396,6 @@ impl Cli {
         );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
-}
-
-/// The CLIs the shipped engine plugins `need`.
-const ENGINE_CLIS: [&str; 4] = ["agy", "claude", "codex", "cursor-agent"];
-
-/// A stand-in for every shipped engine's CLI under `<dir>/engine-clis`, as a PATH value that puts
-/// them first.
-pub fn engine_clis_path(dir: &std::path::Path) -> String {
-    let shims: Vec<(&str, &str)> = ENGINE_CLIS
-        .iter()
-        .map(|program| (*program, "exec sleep 60"))
-        .collect();
-    shim_path_in(&dir.join("engine-clis"), &shims)
 }
 
 /// Stand-in executables (`#!/bin/sh` scripts with the given bodies) written into `dir`, returned

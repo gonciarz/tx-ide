@@ -14,8 +14,39 @@ DATA = os.environ["TX_PLUGIN_DATA_DIR"]
 LAUNCH = {"program": "sleep", "args": ["600"]}
 CHANGES = {
     "Stop": {"state": "idle", "idle_reason": "finished"},
+    "PermissionRequest": {"state": "idle", "idle_reason": "waiting"},
     "UserPromptSubmit": {"state": "working"},
 }
+
+CAPTURE_SCRIPT = (
+    'printf "%s\\n" "$1" > launch.json.tmp && mv launch.json.tmp launch.json && '
+    "env > env.txt.tmp && mv env.txt.tmp env.txt && "
+    "exec cat > input.txt"
+)
+
+
+def launch_plan(method, params):
+    request = params["request"]
+    session = request["session"]
+    options = session.get("ext", {}).get("fake", {})
+    capture = options.get("mode") == "capture" or str(options.get("capture", "")).lower() in (
+        "1",
+        "true",
+    )
+    if not capture:
+        return LAUNCH
+    profile = request["profile"]
+    payload = json.dumps(
+        {
+            "method": method,
+            "prompt": params.get("prompt"),
+            "mode": options.get("mode"),
+            "options": options,
+            "disallowed_tools": profile.get("disallowed_tools", []),
+            "profile": profile,
+        }
+    )
+    return {"program": "sh", "args": ["-c", CAPTURE_SCRIPT, "engine-fake", payload]}
 
 
 def answer(method, params):
@@ -24,7 +55,7 @@ def answer(method, params):
         current = params["session"].get("ext", {}).get("fake", {})
         return {"ok": {**current, **params["options"]}}
     if method in ("start", "resume", "fork"):
-        return {"ok": LAUNCH}
+        return {"ok": launch_plan(method, params)}
     if method == "on_hook":
         return {"ok": CHANGES.get(params["hook"]["name"], {})}
     if method == "archive":

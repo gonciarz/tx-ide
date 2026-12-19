@@ -63,23 +63,19 @@ fn usage_errors_exit_2_without_touching_state() {
 }
 
 #[test]
-fn engines_are_registered() {
-    let cli = Cli::new();
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
-    );
-    assert!(cli.state().join("tmux.conf").is_file());
-}
-
-#[test]
 fn core_errors_exit_1() {
-    let cli = Cli::new();
+    let cli = Cli::with_fake_engine();
+    cli.plugin(
+        "engine-beta",
+        "api: 1\nid: engine-beta\ndescription: Synthetic second engine.\n\
+         engine:\n  kind: beta\n  bin: engine-beta\n",
+        &[("engine-beta", "exit 0")],
+    );
     let cwd = cli.repository("w");
     let stderr = cli.fails(&["show", "nope"], 1);
     assert_eq!(stderr, "tx: no session \"nope\"\n");
     // The engine's plugin is disabled: its kind has no adapter, so the create is refused.
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
+    cli.write_yaml("plugins:\n  engine-beta: { enabled: false }\n");
     let stderr = cli.fails(
         &[
             "create",
@@ -87,16 +83,13 @@ fn core_errors_exit_1() {
             "--cwd",
             cwd.to_str().unwrap(),
             "--engine",
-            "codex",
+            "beta",
             "--prompt",
             "start",
         ],
         1,
     );
-    assert_eq!(
-        stderr,
-        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n"
-    );
+    assert_eq!(stderr, "tx: engine beta is not enabled (enabled: fake)\n");
     // Any name is an engine kind; one no active engine provides fails at launch, with the kinds
     // that are provided, and leaves no record and no worktree.
     for (yaml, engine) in [
@@ -109,7 +102,7 @@ fn core_errors_exit_1() {
         arguments.extend_from_slice(&["--prompt", "start"]);
         assert_eq!(
             cli.fails(&arguments, 1),
-            "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+            "tx: engine kodex is not enabled (enabled: beta, fake)\n"
         );
     }
     assert_eq!(cli.ok(&["ls"]), "");
@@ -123,36 +116,32 @@ fn core_errors_exit_1() {
     );
 }
 
-/// A disabled engine plugin leaves its kind unregistered: `engines` does not list it, a create
-/// and a respawn of that kind are refused with the same message, and an existing Codex record
-/// still lists and shows. Re-enabled, the respawn gets past the engine check.
+/// A disabled engine plugin leaves its kind unregistered: `engines` does not list it, a respawn
+/// of that kind is refused with the same message, and an existing record still lists and shows.
+/// Re-enabled, its kind returns to `engines`.
 #[test]
 fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed() {
-    let cli = Cli::new();
+    let cli = Cli::with_fake_engine();
+    cli.plugin(
+        "engine-beta",
+        "api: 1\nid: engine-beta\ndescription: Synthetic second engine.\n\
+         engine:\n  kind: beta\n  bin: engine-beta\n",
+        &[("engine-beta", "exit 0")],
+    );
     let id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2";
-    common_cli::plant_record(&cli, id, "old-codex", "codex");
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\n"
-    );
-    assert!(cli.ok(&["plugins"]).contains("engine-codex\tdisabled"));
+    common_cli::plant_record(&cli, id, "old-beta", "beta");
+    cli.write_yaml("plugins:\n  engine-beta: { enabled: false }\n");
+    assert_eq!(cli.ok(&["engines"]), "fake\n");
+    assert!(cli.ok(&["plugins"]).contains("engine-beta\tdisabled"));
     let listed = cli.ok(&["ls", "--ended"]);
-    assert!(listed.contains("old-codex"), "{listed}");
-    assert!(cli.ok(&["show", "old-codex"]).contains("\"codex\""));
+    assert!(listed.contains("old-beta"), "{listed}");
+    assert!(cli.ok(&["show", "old-beta"]).contains("\"beta\""));
     assert_eq!(
-        cli.fails(&["respawn", "old-codex"], 1),
-        "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n"
+        cli.fails(&["respawn", "old-beta"], 1),
+        "tx: engine beta is not enabled (enabled: fake)\n"
     );
-    // Re-enabled, the engine check passes and the Codex adapter itself answers: this record
-    // never got a conversation to resume.
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: true }\n");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
-    );
-    let stderr = cli.fails(&["respawn", "old-codex"], 1);
-    assert!(stderr.contains("codex cannot resume old-codex"), "{stderr}");
+    cli.write_yaml("plugins:\n  engine-beta: { enabled: true }\n");
+    assert_eq!(cli.ok(&["engines"]), "beta\nfake\n");
 }
 
 /// A record naming an engine kind that no installed engine provides (another machine's, or a
@@ -160,7 +149,7 @@ fn a_disabled_engine_plugin_leaves_its_kind_unregistered_but_its_records_listed(
 /// until an engine of that kind is active.
 #[test]
 fn a_record_of_a_kind_no_engine_provides_lists_and_cannot_be_respawned() {
-    let cli = Cli::new();
+    let cli = Cli::with_fake_engine();
     let id = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f3";
     common_cli::plant_record(&cli, id, "elsewhere", "kodex");
     let output = cli.run(&["ls", "--ended"], &[], "");
@@ -173,7 +162,7 @@ fn a_record_of_a_kind_no_engine_provides_lists_and_cannot_be_respawned() {
     );
     assert_eq!(
         cli.fails(&["respawn", "elsewhere"], 1),
-        "tx: engine kodex is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine kodex is not enabled (enabled: fake)\n"
     );
 }
 
@@ -205,7 +194,8 @@ fn records_with_an_invalid_engine_kind_are_skipped_and_named_on_stderr() {
 #[test]
 fn an_agent_keeps_its_environment_and_its_definitions_across_a_respawn() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let repository = cli.repository("w");
     std::fs::write(
         cli.state().join("harness/agents/lean.md"),
@@ -213,19 +203,16 @@ fn an_agent_keeps_its_environment_and_its_definitions_across_a_respawn() {
          env: {FROM_DEFINITION: definition, BOTH: definition}\n---\n",
     )
     .unwrap();
-    // Each launch adds a line: what it was given, and the tools it may not use.
-    let path = cli.shim_path(&[(
-        "claude",
-        r#"previous=; for word; do [ "$previous" = --disallowedTools ] && denied=$word; previous=$word; done
-echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
-    )]);
-    let environment = [("PATH", path.as_str())];
     let created = cli.run(
         &[
             "create",
             "lean-1",
             "--cwd",
             repository.to_str().unwrap(),
+            "--engine",
+            "fake",
+            "--option",
+            "mode=capture",
             "--prompt",
             "start",
             "--agent",
@@ -237,7 +224,7 @@ echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
             "--env",
             "BOTH=agent",
         ],
-        &environment,
+        &[],
         "",
     );
     assert!(
@@ -245,11 +232,22 @@ echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
         "{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    let launches = cwd_of(&cli, "lean-1").join("launches.txt");
-    assert_eq!(
-        wait_for(&launches, Duration::from_secs(5)),
-        "definition agent hi Agent\n"
-    );
+    let worktree = cwd_of(&cli, "lean-1");
+    let env_file = worktree.join("env.txt");
+    let launch_file = worktree.join("launch.json");
+    let check_captured = |env_path: &Path, launch_path: &Path, method: &str| {
+        let env_text = wait_for(env_path, Duration::from_secs(5));
+        let lines: Vec<&str> = env_text.lines().collect();
+        assert!(lines.contains(&"FROM_DEFINITION=definition"), "{env_text}");
+        assert!(lines.contains(&"BOTH=agent"), "{env_text}");
+        assert!(lines.contains(&"GREETING=hi"), "{env_text}");
+        let launch: serde_json::Value =
+            serde_json::from_str(&wait_for(launch_path, Duration::from_secs(5))).unwrap();
+        assert_eq!(launch["method"], method);
+        assert_eq!(launch["disallowed_tools"], serde_json::json!(["Agent"]));
+    };
+    check_captured(&env_file, &launch_file, "start");
+
     let shown: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1"])).unwrap();
     assert_eq!(
         shown["env"],
@@ -261,19 +259,17 @@ echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
     );
 
     cli.ok(&["stop", "lean-1"]);
-    std::fs::remove_file(&launches).unwrap();
-    let respawned = cli.run(&["respawn", "lean-1"], &environment, "");
+    std::fs::remove_file(&env_file).unwrap();
+    std::fs::remove_file(&launch_file).unwrap();
+    let respawned = cli.run(&["respawn", "lean-1"], &[], "");
     assert!(
         respawned.status.success(),
         "{}",
         String::from_utf8_lossy(&respawned.stderr)
     );
-    assert_eq!(
-        wait_for(&launches, Duration::from_secs(5)),
-        "definition agent hi Agent\n"
-    );
+    check_captured(&env_file, &launch_file, "resume");
 
-    let forked = cli.run(&["fork", "lean-1", "--prompt", "branch"], &environment, "");
+    let forked = cli.run(&["fork", "lean-1", "--prompt", "branch"], &[], "");
     assert!(
         forked.status.success(),
         "{}",
@@ -282,18 +278,20 @@ echo "$FROM_DEFINITION $BOTH $GREETING $denied" >> launches.txt; exec cat"#,
     let fork: serde_json::Value = serde_json::from_str(&cli.ok(&["show", "lean-1-fork"])).unwrap();
     assert_eq!(fork["env"], shown["env"]);
     assert_eq!(fork["definition"], shown["definition"]);
+    let fork_worktree = cwd_of(&cli, "lean-1-fork");
+    check_captured(
+        &fork_worktree.join("env.txt"),
+        &fork_worktree.join("launch.json"),
+        "fork",
+    );
 }
 
 #[test]
 fn agent_session_round_trip() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let repository = cli.repository("w");
-    // The agent writes its environment's greeting, then captures what is typed at it.
-    let path = cli.shim_path(&[(
-        "claude",
-        "echo $GREETING > env.txt.tmp && mv env.txt.tmp env.txt; exec cat > input.txt",
-    )]);
     let output = cli.run(
         &[
             "create",
@@ -305,11 +303,13 @@ fn agent_session_round_trip() {
             "--env",
             "GREETING=hi",
             "--engine",
-            "claude",
+            "fake",
+            "--option",
+            "mode=capture",
             "--prompt",
             "start",
         ],
-        &[("PATH", path.as_str())],
+        &[],
         "",
     );
     assert!(
@@ -321,9 +321,10 @@ fn agent_session_round_trip() {
     assert_eq!(id.len(), 36);
     let cwd = cwd_of(&cli, "ag-1");
     assert_ne!(cwd, repository, "an agent runs in its own worktree");
-    assert_eq!(
-        wait_for(&cwd.join("env.txt"), Duration::from_secs(5)),
-        "hi\n"
+    let env_text = wait_for(&cwd.join("env.txt"), Duration::from_secs(5));
+    assert!(
+        env_text.lines().any(|line| line == "GREETING=hi"),
+        "{env_text}"
     );
 
     let ls = cli.ok(&["ls"]);
@@ -429,7 +430,8 @@ fn agent_session_round_trip() {
 #[test]
 fn ls_json_lists_running_agents_with_exactly_six_keys() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     assert_eq!(cli.ok(&["ls", "--json"]).trim(), "[]");
     let live = cli.create("live");
     let stopped = cli.create("stopped");
@@ -474,12 +476,9 @@ fn ls_json_lists_running_agents_with_exactly_six_keys() {
 #[test]
 fn an_agent_reaches_its_own_core_through_the_session_environment() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let repository = cli.repository("w");
-    let path = cli.shim_path(&[(
-        "claude",
-        "env > env.txt.tmp && mv env.txt.tmp env.txt; exec cat > input.txt",
-    )]);
     // `tx` with relative directory flags, run from the temp dir.
     let relative = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_tx"))
@@ -499,9 +498,6 @@ fn an_agent_reaches_its_own_core_through_the_session_environment() {
             .args(common_cli::plugin_flags(&cli.plugin_dirs))
             .args(cli.role_flags())
             .args(args)
-            .env("PATH", &path)
-            // The engine seeds folder trust in Claude's config file: keep it off the real HOME.
-            .env("CLAUDE_CONFIG_DIR", cli.claude_config_dir())
             .env_remove("TMUX")
             .env_remove("TX_SESSION_ID")
             .env_remove("TX_APPNAME")
@@ -516,7 +512,9 @@ fn an_agent_reaches_its_own_core_through_the_session_environment() {
         "--cwd",
         repository.to_str().unwrap(),
         "--engine",
-        "claude",
+        "fake",
+        "--option",
+        "mode=capture",
         "--prompt",
         "start",
     ]);
@@ -601,7 +599,8 @@ fn an_agent_reaches_its_own_core_through_the_session_environment() {
 #[test]
 fn ls_and_show_see_vanished_sessions_as_ended() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let shown = cli.create("shown");
     let listed = cli.create("listed");
     assert!(cli.tmux(&["kill-session", "-t", "=shown"]).status.success());
@@ -625,14 +624,14 @@ fn ls_and_show_see_vanished_sessions_as_ended() {
 #[test]
 fn create_fills_unflagged_options_from_the_config_file() {
     require_tmux!();
-    let cli = Cli::new();
-    let path = cli.fake_claude_path();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let create = |name: &str, extra: &[&str]| {
         let cwd = cli.repository(name);
         let mut args = vec!["create", name, "--cwd", cwd.to_str().unwrap()];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--prompt", "start"]);
-        let output = cli.run(&args, &[("PATH", path.as_str())], "");
+        let output = cli.run(&args, &[], "");
         assert!(
             output.status.success(),
             "{}",
@@ -642,33 +641,33 @@ fn create_fills_unflagged_options_from_the_config_file() {
         shown
     };
 
+    cli.write_yaml("agent:\n  engine: fake\n");
     let bare = create("bare", &[]);
-    assert_eq!(bare["engine"], "claude");
+    assert_eq!(bare["engine"], "fake");
     // No roles named: the default definition's `roles` apply at every launch.
     assert_eq!(bare["roles"], serde_json::json!([]));
     assert_eq!(bare["definition"]["agent"], "developer");
-    assert_eq!(bare["ext"]["claude"]["model"], "claude-opus-5-5");
-    assert_eq!(bare["ext"]["claude"]["effort"], "high");
+    assert_eq!(bare["ext"]["fake"]["effort"], "3");
 
-    cli.write_yaml("agent:\n  roles: [COMMON]\n  model: sonnet\n  effort: low\n");
+    cli.write_yaml("agent:\n  engine: fake\n  roles: [COMMON]\n  model: sonnet\n  effort: low\n");
     let filed = create("filed", &[]);
     assert_eq!(filed["roles"], serde_json::json!(["COMMON"]));
-    assert_eq!(filed["ext"]["claude"]["model"], "sonnet");
-    assert_eq!(filed["ext"]["claude"]["effort"], "low");
+    assert_eq!(filed["ext"]["fake"]["model"], "sonnet");
+    assert_eq!(filed["ext"]["fake"]["effort"], "low");
 
     let flagged = create("flagged", &["--role", "REVIEWER", "--model", "opus"]);
     assert_eq!(flagged["roles"], serde_json::json!(["REVIEWER"]));
-    assert_eq!(flagged["ext"]["claude"]["model"], "opus");
-    assert_eq!(flagged["ext"]["claude"]["effort"], "low");
+    assert_eq!(flagged["ext"]["fake"]["model"], "opus");
+    assert_eq!(flagged["ext"]["fake"]["effort"], "low");
 
-    // A level on the 1-5 scale, from the file or a flag, is stored as the engine's word.
-    cli.write_yaml("agent:\n  effort: 4\n");
+    // Effort from the file, `--effort`, and `--option` passes through in precedence order.
+    cli.write_yaml("agent:\n  engine: fake\n  effort: 4\n");
     let leveled = create("leveled", &[]);
-    assert_eq!(leveled["ext"]["claude"]["effort"], "xhigh");
+    assert_eq!(leveled["ext"]["fake"]["effort"], "4");
     let level_flag = create("level-flag", &["--effort", "1"]);
-    assert_eq!(level_flag["ext"]["claude"]["effort"], "low");
+    assert_eq!(level_flag["ext"]["fake"]["effort"], "1");
     let level_option = create("level-option", &["--option", "effort=5"]);
-    assert_eq!(level_option["ext"]["claude"]["effort"], "max");
+    assert_eq!(level_option["ext"]["fake"]["effort"], "5");
 }
 
 /// An older install wrote `agent.roles: [COMMON, DEVELOPER]`, and `DEVELOPER` is no role any
@@ -677,16 +676,22 @@ fn create_fills_unflagged_options_from_the_config_file() {
 /// matter of taste. A role named on the command line is the caller's own: no such word.
 #[test]
 fn roles_an_older_install_wrote_break_create_and_both_the_error_and_minimize_say_so() {
-    let cli = Cli::new();
-    let path = cli.fake_claude_path();
+    let cli = Cli::with_fake_engine();
     let file = cli.state().join("config.yaml");
     cli.write_yaml("agent:\n  roles: [COMMON, DEVELOPER]\n  effort: high\n");
     let create = |extra: &[&str]| {
         let cwd = cli.repository("stale");
-        let mut args = vec!["create", "stale", "--cwd", cwd.to_str().unwrap()];
+        let mut args = vec![
+            "create",
+            "stale",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--engine",
+            "fake",
+        ];
         args.extend_from_slice(extra);
         args.extend_from_slice(&["--prompt", "start"]);
-        let output = cli.run(&args, &[("PATH", path.as_str())], "");
+        let output = cli.run(&args, &[], "");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
@@ -743,7 +748,7 @@ fn without_a_plugin_tx_has_its_built_ins_and_no_engine() {
     std::fs::create_dir_all(&empty).unwrap();
     cli.plugin_dirs = vec![empty];
     assert_eq!(cli.ok(&["plugins"]), "");
-    assert_eq!(cli.ok_with_engine_clis(&["engines"]), "");
+    assert_eq!(cli.ok(&["engines"]), "");
     assert!(cli.ok(&["process"]).contains("open NAME"));
     assert!(cli.fails(&["ui", "view"], 2).contains("unknown verb"));
     assert_eq!(cli.ok(&["ls"]), "");

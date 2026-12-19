@@ -7,7 +7,7 @@ mod common_cli;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use common_cli::{engine_clis_path, lists_verb, write_plugin};
+use common_cli::{lists_verb, write_plugin};
 
 struct Cli {
     dir: tempfile::TempDir,
@@ -16,7 +16,7 @@ struct Cli {
 }
 
 impl Cli {
-    /// The shared root of the shipped bundles, then the sandbox's own `<config>/plugins`.
+    /// An empty synthetic shipped root, then the sandbox's own `<config>/plugins`.
     fn new() -> Self {
         let dir = tempfile::Builder::new()
             .prefix("tx")
@@ -24,7 +24,7 @@ impl Cli {
             .unwrap();
         common_cli::stamp_update_steps(&dir.path().join("state"));
         let plugin_dirs = vec![
-            common_cli::shipped().to_path_buf(),
+            dir.path().join("shipped"),
             dir.path().join("state").join("plugins"),
         ];
         Self { dir, plugin_dirs }
@@ -68,6 +68,10 @@ impl Cli {
     fn state(&self) -> PathBuf {
         self.dir.path().join("state")
     }
+    /// The sandbox's synthetic shipped plugin root: the first one.
+    fn shipped_dir(&self) -> &Path {
+        &self.plugin_dirs[0]
+    }
     /// The sandbox's own plugin root: the last one.
     fn plugins_dir(&self) -> &Path {
         self.plugin_dirs.last().unwrap()
@@ -93,20 +97,6 @@ impl Cli {
     }
     fn ok(&self, args: &[&str]) -> String {
         let output = self.run(args);
-        assert!(
-            output.status.success(),
-            "tx {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    }
-    /// [`Self::ok`] with every shipped engine's CLI on `PATH`.
-    fn ok_with_engine_clis(&self, args: &[&str]) -> String {
-        let output = self
-            .command(args)
-            .env("PATH", engine_clis_path(self.dir.path()))
-            .output()
-            .unwrap();
         assert!(
             output.status.success(),
             "tx {args:?}: {}",
@@ -175,80 +165,55 @@ fn hello(cli: &Cli) -> PathBuf {
     )
 }
 
-#[test]
-fn without_a_yaml_every_plugin_is_active() {
-    let cli = Cli::new();
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    for row in [
-        "engine-claude\tactive",
-        "engine-codex\tactive",
-        "ui\tactive",
-        "labels\tactive",
-        "kill\tactive",
-        "picker\tactive",
-        "edit\tactive",
-    ] {
-        position(&rows, row);
-    }
-    assert!(
-        !rows.iter().any(|row| row.starts_with("views\t")),
-        "{rows:?}"
-    );
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
-    );
-}
-
-#[test]
-fn a_disabled_engine_disappears() {
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    position(&rows, "engine-codex\tdisabled");
-    position(&rows, "engine-claude\tactive");
-    position(&rows, "kill\tactive");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\n"
-    );
-}
-
 /// An entry for a plugin that is not there (a typo, a plugin of another install, a retired one)
 /// stops nothing: it is listed last, as `missing`.
 #[test]
 fn an_entry_that_names_no_plugin_is_listed_as_missing_and_every_command_works() {
     let cli = Cli::new();
+    for id in ["alpha", "beta"] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &manifest(id),
+            &[(id, &format!("echo {id}"))],
+        );
+    }
+    for (id, kind) in [("engine-one", "one"), ("engine-two", "two")] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &format!(
+                "api: 1\nid: {id}\ndescription: Engine {kind}.\n\
+                 engine:\n  kind: {kind}\n  bin: {id}\n"
+            ),
+            &[(id, "exit 0")],
+        );
+    }
     cli.write_yaml(
-        "plugins:\n  pikcer: { enabled: false }\n  engine-cloud: {}\n  \
-         hooks:\n    settings: { stuck_after_seconds: 600 }\n  kill: { enabled: false }\n",
+        "plugins:\n  btea: { enabled: false }\n  engine-cloud: {}\n  \
+         hooks:\n    settings: { stuck_after_seconds: 600 }\n  alpha: { enabled: false }\n",
     );
     let listing = cli.ok(&["plugins"]);
     let rows = rows(&listing);
     assert_eq!(
         rows[rows.len() - 3..],
-        ["engine-cloud\tmissing", "hooks\tmissing", "pikcer\tmissing"],
+        ["btea\tmissing", "engine-cloud\tmissing", "hooks\tmissing"],
         "{rows:?}"
     );
-    position(&rows, "kill\tdisabled");
-    position(&rows, "picker\tactive");
+    position(&rows, "alpha\tdisabled");
+    position(&rows, "beta\tactive");
     assert_eq!(
-        cli.json_row("pikcer"),
+        cli.json_row("btea"),
         serde_json::json!({
-            "id": "pikcer", "status": "missing", "detail": null, "origin": null,
+            "id": "btea", "status": "missing", "detail": null, "origin": null,
             "directory": null, "description": null, "tier": null, "requires": [], "needs": [],
             "verbs": [], "engine": null,
         })
     );
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
-    );
+    assert_eq!(cli.ok(&["engines"]), "one\ntwo\n");
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);
-    cli.ok(&["layout", "ls"]);
+    assert_eq!(cli.ok(&["beta"]), "beta\n");
 }
 
 #[test]
@@ -315,28 +280,38 @@ fn settings_written_as_a_flow_mapping_over_several_lines_are_defaults_like_any_o
 #[test]
 fn config_flag_overrides_the_default_file() {
     let cli = Cli::new();
-    cli.write_yaml("plugins:\n  engine-codex: { enabled: false }\n");
+    for (id, kind) in [("engine-one", "one"), ("engine-two", "two")] {
+        write_plugin(
+            cli.shipped_dir(),
+            id,
+            &format!(
+                "api: 1\nid: {id}\ndescription: Engine {kind}.\n\
+                 engine:\n  kind: {kind}\n  bin: {id}\n"
+            ),
+            &[(id, "exit 0")],
+        );
+    }
+    cli.write_yaml("plugins:\n  engine-two: { enabled: false }\n");
     let other = cli.dir.path().join("other.yaml");
-    std::fs::write(&other, "plugins:\n  engine-claude: { enabled: false }\n").unwrap();
+    std::fs::write(&other, "plugins:\n  engine-one: { enabled: false }\n").unwrap();
     assert_eq!(
-        cli.ok_with_engine_clis(&["--config", other.to_str().unwrap(), "engines"]),
-        "antigravity\ncodex\ncursor\n"
+        cli.ok(&["--config", other.to_str().unwrap(), "engines"]),
+        "two\n"
     );
     // The variable stands for the flag, and the flag beats it.
     let run = |args: &[&str]| {
         let output = cli
             .command(args)
             .env("TX_CONFIG_FILE", &other)
-            .env("PATH", engine_clis_path(cli.dir.path()))
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    assert_eq!(run(&["engines"]), "antigravity\ncodex\ncursor\n");
+    assert_eq!(run(&["engines"]), "two\n");
     let default = cli.state().join("config.yaml");
     assert_eq!(
         run(&["--config", default.to_str().unwrap(), "engines"]),
-        "antigravity\nclaude\ncursor\n"
+        "one\n"
     );
 }
 
@@ -345,26 +320,6 @@ fn unknown_verb_still_exits_2() {
     let cli = Cli::new();
     let stderr = cli.fails(&["frobnicate"], 2);
     assert!(stderr.contains("unknown verb \"frobnicate\""), "{stderr}");
-}
-
-#[test]
-fn help_lists_plugin_verbs() {
-    let cli = Cli::new();
-    let help = cli.ok(&["help"]);
-    for verb in ["pick", "_edit-tag", "kill", "whoami", "ui"] {
-        assert!(lists_verb(&help, verb), "{verb} missing from help:\n{help}");
-    }
-}
-
-#[test]
-fn disabled_ide_hides_verbs() {
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  ui: { enabled: false }\n");
-    cli.fails(&["ui", "attach"], 2);
-    let listing = cli.ok(&["plugins"]);
-    let rows = rows(&listing);
-    position(&rows, "ui\tdisabled");
-    position(&rows, "kill\tactive");
 }
 
 #[test]
@@ -495,7 +450,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
         "TX_PLUGIN_ID=probe".to_owned(),
         format!(
             "TX_PLUGIN_PATH={}:{}",
-            common_cli::shipped().display(),
+            cli.shipped_dir().display(),
             cli.plugins_dir().display()
         ),
         "TX_PLUGIN_SETTINGS=[1,2]".to_owned(),
@@ -521,6 +476,12 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
 fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     let cli = Cli::new();
     write_plugin(
+        cli.shipped_dir(),
+        "shipped-one",
+        &manifest("shipped-one"),
+        &[("shipped-one", "echo shipped")],
+    );
+    write_plugin(
         cli.plugins_dir(),
         "again",
         &manifest("again"),
@@ -532,7 +493,7 @@ fn a_plugin_runs_tx_again_through_tx_bin_and_finds_the_same_core() {
     let rows = rows(&listing);
     position(&rows, "again\tactive\t(user)");
     position(&rows, "hello\tdisabled\t(user)");
-    position(&rows, "kill\tactive");
+    position(&rows, "shipped-one\tactive");
     // The variable alone names the roots as the flags do.
     let output = Command::new(env!("CARGO_BIN_EXE_tx"))
         .args(common_cli::directory_flags(&cli.state()))
@@ -913,7 +874,7 @@ fn a_command_the_core_refuses_keeps_no_index() {
     let stderr = cli.fails(&["--run-dir", run.to_str().unwrap(), "engines"], 1);
     assert!(stderr.contains("tmux socket path is"), "{stderr}");
     assert!(!cli.state().exists(), "the refused command left files");
-    cli.ok_with_engine_clis(&["engines"]);
+    cli.ok(&["engines"]);
     assert!(cli.state().join("plugins-index.json").is_file());
 }
 

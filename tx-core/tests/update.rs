@@ -18,9 +18,6 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        // No root of these sandboxes, but its build replaces the binaries: no `tx` of this
-        // process runs before it is over.
-        common_cli::shipped();
         let dir = tempfile::Builder::new()
             .prefix("tx")
             .tempdir_in("/tmp")
@@ -36,7 +33,7 @@ impl Sandbox {
         self.path("data")
     }
 
-    fn shipped(&self) -> PathBuf {
+    fn shipped_dir(&self) -> PathBuf {
         self.data().join("shipped")
     }
 
@@ -188,9 +185,9 @@ impl Sandbox {
     }
 
     fn select(&self, plugins: &str) {
-        std::fs::create_dir_all(self.shipped()).unwrap();
+        std::fs::create_dir_all(self.shipped_dir()).unwrap();
         std::fs::write(
-            self.shipped().join(".selection"),
+            self.shipped_dir().join(".selection"),
             format!("{{\"preset\": null, \"plugins\": [{plugins}]}}"),
         )
         .unwrap();
@@ -207,7 +204,7 @@ impl Sandbox {
 
     /// The names in the shipped root that are plugins.
     fn laid_out(&self) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(self.shipped())
+        let mut names: Vec<String> = std::fs::read_dir(self.shipped_dir())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| !name.starts_with('.'))
@@ -217,7 +214,7 @@ impl Sandbox {
     }
 
     fn stamp(&self) -> serde_json::Value {
-        let text = std::fs::read_to_string(self.shipped().join(".stamp")).unwrap();
+        let text = std::fs::read_to_string(self.shipped_dir().join(".stamp")).unwrap();
         serde_json::from_str(&text).unwrap()
     }
 
@@ -251,7 +248,7 @@ fn linked_bundles_are_links_into_the_checkout_and_the_build() {
     let sandbox = Sandbox::new();
     sandbox.bundle("hello");
     assert_eq!(sandbox.shipped_lines(&["--link"]), ["shipped: hello"]);
-    let hello = sandbox.shipped().join("hello");
+    let hello = sandbox.shipped_dir().join("hello");
     assert_eq!(
         std::fs::read_link(hello.join("plugin.yaml")).unwrap(),
         sandbox.bundles().join("hello/plugin.yaml")
@@ -300,8 +297,8 @@ fn copied_bundles_are_files_and_each_program_is_probed_once() {
         out.starts_with("shipped: hello\nshipped: other\n"),
         "first of all: {out}"
     );
-    let program = sandbox.shipped().join("hello/bin/tx-hello");
-    for file in [&program, &sandbox.shipped().join("hello/plugin.yaml")] {
+    let program = sandbox.shipped_dir().join("hello/bin/tx-hello");
+    for file in [&program, &sandbox.shipped_dir().join("hello/plugin.yaml")] {
         assert!(file.symlink_metadata().unwrap().is_file(), "{file:?}");
     }
     assert_eq!(sandbox.stamp()["linked"], false);
@@ -320,7 +317,7 @@ fn copied_bundles_are_files_and_each_program_is_probed_once() {
             format!("probe\thello\t{}", program.display()),
             format!(
                 "probe\tother\t{}",
-                sandbox.shipped().join("other/bin/tx-other").display()
+                sandbox.shipped_dir().join("other/bin/tx-other").display()
             ),
         ]
     );
@@ -363,7 +360,7 @@ fn the_selection_names_the_plugins_laid_out() {
     assert_eq!(sandbox.shipped_lines(&[]), ["shipped: third removed"]);
     assert!(sandbox.laid_out().is_empty());
 
-    std::fs::remove_file(sandbox.shipped().join(".selection")).unwrap();
+    std::fs::remove_file(sandbox.shipped_dir().join(".selection")).unwrap();
     assert_eq!(
         sandbox.shipped_lines(&[]),
         ["shipped: hello", "shipped: other", "shipped: third"]
@@ -376,7 +373,7 @@ fn a_program_that_is_not_built_stops_the_update_and_changes_nothing() {
     sandbox.bundle("hello");
     sandbox.bundle("other");
     assert_eq!(sandbox.shipped_lines(&[]).len(), 2);
-    let program = sandbox.shipped().join("hello/bin/tx-hello");
+    let program = sandbox.shipped_dir().join("hello/bin/tx-hello");
     let before = inode(&program);
 
     std::fs::remove_file(sandbox.binaries().join("tx-hello")).unwrap();
@@ -399,14 +396,14 @@ fn a_program_that_is_not_built_stops_the_update_and_changes_nothing() {
         sandbox.ok(&["hello"]),
         format!(
             "hello runs in {}\n",
-            sandbox.shipped().join("hello").display()
+            sandbox.shipped_dir().join("hello").display()
         )
     );
     assert_eq!(
         sandbox.ok(&["other"]),
         format!(
             "other runs in {}\n",
-            sandbox.shipped().join("other").display()
+            sandbox.shipped_dir().join("other").display()
         ),
         "the installed copy, not the new program"
     );
@@ -921,4 +918,195 @@ fn step_five_migrates_config_yaml_and_polarity_file_on_tx_update() {
 
     let again = stdout(&sandbox.update(&["--link"]));
     assert!(!again.contains("update 5:"), "{again}");
+}
+
+#[test]
+fn update_deletes_files_no_plugin_provides() {
+    let sandbox = Sandbox::new();
+    sandbox.publishing(
+        "hello",
+        &[
+            ("bin/helper", "#!/bin/sh\nexit 0\n"),
+            ("keys/hello.tmux", FRAGMENT),
+            ("conf/hello.conf", "set -g mouse on\n"),
+            ("harness/roles/EXTRA.md", "extra\n"),
+        ],
+    );
+    sandbox.ok(&["update"]);
+    let stale = [
+        sandbox.data().join("bin/old-script"),
+        sandbox.data().join("keys/old.tmux"),
+        sandbox.data().join("conf/old.conf"),
+        sandbox.data().join("harness/roles/OLD.md"),
+    ];
+    for path in &stale {
+        std::fs::write(path, "x").unwrap();
+    }
+    sandbox.ok(&["update"]);
+    for path in &stale {
+        assert!(!path.exists(), "{path:?}");
+    }
+    for kept in [
+        "bin/helper",
+        "keys/hello.tmux",
+        "conf/hello.conf",
+        "harness/roles/EXTRA.md",
+    ] {
+        assert!(sandbox.data().join(kept).is_file(), "{kept}");
+    }
+}
+
+#[test]
+fn prune_removes_a_symlink_but_never_follows_it() {
+    let sandbox = Sandbox::new();
+    sandbox.publishing("hello", &[("bin/helper", "#!/bin/sh\nexit 0\n")]);
+    sandbox.ok(&["update"]);
+    let victim = sandbox.path("victim-dir");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("precious"), "x").unwrap();
+    let link = sandbox.data().join("bin/link");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+    sandbox.ok(&["update"]);
+    assert!(victim.join("precious").is_file());
+    assert!(link.symlink_metadata().is_err(), "link is gone");
+}
+
+/// `tx update` itself refuses, before a byte is written and before the updaters: none of them
+/// runs on resources that were not published.
+#[test]
+fn a_symlinked_kind_directory_is_refused() {
+    let sandbox = Sandbox::new();
+    sandbox.steps_done();
+    let directory = common_cli::write_plugin(
+        &sandbox.own(),
+        "hello",
+        "api: 1\nid: hello\ndescription: Publishes and updates.\n\
+         resources:\n  - keys/hello.tmux\n\
+         update:\n  bin: up\n",
+        &[("up", "touch \"$TX_DATA_DIR/updater-ran\"; echo ran")],
+    );
+    std::fs::create_dir_all(directory.join("keys")).unwrap();
+    std::fs::write(directory.join("keys/hello.tmux"), FRAGMENT).unwrap();
+    sandbox.ok(&["update"]);
+    std::fs::remove_file(sandbox.data().join("updater-ran")).unwrap();
+
+    let victim = sandbox.path("victim-dir");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("precious"), "x").unwrap();
+    let keys = sandbox.data().join("keys");
+    std::fs::remove_dir_all(&keys).unwrap();
+    std::os::unix::fs::symlink(&victim, &keys).unwrap();
+
+    let output = sandbox.run(&["update"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "tx: update: {} is a symlink; refusing to prune\n",
+            keys.display()
+        )
+    );
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "update steps are at {}: nothing pending\n",
+            tx_core::updates::latest()
+        ),
+        "no updater ran"
+    );
+    assert!(!sandbox.data().join("updater-ran").exists());
+    assert!(victim.join("precious").is_file());
+    assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1);
+}
+
+/// Settings a plugin cannot take put it in error, and an update publishes only what the active
+/// plugins list: it would prune that plugin's files from under a running server. So the update
+/// stops first, naming the plugin, the file and the setting, and what is installed stays.
+#[test]
+fn update_stops_on_refused_settings_and_leaves_what_is_installed() {
+    let sandbox = Sandbox::new();
+    sandbox.steps_done();
+    let directory = common_cli::write_plugin(
+        &sandbox.own(),
+        "hello",
+        "api: 1\nid: hello\ndescription: Keyed plugin.\n\
+         settings:\n  keys:\n    pane_left: M-h\n\
+         resources:\n  - keys/hello.tmux\n  - bin/helper\n  - conf/hello.conf\n\
+         update:\n  bin: up\n",
+        &[("up", "echo updated")],
+    );
+    for (relative, contents) in [
+        ("keys/hello.tmux", FRAGMENT),
+        ("bin/helper", "#!/bin/sh\nexit 0\n"),
+        ("conf/hello.conf", "set -g mouse on\n"),
+    ] {
+        let path = directory.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    sandbox.ok(&["update"]);
+    let installed_files = ["keys/hello.tmux", "bin/helper", "conf/hello.conf"];
+    for file in installed_files {
+        assert!(sandbox.data().join(file).is_file(), "{file}");
+    }
+
+    sandbox.write_yaml("plugins:\n  hello: { settings: { keys: { pane_lft: M-h } } }\n");
+    let output = sandbox.run(&["update"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains(&format!(
+            "tx: update: {}: plugins.hello.settings.keys.pane_lft: no such action",
+            sandbox.path("config/config.yaml").display()
+        )),
+        "{err}"
+    );
+    assert!(err.contains("run tx update again"), "{err}");
+    let out = stdout(&output);
+    assert!(!out.contains("hello: "), "no updater ran: {out}");
+    for file in installed_files {
+        assert!(sandbox.data().join(file).is_file(), "{file} is gone");
+    }
+    // Only the update stops: every other verb runs with the one plugin in error.
+    sandbox.ok(&["ls"]);
+    // With the file fixed the update goes through.
+    sandbox.write_yaml("plugins:\n  hello: { settings: { keys: { pane_left: M-h } } }\n");
+    let out = sandbox.ok(&["update"]);
+    assert!(out.contains("hello: updated\n"), "{out}");
+}
+
+/// One directory as both config and data: the user's tmux.conf is where tx writes its own, and
+/// their nvim/tx.lua where it prunes. The update refuses, before it publishes anything, instead
+/// of destroying either.
+#[test]
+fn a_users_file_in_a_directory_that_is_also_data_is_not_destroyed() {
+    let cli = common_cli::Cli::new();
+    let directory = cli.plugin(
+        "hello",
+        "api: 1\nid: hello\ndescription: Publishes.\nresources:\n  - keys/hello.tmux\n",
+        &[],
+    );
+    std::fs::create_dir_all(directory.join("keys")).unwrap();
+    std::fs::write(directory.join("keys/hello.tmux"), FRAGMENT).unwrap();
+
+    std::fs::create_dir_all(cli.state().join("nvim")).unwrap();
+    for (file, text) in [
+        ("tmux.conf", "# MY OWN\n"),
+        ("nvim/tx.lua", "vim.g.mine = 1\n"),
+    ] {
+        let path = cli.state().join(file);
+        std::fs::write(&path, text).unwrap();
+        let err = cli.fails(&["update"], 1);
+        assert!(
+            err.contains(&format!("{} is your own file", path.display())),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(!cli.state().join("keys").exists(), "nothing published");
+        std::fs::remove_file(&path).unwrap();
+    }
+    // The file tx generated itself is not the user's: a second update overwrites it.
+    cli.ok(&["ls"]);
+    cli.ok(&["update"]);
+    cli.ok(&["update"]);
 }

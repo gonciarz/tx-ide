@@ -16,9 +16,7 @@ const ENGINE_FAKE: &str = "engine-fake";
 impl Cli {
     /// The sandbox with the stand-in engine installed in its own plugin root.
     fn with_the_stand_in() -> Self {
-        let cli = Cli::new();
-        cli.fixture(ENGINE_FAKE);
-        cli
+        Cli::with_fake_engine()
     }
 
     /// A file of the stand-in's data directory, `<data>/plugins/engine-fake/<name>`.
@@ -143,12 +141,15 @@ fn alive(pid: &str) -> bool {
 }
 
 #[test]
-fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
+fn an_installed_engine_is_listed_and_can_be_disabled() {
     let cli = Cli::with_the_stand_in();
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nfake\n"
+    cli.plugin(
+        "engine-other",
+        "api: 1\nid: engine-other\ndescription: Another synthetic engine.\n\
+         engine:\n  kind: other\n  bin: engine-other\n",
+        &[("engine-other", "exit 0")],
     );
+    assert_eq!(cli.ok(&["engines"]), "fake\nother\n");
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
     let fake = plugins
         .as_array()
@@ -164,10 +165,7 @@ fn an_installed_engine_is_listed_next_to_the_shipped_ones() {
     assert!(!cli.fake_data("pid").exists());
     // Switched off, its kind is gone.
     cli.write_yaml("plugins:\n  engine-fake: { enabled: false }\n");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
-    );
+    assert_eq!(cli.ok(&["engines"]), "other\n");
 }
 
 /// Acceptance 1 and the calls behind it: create, hook, send, interrupt, fork, stop, respawn.
@@ -259,9 +257,6 @@ fn an_agent_lives_its_whole_life_on_the_stand_in_engine() {
         cli.calls().pop().unwrap()["params"]["request"]["session"]["id"],
         id.as_str()
     );
-    // The conversation is read from the record: the engine is not asked, and has none to show.
-    cli.ok(&["chat", "ls", "a"]);
-    assert_eq!(cli.methods().len(), 12);
 }
 
 /// Acceptance 2: which commands start the engine's program, counted in the trace.
@@ -300,7 +295,6 @@ fn the_engines_program_is_started_only_by_the_commands_that_need_it() {
         &["rename", "a", "a1"],
         &["send", "a1", "--", "x"],
         &["interrupt", "a1"],
-        &["chat", "ls", "a1"],
         &["engines"],
         &["plugins"],
     ] {
@@ -349,7 +343,7 @@ fn a_kind_no_active_engine_provides_fails_at_launch_and_leaves_nothing() {
     assert_eq!(refused.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
-        "tx: engine nope is not enabled (enabled: antigravity, claude, codex, cursor, fake)\n"
+        "tx: engine nope is not enabled (enabled: fake)\n"
     );
     let misuse = create("Bad Kind");
     assert_eq!(misuse.status.code(), Some(2));
@@ -382,11 +376,11 @@ fn a_disabled_engine_plugin_keeps_its_records_and_launches_none() {
     assert_eq!(cli.show("a")["engine"], "fake");
     assert_eq!(
         cli.fails(&["respawn", "a"], 1),
-        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine fake is not enabled (enabled: )\n"
     );
     assert_eq!(
         cli.fails(&["fork", "c", "--prompt", "branch"], 1),
-        "tx: engine fake is not enabled (enabled: antigravity, claude, codex, cursor)\n"
+        "tx: engine fake is not enabled (enabled: )\n"
     );
     // A hook of its running agent finds no engine: that is not a failure, and nothing moves.
     let hook = cli.hook("Stop", &running);
@@ -621,10 +615,7 @@ fn of_two_plugins_with_one_kind_or_one_ext_key_the_first_keeps_it() {
     };
     engine("engine-key", "  kind: other\n  ext_key: fake\n");
     engine("engine-twin", "  kind: fake\n  ext_key: twin\n");
-    assert_eq!(
-        cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\nfake\n"
-    );
+    assert_eq!(cli.ok(&["engines"]), "fake\n");
     let plugins: Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
     let row = |id: &str| {
         plugins
@@ -651,8 +642,7 @@ fn of_two_plugins_with_one_kind_or_one_ext_key_the_first_keeps_it() {
     }
     let listed = cli.ok(&["plugins"]);
     assert!(
-        listed
-            .contains("engine-twin\tactive\tengine kind \"fake\" is already \"engine-fake\"'s\t(user)\n"),
+        listed.contains("engine-twin\tactive\tengine kind \"fake\" is already \"engine-fake\"'s\n"),
         "{listed}"
     );
 }

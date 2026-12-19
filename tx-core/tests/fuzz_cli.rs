@@ -1,7 +1,7 @@
 //! Adversarial / property tests over the built `tx` binary: randomized argv, argument corner
 //! cases, env-derived sender, directory resolution and concurrent creates. Every process runs
 //! with its directories under /tmp, so tmux always uses a private socket; the user's default tmux
-//! server is never touched. Agents run a fake `claude` (a shim that just stays alive).
+//! server is never touched. Agents run the stand-in `engine-fake` plugin.
 
 mod common_cli;
 
@@ -11,12 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common_cli::{repository_at, shim_path_in};
+use common_cli::repository_at;
 
 struct Cli {
     dir: tempfile::TempDir,
-    /// PATH with the fake `claude` first.
-    path: String,
 }
 
 impl Cli {
@@ -25,14 +23,14 @@ impl Cli {
             .prefix("txcf")
             .tempdir_in("/tmp")
             .unwrap();
-        let path = shim_path_in(&dir.path().join("shim"), &[("claude", "exec sleep 30")]);
+        common_cli::install_fixture(&dir.path().join("plugins"), "engine-fake");
         // Stand-ins for the roles `tx update` would write.
         let roles = dir.path().join("default-roles");
         std::fs::create_dir_all(&roles).unwrap();
         for role in common_cli::STAND_IN_ROLES {
             std::fs::write(roles.join(format!("{role}.md")), "stand-in role\n").unwrap();
         }
-        Self { dir, path }
+        Self { dir }
     }
 
     /// A sandbox for the tests that launch an agent: with the stand-in for the default
@@ -40,6 +38,7 @@ impl Cli {
     fn with_default_agent() -> Self {
         let cli = Self::new();
         common_cli::stand_in_definition(&cli.state());
+        common_cli::stamp_update_steps(&cli.state());
         cli
     }
 
@@ -51,18 +50,14 @@ impl Cli {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tx"));
         command
             .args(directory_flags(&self.state()))
-            // The shipped bundles, then the sandbox's own plugins: as every other suite.
             .args(common_cli::plugin_flags(&[
-                common_cli::shipped().to_path_buf(),
+                self.dir.path().join("plugins"),
                 self.state().join("plugins"),
             ]))
             .arg("--profile-dir")
             .arg(self.dir.path().join("default-roles"))
             .arg("--profile-dir")
             .arg(self.state().join("roles"))
-            .env("PATH", &self.path)
-            // The engine seeds folder trust in Claude's config file: keep it off the real HOME.
-            .env("CLAUDE_CONFIG_DIR", self.dir.path().join("claude-config"))
             .env_remove("TMUX")
             .env_remove("TX_SESSION_ID");
         command
@@ -134,27 +129,20 @@ impl Cli {
             .unwrap()
     }
 
-    /// PATH with a `claude` that captures its argv, env and typed input into files in the
-    /// agent's worktree.
-    fn capture_path(&self) -> String {
-        shim_path_in(
-            &self.dir.path().join("capture-shim"),
-            &[(
-                "claude",
-                "printf '%s\\n' \"$@\" > args.txt.tmp && mv args.txt.tmp args.txt; \
-                 env > env.txt.tmp && mv env.txt.tmp env.txt; cat > input.txt",
-            )],
-        )
-    }
-
-    /// An agent started from the checkout `cwd` whose `claude` captures its argv, env and typed
-    /// input into files in its worktree (see `cwd_of`).
+    /// An agent started from the checkout `cwd` whose `engine-fake` capture mode captures its
+    /// launch metadata, env and typed input into files in its worktree (see `cwd_of`).
     fn capture_session(&self, name: &str, cwd: &Path, extra: &[&str]) -> String {
-        let path = self.capture_path();
         let mut args = vec!["create", name, "--cwd", cwd.to_str().unwrap()];
         args.extend_from_slice(extra);
-        args.extend_from_slice(&["--engine", "claude", "--prompt", "start"]);
-        let output = self.run_env(&args, &[("PATH", path.as_str())]);
+        args.extend_from_slice(&[
+            "--engine",
+            "fake",
+            "--option",
+            "mode=capture",
+            "--prompt",
+            "start",
+        ]);
+        let output = self.run(&args);
         assert!(
             output.status.success(),
             "tx {args:?} failed: {}",
@@ -170,9 +158,13 @@ impl Drop for Cli {
     }
 }
 
-fn has_tmux() -> bool {
-    if Command::new("tmux").arg("-V").output().is_err() {
+fn has_runtime() -> bool {
+    if !common_cli::tmux_available() {
         eprintln!("tmux not available; skipping");
+        return false;
+    }
+    if !common_cli::python3_available() {
+        eprintln!("python3 not available; skipping");
         return false;
     }
     true
@@ -389,7 +381,7 @@ fn usage_level_inputs_are_table_driven() {
         ),
         (vec!["create", "n", "--cwd", "/"], "create needs --prompt T"),
         (
-            vec!["create", "n", "--cwd", "/", "--engine", "claude"],
+            vec!["create", "n", "--cwd", "/", "--engine", "fake"],
             "create needs --prompt T",
         ),
         (vec!["send", "x", "--"], "send needs the message text"),
@@ -399,7 +391,7 @@ fn usage_level_inputs_are_table_driven() {
         (vec!["show", "a", "b"], "unexpected argument \"b\""),
         (
             vec![
-                "create", "n", "--cwd", "/", "--engine", "claude", "--effort", "",
+                "create", "n", "--cwd", "/", "--engine", "fake", "--effort", "",
             ],
             "effort",
         ),
@@ -445,7 +437,7 @@ fn non_utf8_argv_is_a_usage_error_not_a_panic() {
 
 #[test]
 fn create_rejects_bad_names_with_exit_1_before_spawning() {
-    let cli = Cli::new();
+    let cli = Cli::with_default_agent();
     let cwd = cli.repository("w");
     let cwd = cwd.to_str().unwrap();
     let long = "n".repeat(129);
@@ -463,7 +455,7 @@ fn create_rejects_bad_names_with_exit_1_before_spawning() {
     ] {
         let err = cli.fails(
             &[
-                "create", name, "--cwd", cwd, "--engine", "claude", "--prompt", "start",
+                "create", name, "--cwd", cwd, "--engine", "fake", "--prompt", "start",
             ],
             1,
         );
@@ -483,7 +475,7 @@ fn create_rejects_bad_names_with_exit_1_before_spawning() {
             "--cwd",
             file.to_str().unwrap(),
             "--engine",
-            "claude",
+            "fake",
             "--prompt",
             "start",
         ],
@@ -494,7 +486,7 @@ fn create_rejects_bad_names_with_exit_1_before_spawning() {
 
 #[test]
 fn create_boundary_names_and_relative_cwd() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -513,7 +505,7 @@ fn create_boundary_names_and_relative_cwd() {
         let output = cli.run_in(
             &base,
             &[
-                "create", name, "--cwd", cwd, "--engine", "claude", "--prompt", "start",
+                "create", name, "--cwd", cwd, "--engine", "fake", "--prompt", "start",
             ],
         );
         assert!(output.status.success(), "{name}: {}", stderr(&output));
@@ -544,7 +536,7 @@ fn create_boundary_names_and_relative_cwd() {
             "--cwd",
             base.to_str().unwrap(),
             "--engine",
-            "claude",
+            "fake",
             "--prompt",
             "start",
         ],
@@ -561,7 +553,7 @@ fn create_boundary_names_and_relative_cwd() {
 
 #[test]
 fn env_and_tags_pass_through_verbatim() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -594,26 +586,24 @@ fn env_and_tags_pass_through_verbatim() {
     assert_eq!(cli.ok(&["ls", "--tag", ""]).lines().count(), 1);
     assert_eq!(cli.ok(&["ls", "--tag", "t=1"]).lines().count(), 1);
     // Global --env is visible too; the per-session value wins on a clash.
-    let path = cli.capture_path();
-    let output = cli.run_env(
-        &[
-            "--env",
-            "G=global",
-            "--env",
-            "C=global",
-            "create",
-            "r",
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--env",
-            "C=session",
-            "--engine",
-            "claude",
-            "--prompt",
-            "start",
-        ],
-        &[("PATH", path.as_str())],
-    );
+    let output = cli.run(&[
+        "--env",
+        "G=global",
+        "--env",
+        "C=global",
+        "create",
+        "r",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--env",
+        "C=session",
+        "--engine",
+        "fake",
+        "--option",
+        "mode=capture",
+        "--prompt",
+        "start",
+    ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let env = wait_for(&cli.cwd_of("r").join("env.txt"), Duration::from_secs(5));
     let lines: Vec<&str> = env.lines().collect();
@@ -628,7 +618,7 @@ fn env_and_tags_pass_through_verbatim() {
 
 #[test]
 fn send_text_edge_cases_arrive_verbatim_inside_the_envelope() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -679,7 +669,7 @@ fn send_text_edge_cases_arrive_verbatim_inside_the_envelope() {
 
 #[test]
 fn sender_from_env_matrix() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -764,7 +754,7 @@ fn attach_to_unknown_or_stopped_targets_exits_1_without_exec() {
         cli.fails(&["attach", "a", "b"], 2)
             .contains("unexpected argument")
     );
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cwd = cli.repository("w");
@@ -775,7 +765,7 @@ fn attach_to_unknown_or_stopped_targets_exits_1_without_exec() {
             "--cwd",
             cwd.to_str().unwrap(),
             "--engine",
-            "claude",
+            "fake",
             "--prompt",
             "start",
         ])
@@ -791,7 +781,7 @@ fn attach_to_unknown_or_stopped_targets_exits_1_without_exec() {
         "--cwd",
         cwd.to_str().unwrap(),
         "--engine",
-        "claude",
+        "fake",
         "--prompt",
         "start",
     ]);
@@ -808,9 +798,9 @@ fn attach_to_unknown_or_stopped_targets_exits_1_without_exec() {
 #[test]
 fn ls_is_four_tab_fields_and_show_is_json_for_every_session() {
     let cli = Cli::with_default_agent();
-    assert_eq!(cli.ok(&["engines"]), "claude\ncodex\n");
+    assert_eq!(cli.ok(&["engines"]), "fake\n");
     assert_eq!(cli.ok(&["ls"]), "");
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let spaced = cli.repository("my dir/with  two spaces/and-żółć");
@@ -827,7 +817,7 @@ fn ls_is_four_tab_fields_and_show_is_json_for_every_session() {
             "--tag",
             "k",
             "--engine",
-            "claude",
+            "fake",
             "--prompt",
             "start",
         ]);
@@ -1062,7 +1052,7 @@ fn spawn_creates(cli: &Cli, cwd: &Path, names: &[String]) -> Vec<Output> {
                     "--cwd",
                     cwd.to_str().unwrap(),
                     "--engine",
-                    "claude",
+                    "fake",
                     "--prompt",
                     "start",
                 ])
@@ -1079,7 +1069,7 @@ fn spawn_creates(cli: &Cli, cwd: &Path, names: &[String]) -> Vec<Output> {
 
 #[test]
 fn six_concurrent_creates_with_distinct_names_all_succeed() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -1113,7 +1103,7 @@ fn six_concurrent_creates_with_distinct_names_all_succeed() {
 /// creates all succeed, with distinct names, records, tmux sessions and worktrees.
 #[test]
 fn six_concurrent_creates_with_the_same_name_get_distinct_suffixed_names() {
-    if !has_tmux() {
+    if !has_runtime() {
         return;
     }
     let cli = Cli::with_default_agent();
@@ -1157,7 +1147,7 @@ fn six_concurrent_creates_with_the_same_name_get_distinct_suffixed_names() {
         "--cwd",
         cwd.to_str().unwrap(),
         "--engine",
-        "claude",
+        "fake",
         "--prompt",
         "start",
     ]);

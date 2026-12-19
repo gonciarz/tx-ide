@@ -99,9 +99,7 @@ impl Cli {
 
 /// A sandbox with the stand-in engine installed.
 fn with_the_stand_in() -> Cli {
-    let cli = Cli::new();
-    cli.fixture("engine-fake");
-    cli
+    Cli::with_fake_engine()
 }
 
 fn sinks_started(lines: &[String]) -> usize {

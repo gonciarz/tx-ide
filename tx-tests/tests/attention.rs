@@ -2,14 +2,23 @@
 //! plugin's event sink marks the agent's tmux session, `tx attention` reads the marks, and the
 //! key fragment shows them and takes a finished one back on focus.
 
-mod common_cli;
-
-use common_cli::Cli;
 use serde_json::Value;
+use tx_tests::Cli;
 
 const QUESTION: &str = r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[]}}"#;
 
-impl Cli {
+trait AttentionCli {
+    fn hook(&self, event: &str, id: &str, stdin: &str);
+    fn works(&self, id: &str);
+    fn finishes(&self, id: &str);
+    fn asks(&self, id: &str);
+    fn mark(&self, name: &str) -> String;
+    fn create_with(&self, name: &str, flags: &[&str]) -> String;
+    fn nest(&self, name: &str) -> String;
+    fn attach_terminal(&self, name: &str) -> String;
+}
+
+impl AttentionCli for Cli {
     fn hook(&self, event: &str, id: &str, stdin: &str) {
         let output = self.txi(&["hook", event], &[("TX_SESSION_ID", id)], stdin);
         assert!(output.status.success(), "{event}: {output:?}");
@@ -93,7 +102,7 @@ impl Cli {
 
 #[test]
 fn an_agent_waiting_on_the_operator_is_marked_until_it_works_again() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let id = cli.create("a");
     assert_eq!(cli.mark("a"), "");
@@ -114,7 +123,7 @@ fn an_agent_waiting_on_the_operator_is_marked_until_it_works_again() {
 
 #[test]
 fn a_finished_turn_is_marked_for_the_agents_the_operator_started() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     std::fs::write(
         cli.dir.path().join("default-roles/TX-ASSISTANT.md"),
@@ -160,7 +169,7 @@ fn a_finished_turn_is_marked_for_the_agents_the_operator_started() {
 
 #[test]
 fn settings_choose_which_finished_agents_are_marked() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  attention: { settings: { finished: all } }\n");
     let own = cli.create("own");
@@ -177,7 +186,7 @@ fn settings_choose_which_finished_agents_are_marked() {
 
 #[test]
 fn the_operators_command_is_told_who_needs_them() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let told = cli.dir.path().join("told");
     cli.write_yaml(&format!(
@@ -208,7 +217,7 @@ fn the_operators_command_is_told_who_needs_them() {
 
 #[test]
 fn a_mark_that_outlived_its_reason_is_taken_back() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let id = cli.create("a");
     cli.works(&id);
@@ -228,7 +237,7 @@ fn a_mark_that_outlived_its_reason_is_taken_back() {
 
 #[test]
 fn next_goes_to_the_pane_showing_the_first_marked_agent() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let id = cli.create("a");
     assert!(
@@ -270,7 +279,7 @@ fn next_goes_to_the_pane_showing_the_first_marked_agent() {
 
 #[test]
 fn the_fragment_shows_the_marks_and_looking_takes_a_finished_one_back() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let finished = cli.create("finished");

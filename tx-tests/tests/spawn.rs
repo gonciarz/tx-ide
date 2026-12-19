@@ -1,9 +1,7 @@
 //! The spawn plugin through the binary: `_new-agent` with a stand-in for nvim, and the plugin
 //! switch.
 
-mod common_cli;
-
-use common_cli::{Cli, state_of};
+use tx_tests::{Cli, state_of};
 
 /// An `nvim` that answers the form from `$TX_NEW_AGENT_ANSWERS` (cancels when it is unset).
 fn fake_nvim() -> &'static str {
@@ -27,7 +25,7 @@ fn answers(cwd: &str) -> String {
 
 #[test]
 fn new_agent_creates_the_session_the_form_describes() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.shim_path(&[("claude", "exec sleep 60"), ("nvim", fake_nvim())]);
@@ -70,7 +68,7 @@ fn new_agent_creates_the_session_the_form_describes() {
 
 #[test]
 fn new_agent_form_takes_its_project_from_cwd() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let recorded = cli.state().join("recorded-spec.json");
@@ -107,7 +105,7 @@ fn new_agent_form_takes_its_project_from_cwd() {
 
 #[test]
 fn a_cancelled_form_creates_nothing() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.shim_path(&[("claude", "exec sleep 60"), ("nvim", fake_nvim())]);
@@ -119,7 +117,7 @@ fn a_cancelled_form_creates_nothing() {
 
 #[test]
 fn a_failed_create_is_reported_on_the_status_line() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let path = cli.shim_path(&[("claude", "exec sleep 60"), ("nvim", fake_nvim())]);
     let answers = answers("/nonexistent/dir");

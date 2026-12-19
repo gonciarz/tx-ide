@@ -1,10 +1,8 @@
 //! `tx tune ls | set | apply | discard` through the binaries: a change is pending until it is
 //! applied, an agent's goes to its record and a definition's to the operator's file.
 
-mod common_cli;
-
-use common_cli::Cli;
 use serde_json::{Value, json};
+use tx_tests::Cli;
 
 /// `[name, on, source, pending]` of every toggle.
 fn toggles(cli: &Cli, target: &[&str]) -> Value {
@@ -27,7 +25,7 @@ fn toggles(cli: &Cli, target: &[&str]) -> Value {
 
 #[test]
 fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
-    if !common_cli::tmux_available() {
+    if !tx_tests::tmux_available() {
         return;
     }
     let cli = Cli::new();
@@ -183,7 +181,7 @@ fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
 /// under the same record — running in the record too, not only in tmux.
 #[test]
 fn the_screen_applies_and_respawns_an_idle_agent() {
-    if !(common_cli::tmux_available() && common_cli::python3_available()) {
+    if !(tx_tests::tmux_available() && tx_tests::python3_available()) {
         return;
     }
     let cli = Cli::new();
@@ -224,7 +222,7 @@ while :; do sleep 0.1; done"#,
     );
     let id = String::from_utf8_lossy(&created.stdout).trim().to_owned();
     // Idle, as its engine's hook would have said.
-    let record = common_cli::record_path(&cli, &id);
+    let record = tx_tests::record_path(&cli, &id);
     let idle = std::fs::read_to_string(&record)
         .unwrap()
         .replace("\"starting\"", "\"idle\"");
@@ -233,7 +231,7 @@ while :; do sleep 0.1; done"#,
 
     let screen = format!(
         "PATH='{path}' '{}' {} {} tune ui a",
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         cli.arguments(),
         cli.role_flags()
             .iter()
@@ -261,7 +259,7 @@ while :; do sleep 0.1; done"#,
         cli.tmux_out(&["capture-pane", "-p", "-t", "ui"])
             .contains("subagents")
     }));
-    let launched = common_cli::cwd_of(&cli, "a").join("launched.txt");
+    let launched = tx_tests::cwd_of(&cli, "a").join("launched.txt");
     assert!(
         cli.wait_for(5, || launched.is_file()),
         "initial launch never wrote launched.txt: {}",
@@ -283,7 +281,7 @@ while :; do sleep 0.1; done"#,
     );
     // Long enough for the first process's hook to have arrived.
     std::thread::sleep(std::time::Duration::from_millis(1500));
-    assert_eq!(common_cli::state_of(&cli, "a"), "starting");
+    assert_eq!(tx_tests::state_of(&cli, "a"), "starting");
     assert!(cli.tmux(&["has-session", "-t", "=a"]).status.success());
     cli.tmux(&["kill-session", "-t", "ui"]);
 }

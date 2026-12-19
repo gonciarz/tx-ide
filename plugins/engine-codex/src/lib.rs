@@ -71,6 +71,8 @@ pub const DISABLE_FLAG: &str = "--disable";
 /// The feature behind ChatGPT's apps and connectors: off on every launch, so an agent gets only
 /// the MCP servers it declares.
 pub const APPS_FEATURE: &str = "apps";
+/// Keeps Codex inline (no alternate screen) when `settings.inline` is true.
+pub const NO_ALT_SCREEN_FLAG: &str = "--no-alt-screen";
 /// The operator's own config, whose MCP servers every launch switches off.
 pub const CONFIG_FILE: &str = "config.toml";
 const MCP_TOOL_PREFIX: &str = "mcp__";
@@ -280,6 +282,16 @@ pub const QUESTION_TOOL: &str = "request_user_input";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodexAdapter {
     pub codex_home: PathBuf,
+    /// When true, pass `--no-alt-screen` so Codex runs inline (preserving terminal scrollback).
+    pub inline: bool,
+}
+
+/// Settings for the `engine-codex` plugin (`config.yaml` under `plugins.engine-codex.settings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default)]
+    pub inline: bool,
 }
 
 impl CodexAdapter {
@@ -330,6 +342,9 @@ impl CodexAdapter {
             BYPASS_APPROVALS_FLAG.to_owned(),
             BYPASS_HOOK_TRUST_FLAG.to_owned(),
         ]);
+        if self.inline {
+            args.push(NO_ALT_SCREEN_FLAG.to_owned());
+        }
         args.extend(
             data.get(ENGINE_ARGS_OPTION)
                 .and_then(Value::as_array)
@@ -369,7 +384,13 @@ impl CodexAdapter {
     pub fn new(codex_home: impl Into<PathBuf>) -> Self {
         Self {
             codex_home: codex_home.into(),
+            inline: false,
         }
+    }
+
+    pub fn inline(mut self, inline: bool) -> Self {
+        self.inline = inline;
+        self
     }
 
     /// The conversation recorded for `session`; refused when there is none yet (Codex reports
@@ -864,7 +885,18 @@ impl tx_core::Plugin for CodexPlugin {
     }
 
     fn register(&self, r: &mut tx_core::Registry) -> Result<(), tx_core::PluginError> {
-        r.engine(Box::new(CodexAdapter::new(codex_home_from_env())));
+        let settings: Settings = match r.settings() {
+            Value::Null => Settings::default(),
+            value => serde_json::from_value(value.clone()).map_err(|error| {
+                tx_core::PluginError::Register {
+                    plugin: "engine-codex".to_owned(),
+                    reason: format!("settings: {error}"),
+                }
+            })?,
+        };
+        r.engine(Box::new(
+            CodexAdapter::new(codex_home_from_env()).inline(settings.inline),
+        ));
         Ok(())
     }
 }

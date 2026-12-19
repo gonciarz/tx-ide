@@ -338,6 +338,7 @@ fn retirement(id: &str) -> &'static str {
         "hooks" => "agent state moved into core and the engine adapters",
         "history" => "the transcript mirror; core archives conversations through the engines",
         "menu" => "renamed home; an old menu entry no longer configures anything",
+        "ide" => "renamed ui; an old ide entry no longer configures anything",
         _ => unreachable!("not in RETIRED"),
     }
 }

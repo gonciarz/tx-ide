@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::{Directories, SHIPPED_PLUGINS_DIR, USER_HARNESS_DIR};
+use crate::host::user_config;
 
 /// Under the data directory: the last update step applied, one integer and a newline.
 pub const STAMP_FILE: &str = "update-version";
@@ -61,6 +62,11 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
         description: "roles move into the harness: move <config>/roles to <config>/harness/roles, remove <data>/roles",
         run: roles_to_harness,
     },
+    UpdateStep {
+        version: 5,
+        description: "the ide plugin was renamed to ui: rename plugins.ide to plugins.ui in config.yaml",
+        run: ide_to_ui,
+    },
 ];
 
 /// What a step that has nothing else to say reports when running agents must be respawned.
@@ -75,6 +81,237 @@ const RESPAWN: Done = Done {
 const DEFINITIONS_DIR: &str = "definitions";
 /// The roles directory name before step 4.
 const ROLES_DIR: &str = "roles";
+/// The terminal background polarity file before and after step 5.
+const OLD_POLARITY_FILE: &str = "plugins/ide/terminal-background";
+const NEW_POLARITY_FILE: &str = "plugins/ui/terminal-background";
+
+/// Step 5: the `ide` plugin was renamed to `ui`. Moves `<data>/plugins/ide/terminal-background`
+/// to `<data>/plugins/ui/terminal-background` when present, and renames `plugins.ide` to
+/// `plugins.ui` in `<config>/config.yaml` while preserving comments and layout.
+///
+/// - When both `plugins.ide` and `plugins.ui` exist, refuses so the user merges them by hand.
+/// - When `<config>/config.yaml` cannot be written (read-only file or store), warns on stderr
+///   and counts as applied so future updates are not blocked.
+fn ide_to_ui(directories: &Directories) -> io::Result<Done> {
+    move_polarity_file(directories)?;
+
+    let file = directories.config.join(user_config::FILE_NAME);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Done {
+                outcome: Outcome::default(),
+                did: Some("no config.yaml, nothing to change".to_owned()),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let parsed = user_config::parse(&text, &file)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    if !parsed.plugins.contains_key("ide") {
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some("no plugins.ide entry in config.yaml".to_owned()),
+        });
+    }
+    if parsed.plugins.contains_key("ui") {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{}: both plugins.ide and plugins.ui exist: merge plugins.ide into plugins.ui by hand, then remove plugins.ide",
+                file.display()
+            ),
+        ));
+    }
+
+    let path = file.display();
+    let Some(rewritten) = rename_plugin_key(&text, "ide", "ui").filter(|candidate| {
+        user_config::parse(candidate, &file)
+            .is_ok_and(|config| config.plugins.contains_key("ui") && !config.plugins.contains_key("ide"))
+    }) else {
+        eprintln!(
+            "tx: update: step 5 could not rewrite {path} automatically\n\
+             tx: update: the ide plugin was renamed to ui; rename plugins.ide to plugins.ui in that file yourself"
+        );
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some(format!(
+                "could not rewrite {path}: rename plugins.ide to plugins.ui by hand"
+            )),
+        });
+    };
+
+    if let Err(error) = write_config_preserving_link(&file, &rewritten) {
+        eprintln!(
+            "tx: update: step 5 could not write {path}: {error}\n\
+             tx: update: the ide plugin was renamed to ui; rename plugins.ide to plugins.ui in that file yourself"
+        );
+        return Ok(Done {
+            outcome: Outcome::default(),
+            did: Some(format!(
+                "could not write {path}: rename plugins.ide to plugins.ui by hand"
+            )),
+        });
+    }
+
+    Ok(Done {
+        outcome: Outcome::default(),
+        did: Some(format!("renamed plugins.ide to plugins.ui in {path}")),
+    })
+}
+
+fn move_polarity_file(directories: &Directories) -> io::Result<()> {
+    let old = directories.data.join(OLD_POLARITY_FILE);
+    let new = directories.data.join(NEW_POLARITY_FILE);
+    if old.symlink_metadata().is_ok() && new.symlink_metadata().is_err() {
+        if let Some(parent) = new.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&old, &new)?;
+        if let Some(old_directory) = old.parent() {
+            let _ = std::fs::remove_dir(old_directory);
+        }
+    }
+    Ok(())
+}
+
+/// Replaces `file` (or the target behind a symlink) atomically with `content`, preserving file
+/// permissions and refusing to overwrite a read-only file.
+fn write_config_preserving_link(file: &Path, content: &str) -> io::Result<()> {
+    let target = if file.symlink_metadata()?.file_type().is_symlink() {
+        std::fs::canonicalize(file)?
+    } else {
+        file.to_path_buf()
+    };
+    let metadata = std::fs::metadata(&target)?;
+    if metadata.permissions().readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent")
+    })?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".config.yaml.")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    temporary.write_all(content.as_bytes())?;
+    temporary
+        .as_file()
+        .set_permissions(metadata.permissions())?;
+    temporary
+        .persist(&target)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn without_yaml_comment(line: &str) -> &str {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return "";
+    }
+    trimmed
+        .find(" #")
+        .map_or(trimmed, |index| trimmed[..index].trim_end())
+}
+
+/// Renames `plugins.<old>` to `plugins.<new>` in YAML text while keeping comments and layout.
+fn rename_plugin_key(text: &str, old: &str, new: &str) -> Option<String> {
+    let trailing_newline = text.ends_with('\n');
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+
+    if let Some(block) = lines
+        .iter()
+        .position(|line| !line.starts_with([' ', '\t']) && without_yaml_comment(line) == "plugins:")
+    {
+        let end = (block + 1..lines.len())
+            .find(|&index| {
+                let line = &lines[index];
+                !line.starts_with([' ', '\t']) && !without_yaml_comment(line).is_empty()
+            })
+            .unwrap_or(lines.len());
+        let indent = (block + 1..end)
+            .map(|index| &lines[index])
+            .find(|line| !without_yaml_comment(line).is_empty())
+            .map(|line| line.len() - line.trim_start().len())?;
+        for line in &mut lines[block + 1..end] {
+            if without_yaml_comment(line).is_empty() {
+                continue;
+            }
+            let leading = line.len() - line.trim_start().len();
+            if leading != indent {
+                continue;
+            }
+            let rest = &line[leading..];
+            for pattern in [format!("{old}:"), format!("\"{old}\":"), format!("'{old}':")] {
+                if let Some(after) = rest.strip_prefix(&pattern)
+                    && (after.is_empty() || after.starts_with([' ', '\t', '#']))
+                {
+                    *line = format!("{}{new}:{after}", &line[..leading]);
+                    return Some(rejoin_lines(lines, trailing_newline));
+                }
+            }
+        }
+        return None;
+    }
+
+    // Inline flow mapping: `plugins: { ide: ... }`.
+    let flow_index = lines.iter().position(|line| {
+        !line.starts_with([' ', '\t']) && without_yaml_comment(line).starts_with("plugins:")
+    })?;
+    let replaced = rename_flow_plugin_key(&lines[flow_index], old, new)?;
+    lines[flow_index] = replaced;
+    Some(rejoin_lines(lines, trailing_newline))
+}
+
+fn rename_flow_plugin_key(line: &str, old: &str, new: &str) -> Option<String> {
+    let code_end = line.find(" #").unwrap_or(line.len());
+    let code = &line[..code_end];
+    let open = code.find('{')?;
+    let close = code.rfind('}')?;
+    let inner = &line[open + 1..close];
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let at_boundary = index == 0 || matches!(bytes[index - 1], b' ' | b'\t' | b',');
+                if at_boundary {
+                    for pattern in [format!("{old}:"), format!("\"{old}\":"), format!("'{old}':")] {
+                        if let Some(after) = inner[index..].strip_prefix(&pattern)
+                            && (after.is_empty() || after.starts_with([' ', '\t', '{', '}']))
+                        {
+                            let end = index + pattern.len();
+                            return Some(format!(
+                                "{}{{{}{new}:{}}}{}",
+                                &line[..open],
+                                &inner[..index],
+                                &inner[end..],
+                                &line[close + 1..]
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn rejoin_lines(lines: Vec<String>, trailing_newline: bool) -> String {
+    let mut joined = lines.join("\n");
+    if trailing_newline {
+        joined.push('\n');
+    }
+    joined
+}
 
 /// Step 4: roles moved into the unified harness tree (`harness/roles/`). The user's
 /// `<config>/roles/` moves into `<config>/harness/roles/`; the old shipped `<data>/roles/` is
@@ -409,14 +646,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), "5\n");
     }
 
     #[test]
@@ -568,7 +805,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -577,7 +814,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), "5\n");
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -590,7 +827,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 4);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 5);
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -662,8 +899,9 @@ mod tests {
         std::fs::write(stamp_path(&directories), "3\n").unwrap();
 
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 1);
+        assert_eq!(applied.len(), 2);
         assert_eq!(applied[0].version, 4);
+        assert_eq!(applied[1].version, 5);
         assert_eq!(
             std::fs::read_to_string(directories.config.join("harness/roles/COMMON.local.md"))
                 .unwrap(),
@@ -671,7 +909,7 @@ mod tests {
         );
         assert!(!directories.config.join("roles").exists());
         assert!(!directories.data.join("roles").exists());
-        assert_eq!(stamp(&directories), "4\n");
+        assert_eq!(stamp(&directories), "5\n");
         assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
 
@@ -715,5 +953,131 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         assert!(directories.data.join("roles").symlink_metadata().is_err());
         assert!(target.join("kept").exists());
+    }
+
+    #[test]
+    fn step_five_renames_plugins_ide_to_ui_preserving_comments_and_moves_polarity() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        std::fs::write(
+            &config_path,
+            "# my config\nagent:\n  engine: claude\nplugins:\n  # ui layer\n  ide: # custom\n    settings:\n      default_view: work\n      keys:\n        pane_left: M-h\n  picker: { enabled: false }\n",
+        )
+        .unwrap();
+        let old_polarity = directories.data.join(OLD_POLARITY_FILE);
+        std::fs::create_dir_all(old_polarity.parent().unwrap()).unwrap();
+        std::fs::write(&old_polarity, "dark").unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 5);
+        assert_eq!(
+            applied[0].did.as_deref(),
+            Some(format!("renamed plugins.ide to plugins.ui in {}", config_path.display()).as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "# my config\nagent:\n  engine: claude\nplugins:\n  # ui layer\n  ui: # custom\n    settings:\n      default_view: work\n      keys:\n        pane_left: M-h\n  picker: { enabled: false }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directories.data.join(NEW_POLARITY_FILE)).unwrap(),
+            "dark"
+        );
+        assert!(!old_polarity.exists());
+        assert!(!old_polarity.parent().unwrap().exists());
+        assert_eq!(stamp(&directories), "5\n");
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+    }
+
+    #[test]
+    fn step_five_handles_flow_entries_and_inline_plugins_mapping() {
+        for (before, after) in [
+            (
+                "plugins:\n  ide: { enabled: false } # off\n",
+                "plugins:\n  ui: { enabled: false } # off\n",
+            ),
+            (
+                "plugins:\n  \"ide\": { settings: { default_view: work } }\n",
+                "plugins:\n  ui: { settings: { default_view: work } }\n",
+            ),
+            (
+                "plugins: { ide: { enabled: false }, picker: { enabled: true } }\n",
+                "plugins: { ui: { enabled: false }, picker: { enabled: true } }\n",
+            ),
+        ] {
+            let (_root, directories) = used_layout();
+            std::fs::create_dir_all(&directories.config).unwrap();
+            let config_path = directories.config.join(user_config::FILE_NAME);
+            std::fs::write(&config_path, before).unwrap();
+            std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+            collect(&directories, UPDATE_STEPS);
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), after, "{before}");
+        }
+    }
+
+    #[test]
+    fn step_five_refuses_when_both_ide_and_ui_entries_exist() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        std::fs::write(
+            &config_path,
+            "plugins:\n  ide: { enabled: false }\n  ui: { settings: { default_view: work } }\n",
+        )
+        .unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let error = apply_pending(&directories, |_| {}).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("both plugins.ide and plugins.ui exist"), "{message}");
+        assert_eq!(current(&directories).unwrap(), 4);
+    }
+
+    #[test]
+    fn step_five_with_read_only_config_warns_and_counts_as_applied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        let original = "plugins:\n  ide: { enabled: false }\n";
+        std::fs::write(&config_path, original).unwrap();
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 5);
+        assert!(
+            applied[0]
+                .did
+                .as_deref()
+                .is_some_and(|did| did.starts_with("could not write ")),
+            "{:?}",
+            applied[0].did
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(stamp(&directories), "5\n");
+    }
+
+    #[test]
+    fn step_five_is_a_no_op_without_plugins_ide() {
+        let (_root, directories) = used_layout();
+        std::fs::create_dir_all(&directories.config).unwrap();
+        let config_path = directories.config.join(user_config::FILE_NAME);
+        let original = "plugins:\n  picker: { enabled: false }\n";
+        std::fs::write(&config_path, original).unwrap();
+        std::fs::write(stamp_path(&directories), "4\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0].did.as_deref(),
+            Some("no plugins.ide entry in config.yaml")
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
     }
 }

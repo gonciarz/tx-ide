@@ -3,7 +3,7 @@
 //! severity}`, `file` relative to the tour's worktree). `tx tour create` registers one through
 //! the artifacts service; `tx tour open` (also what `tx artifact open` and prefix+a run for a
 //! tour, by the open-by-kind convention) starts a tx-client view of kind `tour`: nvim in the
-//! worktree running tx-client's `require("tx-tour")(<current.lua>)`, bound to the artifact.
+//! worktree running the tour plugin's `require("tx-tour")(<current.lua>)`, bound to the artifact.
 //!
 //! A tour is revised like a document: edit `$(tx artifact path <id>)/current.lua` in place and
 //! snapshot it with `tx artifact modify <id>`. There is no `tour modify`.
@@ -494,7 +494,7 @@ mod tests {
             format!("return {{ {}, {} }}\n", stop(&shown), stop(&loaded)),
         )
         .unwrap();
-        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ide/nvim");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("nvim");
         // Reads the files from the stops, not nvim's arguments: a file nvim opens at startup is
         // detected outside any autocommand and would pass without `++nested`.
         let report = format!(

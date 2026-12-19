@@ -2,7 +2,7 @@ api: 1
 id: ide
 description: "The tmux IDE: the server config `tx update` composes, `ui attach` and `ui view`."
 tier: ide
-needs: [tmux, nvim]
+needs: [tmux]
 settings:
   default_view: home             # the view `tx ui attach` lands on without a name
   # The IDE's root-table keys: they work without the prefix, so a shell or an agent in a pane
@@ -70,8 +70,3 @@ resources:
   - keys/ide.tmux
   - bin/tmux-nav
   - bin/tmux-system-resources
-  - nvim/lua/tx-tour.lua
-  - nvim/lua/tx-diffview-focus.lua
-  - nvim/lua/tx-diffview-return.lua
-  - nvim/lua/tx-ask.lua
-  - nvim/plugin/tx.lua

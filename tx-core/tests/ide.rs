@@ -220,7 +220,7 @@ fn the_ide_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_progra
     assert_eq!(row["directory"], bundle.to_str().unwrap());
     assert_eq!(row["tier"], "ide");
     assert_eq!(row["requires"], serde_json::json!([]));
-    assert_eq!(row["needs"], serde_json::json!(["tmux", "nvim"]));
+    assert_eq!(row["needs"], serde_json::json!(["tmux"]));
     assert_eq!(
         row["verbs"],
         serde_json::json!([

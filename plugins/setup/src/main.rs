@@ -13,7 +13,7 @@ mod wizard;
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tx_core::config::SHIPPED_PLUGINS_DIR;
@@ -168,6 +168,7 @@ fn ask(bundles: &Bundles, presets: &Presets) -> Result<Option<Choice>, Failure> 
 /// more; and `full` for an
 /// install that recorded nothing.
 fn upgrade(
+    shipped: &Path,
     recorded: Option<Selection>,
     bundles: &Bundles,
     presets: &Presets,
@@ -200,6 +201,16 @@ fn upgrade(
                 bundles.directory.display()
             ));
         }
+    }
+    // Older explicit selections received Neovim through ide. Check the previous
+    // bundle, including a dangling --link, so a later deliberate omission sticks.
+    let entry = shipped.join("ide/nvim/plugin/tx.lua");
+    if kept.contains("ide")
+        && bundles.manifests.contains_key("nvim")
+        && (entry.is_file() || entry.is_symlink())
+        && kept.insert("nvim".to_owned())
+    {
+        note("ide's Neovim runtime moved to nvim: added");
     }
     Ok(Choice::of(None, kept))
 }
@@ -247,7 +258,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
         }),
         Mode::Upgrade => {
             let recorded = Selection::read(&shipped).map_err(failed)?;
-            upgrade(recorded, &bundles, &presets)
+            upgrade(&shipped, recorded, &bundles, &presets)
         }
         Mode::Ask if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() => {
             match ask(&bundles, &presets)? {

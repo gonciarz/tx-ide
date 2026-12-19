@@ -1,43 +1,59 @@
 # Plugins catalogue
 
-Every plugin tx ships, with its verbs and key. Each is a directory under `<data>/shipped/` with
-a manifest and its program; `tx` links none of them. Verbs starting with `_` are internal: key
-bindings, hooks and popups call them. `tx plugins` lists the installed ones in plugin order (by
-id) with their status; the `plugins:` block of `<config>/config.yaml` switches them. Which of
-them an install has is decided by tier: the preset `headless` installs tier `core`, `ide` adds
-tier `ide`, and `full`, the default, adds tier `extra`.
+Each plugin has a manifest under `<data>/shipped/`. Run `tx plugins` to see which ones are
+active. The table groups them by task. Installation uses the tier column. The headless preset
+includes core, the ide preset adds ide, and full adds extra. Commands starting with `_` are
+internal helpers used by keys, hooks and popups.
 
-| Plugin | Tier | Program |
-|---|---|---|
-| `engine-claude` | core | `tx-engine-claude` |
-| `engine-codex` | core | `tx-engine-codex` |
-| `engine-cursor` | core | `tx-engine-cursor` |
-| `engine-antigravity` | core | `tx-engine-antigravity` |
-| `artifacts` | core | `tx-artifacts` |
-| `chat` | core | `tx-chat` |
-| `kill` | core | `tx-kill` |
-| `labels` | core | `tx-labels` |
-| `setup` | core | `tx-setup` |
-| `assistant` | ide | `tx-assistant` |
-| `attention` | ide | `tx-attention` |
-| `board` | ide | `tx-board` |
-| `switch` | ide | `tx-switch` |
-| `keymap` | ide | `tx-keymap` |
-| `edit` | ide | `tx-edit` |
-| `graph` | ide | `tx-graph` |
-| `home` | ide | `tx-home` |
-| `home-themes` | ide | none: hosted by `tx-home` |
-| `ide` | ide | `tx-ide` |
-| `layouts` | ide | `tx-layouts` |
-| `nuke` | ide | `tx-nuke` |
-| `picker` | ide | `tx-picker` |
-| `spawn` | ide | `tx-spawn` |
-| `timeline` | ide | `tx-timeline` |
-| `tune` | ide | `tx-tune` |
-| `usage` | ide | `tx-usage` |
-| `mockup` | extra | `tx-mockup` |
-| `tour` | extra | `tx-tour` |
-| `tutor` | extra | `tx-tutor` |
+| Task | Plugin | Tier | Program |
+|---|---|---|---|
+| Workspace | `ide` | ide | `tx-ide` |
+|  | `home` | ide | `tx-home` |
+|  | `home-themes` | ide | Hosted by `tx-home` |
+|  | `layouts` | ide | `tx-layouts` |
+|  | `labels` | core | `tx-labels` |
+| Navigation | `picker` | ide | `tx-picker` |
+| Agent management | `spawn` | ide | `tx-spawn` |
+|  | `edit` | ide | `tx-edit` |
+|  | `kill` | core | `tx-kill` |
+|  | `nuke` | ide | `tx-nuke` |
+|  | `chat` | core | `tx-chat` |
+|  | `assistant` | ide | `tx-assistant` |
+| Monitoring | `attention` | ide | `tx-attention` |
+|  | `timeline` | ide | `tx-timeline` |
+|  | `graph` | ide | `tx-graph` |
+|  | `board` | ide | `tx-board` |
+|  | `usage` | ide | `tx-usage` |
+| Editing and review | `nvim` | ide | Resources only |
+|  | `tour` | extra | `tx-tour` |
+| Deliverables | `artifacts` | core | `tx-artifacts` |
+|  | `mockup` | extra | `tx-mockup` |
+| Engines and agent configuration | `engine-claude` | core | `tx-engine-claude` |
+|  | `engine-codex` | core | `tx-engine-codex` |
+|  | `engine-cursor` | core | `tx-engine-cursor` |
+|  | `engine-antigravity` | core | `tx-engine-antigravity` |
+|  | `harness-tx` | core | Resources only |
+|  | `tune` | ide | `tx-tune` |
+| Connections and setup | `remote` | ide | `tx-remote` |
+|  | `setup` | core | `tx-setup` |
+|  | `switch` | ide | `tx-switch` |
+|  | `keymap` | ide | `tx-keymap` |
+|  | `tutor` | extra | `tx-tutor` |
+
+Session placement, pane navigation and screen switching live inside `ide`. The picker and
+attention jump choose which session to show. Their switches remain independent.
+
+### How agents learn about plugins
+
+An active plugin can publish a short role fragment under `harness/roles/COMMON.d/` and
+grant a skill from `harness/skills/`. The ide plugin explains session placement and uses the
+existing tx-sessions skill. The nvim plugin grants tx-nvim, tour grants tx-code-tours, and
+artifacts grants tx-artifacts and tx-diff-review. Run `tx harness show developer --resolved`
+to inspect the prompt and grants. Definitions without COMMON and explicit role overrides
+can omit these instructions. Running agents pick up prompt changes on their next launch.
+
+The harness-tx plugin supplies the standard agent definitions and MCP configuration.
+The remote plugin supplies SSH connections, proxy sessions and the tx-remote skill.
 
 ## Engines
 
@@ -150,7 +166,7 @@ timeline and the home use. Tier `core`; its verbs run as the program `tx-chat`
 (`plugins/chat/plugin.yaml`).
 
 **`ide`** (`plugins/ide`, package `tx-ide`): its updater (run by `tx update`), `ui attach` and
-`ui view open | ls | close`. Tier `ide` (it needs `tmux` and `nvim`); its program is `tx-ide`
+`ui view open | ls | close`. Tier `ide` (it needs `tmux`). Its program is `tx-ide`
 (`plugins/ide/plugin.yaml`): its verbs run as that program and `tx update` runs its updater as
 `tx-ide --tx-update`.
 The updater composes the server config, `<data>/tmux.conf`: it runs the key fragments
@@ -159,8 +175,8 @@ binary (`@tx-bin`, and `TX_BIN` in the server's environment, which a plugin prog
 a key runs tx with), and reloads a running server, unbinding what a fragment that is gone had
 declared. It writes no resources: `tx update` publishes them itself, the `ide`'s like
 every plugin's. It publishes the theme and status line, the navigation keys (`C-h`/`C-j`/`C-k`/`C-l` across nested sessions,
-`C-u`/`C-d` to page an agent's scrollback), helper scripts and the nvim runtime every nvim view
-gets.
+`C-u`/`C-d` to page an agent's scrollback), screen switching and the attach-to table.
+The key overrides remain under `plugins.ide.settings.keys`.
 When the plugin is disabled, or leaves the shipped plugins, `tx update` retires it: the same
 program, told `TX_PLUGIN_RETIRE=1`, writes core's default `tmux.conf` back, takes out of a running
 server every key, option and hook recorded in `<data>/keys/.installed`, and removes the record
@@ -230,8 +246,9 @@ Tier `extra`; it ships as a bundle (`plugins/tutor/plugin.yaml`) and runs as the
 
 **`artifacts`**: `artifact create | modify | ls | show | diff | open | path | archive | close | …`
 keeps durable, versioned deliverables under `<data>/plugins/artifacts/`. A `document` opens in an
-editor view, a `diff` in a diffview view (rebuilt in a temporary worktree when the original is
-gone). Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
+view using `plugins.artifacts.settings.editor`. A `diff` opens in Diffview, rebuilding
+a temporary checkout if necessary. Without the nvim runtime or Diffview, or when using
+another editor, it opens the saved patch as text. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
 session's effort group. prefix+a lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
@@ -239,10 +256,19 @@ over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; th
 lane, Enter focuses its view, a picks a pane to attach it into (attach-to, starting on that pane)
 and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
+**`nvim`** supplies the Neovim runtime for editor views and harness previews. It has no
+binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it.
+The runtime includes focus and return helpers for the operator’s own diffview.nvim
+installation. Turning off tour leaves these features available. Changes affect new editors.
+
 **`tour`**: `tour create <stops.lua> --title T` registers a code tour as an artifact of kind
 `tour`; `tour open <id>` starts a `tour` view, nvim in the worktree walking the stops as
 diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour. No key. Tier
 `extra`. Its verb runs as the program `tx-tour` (`plugins/tour/plugin.yaml`).
+It supplies `tx-tour.lua` and requires artifacts, ide and nvim. `tx harness check --plugins tour`
+reports missing dependencies. Switching off nvim leaves tour selected and can prevent
+rendering. Use `:TourClear` to clear the current walkthrough. The older JSON loader,
+`:TourApply` and its `<leader>aT` toggle have been retired.
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup

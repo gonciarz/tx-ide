@@ -139,6 +139,11 @@ instead.
 
 ## Showing a session: focus, attach-to, popup
 
+The ide navigation module owns the session commands, the attach-to table and the screen
+backends. The attach and detach hooks run `tx _refresh-screen-tags`. At an outer pane edge,
+tmux-nav calls `tx _focus-adjacent-screen`. Older tmux bindings can continue to call
+`_show`, `_attach-into`, `_screen tag` and `_screen hop` during an upgrade.
+
 A plugin that lets the operator pick a session shows it through tx-client, either with
 `Ui::show_session(client, show, session, pane)` in-process or with
 `tx _show-session <client> focus|attach-to|popup <session> [<pane>]`. Every list of agents does, with

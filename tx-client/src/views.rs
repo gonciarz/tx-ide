@@ -458,32 +458,41 @@ fn session_vanished(error: &UiError) -> bool {
     stderr.starts_with("can't find session:") || stderr.starts_with("no such session:")
 }
 
+/// Run a noninteractive Neovim request without letting a stalled init or socket
+/// block the caller. A failed request leaves the caller to use its fallback.
+pub fn run_nvim_quietly(command: &mut Command, timeout: Duration) -> bool {
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(NVIM_POLL_INTERVAL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Best-effort clean shutdown of an nvim view via its `--listen` socket so its `--embed` server
 /// exits cleanly instead of surviving as a `PPID=1` orphan after `tmux kill-session`.
 fn shutdown_nvim(socket: &str, session_gone: impl Fn() -> bool) {
     let socket_path = Path::new(socket);
     if socket_path.exists()
-        && let Ok(mut child) = Command::new("nvim")
-            .args(["--server", socket, "--remote-send", "<C-\\><C-n>:qa!<CR>"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        && run_nvim_quietly(
+            Command::new("nvim").args(["--server", socket, "--remote-send", "<C-\\><C-n>:qa!<CR>"]),
+            NVIM_REMOTE_TIMEOUT,
+        )
     {
-        let deadline = Instant::now() + NVIM_REMOTE_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(NVIM_POLL_INTERVAL);
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
         let exit_deadline = Instant::now() + NVIM_EXIT_WAIT;
         while Instant::now() < exit_deadline && socket_path.exists() && !session_gone() {
             std::thread::sleep(NVIM_POLL_INTERVAL);

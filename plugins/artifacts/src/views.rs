@@ -4,7 +4,8 @@
 //! record. Shared by `artifact open` and prefix+a.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use tx_client::tmux::Ui;
 use tx_client::views::{self, View, ViewKind, ViewRequest, sanitize};
@@ -84,8 +85,8 @@ fn use_diffview(ui: &Ui, editor: &str, artifact: &Artifact) -> bool {
         return false;
     }
     worktree.is_dir()
-        || Command::new(editor)
-            .args([
+        || views::run_nvim_quietly(
+            Command::new(editor).args([
                 "--headless",
                 "-n",
                 "-i",
@@ -94,12 +95,9 @@ fn use_diffview(ui: &Ui, editor: &str, artifact: &Artifact) -> bool {
                 "if exists(':DiffviewOpen') != 2 | cquit | endif",
                 "-c",
                 "qa!",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            ]),
+            Duration::from_secs(5),
+        )
 }
 
 /// Starts the view, bound to the artifact, and logs the open. Close steps left by earlier views

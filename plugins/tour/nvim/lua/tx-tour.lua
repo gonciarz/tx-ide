@@ -4,6 +4,11 @@
 -- `tx artifact open` on a tour artifact, or applied into a running nvim over RPC
 -- by the tx-code-tours skill's apply_tour.py.
 local clear_active
+local cleared_list
+
+local function quickfix_version(id)
+  return vim.fn.getqflist({ id = id, changedtick = 0 }).changedtick
+end
 
 -- A buffer-local mapping can hide the global mapping that the tour replaces.
 local function global_mappings()
@@ -86,10 +91,18 @@ return function(stops_path)
     stops = tour_stops,
   }
 
-  -- Append once, even if the operator is looking at an older quickfix list.
+  -- Reuse the cleared slot unless someone has edited it. Appending on every
+  -- refresh would eventually evict the operator's lists from quickfix history.
   local previous_list = vim.fn.getqflist({ id = 0 }).id
-  vim.fn.setqflist({}, " ", { nr = "$", title = "Code tour", items = quickfix_items })
+  if cleared_list and quickfix_version(cleared_list.id) == cleared_list.version then
+    select_quickfix(cleared_list.id)
+    vim.fn.setqflist({}, "r", { title = "Code tour", items = quickfix_items })
+  else
+    vim.fn.setqflist({}, " ", { nr = "$", title = "Code tour", items = quickfix_items })
+  end
+  cleared_list = nil
   local tour_list = vim.fn.getqflist({ id = 0 }).id
+  local tour_version = quickfix_version(tour_list)
 
   local function open_stop(index)
     if index < 1 or index > #tour_state.stops then
@@ -171,9 +184,12 @@ return function(stops_path)
 
     -- The "f" action would free the operator's entire quickfix history.
     local selected = vim.fn.getqflist({ id = 0 }).id
-    vim.fn.setqflist({}, "r", { id = tour_list, items = {}, title = "" })
-    if selected == tour_list and previous_list ~= 0 then
-      select_quickfix(previous_list)
+    if quickfix_version(tour_list) == tour_version then
+      vim.fn.setqflist({}, "r", { id = tour_list, items = {}, title = "" })
+      cleared_list = { id = tour_list, version = quickfix_version(tour_list) }
+      if selected == tour_list and previous_list ~= 0 then
+        select_quickfix(previous_list)
+      end
     end
     vim.api.nvim_del_user_command("TourClear")
     clear_active = nil

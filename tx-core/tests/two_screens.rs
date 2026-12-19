@@ -204,9 +204,15 @@ fn switch_to_a_view_on_another_instance_and_back() {
     target.write_yaml("plugins:\n  ide: { settings: { keys: { views: null } } }\n");
     target.ok(&["update"]);
     target.create("hidden-agent");
-    for name in ["first", "second"] {
+    for (name, kind) in [
+        ("first", "home"),
+        ("second", "home"),
+        ("home-console", "shell"),
+        ("hidden-editor", "editor"),
+        ("hidden-timeline", "timeline"),
+    ] {
         target.ok(&[
-            "ui", "view", "open", name, "--kind", "shell", "--", "sleep", "60",
+            "ui", "view", "open", name, "--kind", kind, "--", "sleep", "60",
         ]);
     }
     source.write_yaml("plugins:\n  assistant: { enabled: false }\n");
@@ -253,7 +259,15 @@ fn switch_to_a_view_on_another_instance_and_back() {
         "{}",
         tree()
     );
-    assert!(!tree().contains("hidden-agent"), "{}", tree());
+    assert!(tree().contains("2 views"), "{}", tree());
+    for name in [
+        "hidden-agent",
+        "home-console",
+        "hidden-editor",
+        "hidden-timeline",
+    ] {
+        assert!(!tree().contains(name), "{}", tree());
+    }
     assert!(tree().contains("C-a d returns here"), "{}", tree());
     press(&source, "outer", &["Down", "Down", "Enter"]);
     assert!(

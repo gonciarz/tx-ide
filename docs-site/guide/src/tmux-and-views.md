@@ -101,22 +101,28 @@ restart.
 
 ## Views
 
-A **view** is any tmux session on tx's server that is not an agent: the `home` base, editors,
-diffviews, code tours, shells, the resident timeline, graph and board, the tutor and mockup viewers. A view has no
-core record and never shows in `tx ls`. Its fields are tmux session options:
+A **view** is a distinct tmux session that owns a layout of windows and panes. For
+example, `home-top` and `home-bottom` are two views. A **process session** runs an agent,
+shell, editor or another program. Showing a process in a view leaves the view's identity
+intact. Use **prefix+s** to switch views and **prefix+t** to pick a process.
 
-- `@tx-view` is `1` on every view; `@tx-view-kind` is one of `home`, `editor`, `diff`, `tour`,
-  `shell`, `timeline`, `graph`, `tutor`, `mockup`, `board`.
-- `@tx-view-parent` is the id of the agent it belongs to; `@tx-view-bound` the artifact it shows;
-  `@tx-view-tags` and `@tx-view-created` complete it.
+The current CLI uses the word `view` more broadly. `tx ui view ls --attachable` lists the
+views that `tx ui attach` accepts and **prefix+s** shows. They have kind `home`, regardless
+of their names or the programs running in their panes. Plain `tx ui view ls` also lists
+non-agent process sessions and first closes entries whose parent agent is gone.
 
-Because these live in tmux only, nothing goes stale when the server dies. Views are managed with
-`tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [-- program …]`,
-`tx ui view ls` (which first closes views whose parent agent is gone; `--attachable` lists only
-the home views `tx ui attach` takes) and
-`tx ui view close <name>`. Closing and renaming go through a guard that refuses any session
-carrying `@tx-id`: an agent is only ever stopped through core. This is the way to run a shell or
-any non-LLM program on tx's server; `tx create` starts agents only.
+The client stores this information in tmux session options. The server discards it on exit.
+
+- `@tx-view` is `1` for both views and client-managed process sessions. `@tx-view-kind`
+  identifies a view as `home` or a process as `editor`, `diff`, `tour`, `shell`, `timeline`,
+  `graph`, `tutor`, `mockup`, `board` or `remote`.
+- `@tx-view-parent` stores the parent agent ID and `@tx-view-bound` the artifact ID.
+  `@tx-view-tags` and `@tx-view-created` store tags and creation time.
+
+Use `tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [-- program …]`
+and `tx ui view close <name>` to manage these sessions. Agents have a core record and
+carry `@tx-id`. Only core can close or rename them. Use `tx create` to start an agent and
+`tx ls` to list agents.
 
 ## Nested attaches
 
@@ -170,7 +176,7 @@ tmux silently drops a popup asked for while another is up.
 ## Switching views and local instances
 
 Press **prefix+s** to see running tx servers and their views. The current server opens
-expanded at the top, with home views first and `*` on the current view. Other servers start
+expanded at the top, with `*` on the current view. Other servers start
 collapsed. The switcher never reads pane contents. **prefix+S** opens tmux’s full labelled
 tree, including agents, windows and panes.
 
@@ -182,7 +188,7 @@ or **Esc** to leave.
 
 To visit a test build, select its instance and press Enter to go to its most recently attached
 view. A server with no views remains listed with no selectable destination. The switcher never
-falls back to an agent. To return to a specific view, use the test build’s switcher
+falls back to a process session. To return to a specific view, use the test build’s switcher
 and expand the original instance. Check the footer before switching. It shows the
 destination’s prefix and the key to open its tree. On servers marked **(no switcher)**,
 detach with their **prefix+d** to return. For example, `C-b d` means press Ctrl+b,

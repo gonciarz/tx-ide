@@ -247,7 +247,7 @@ impl Ui {
 
     /// The home base (`@tx-view-kind home`).
     pub fn is_home(&self, name: &str) -> bool {
-        self.view_kind(name) == Some(ViewKind::Home)
+        self.view_kind(name).is_some_and(ViewKind::is_attachable)
     }
 
     /// A view whose shell panes may be replaced by a nested attach (the picker's Enter).

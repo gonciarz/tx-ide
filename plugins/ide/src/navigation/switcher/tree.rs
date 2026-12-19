@@ -85,7 +85,7 @@ fn rows<'a>(instances: &'a [Instance], current: &str) -> Vec<Row<'a>> {
             rows.push(Row {
                 instance,
                 view: Some(view),
-                title: format!("{branch}{}{marker}  {}", view.name, view.kind),
+                title: format!("{branch}{}{marker}", view.name),
             });
         }
     }

@@ -14,7 +14,6 @@ use wait_timeout::ChildExt;
 pub(super) struct View {
     pub id: String,
     pub name: String,
-    pub kind: ViewKind,
     pub prefix: String,
     last_attached: u64,
 }
@@ -75,18 +74,16 @@ impl Instance {
             let [_, _, prefix, id, last, "1", kind, name] = fields.as_slice() else {
                 continue;
             };
-            let Ok(kind) = kind.parse() else {
+            if !kind.parse::<ViewKind>().is_ok_and(ViewKind::is_attachable) {
                 continue;
             };
             views.push(View {
                 id: id.to_string(),
                 name: name.to_string(),
-                kind,
                 prefix: prefix.to_string(),
                 last_attached: last.parse().unwrap_or(0),
             });
         }
-        views.sort_by_key(|view| view.kind != ViewKind::Home);
         Some(Self {
             socket: socket.to_owned(),
             server: server.parse().ok()?,

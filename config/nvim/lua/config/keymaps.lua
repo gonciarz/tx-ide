@@ -39,31 +39,6 @@ end
 vim.keymap.set("n", "q", "<Nop>", { desc = "disabled (use Q to record a macro)" })
 vim.keymap.set("n", "Q", "q", { desc = "Record macro" })
 
--- <leader>aT: the agent's code tour, applied or cleared. Toggles the same way
--- <leader>gF does -- nothing showing, pick a manifest from the directory the
--- agent writes them to; a tour showing, clear its marks and annotations. One
--- manifest is applied without asking, which is the usual case.
-vim.keymap.set("n", "<leader>aT", function()
-  local tour = require("agent-tour")
-  if tour.is_active() then
-    tour.clear()
-    return vim.notify("tour cleared")
-  end
-  local manifests = vim.fn.glob(tour.MANIFEST_DIR .. "/*.json", false, true)
-  if #manifests == 0 then
-    return vim.notify("no tour manifests in " .. tour.MANIFEST_DIR, vim.log.levels.WARN)
-  end
-  if #manifests == 1 then
-    return tour.apply_tour(manifests[1])
-  end
-  vim.ui.select(manifests, {
-    prompt = "Apply tour:",
-    format_item = function(path) return vim.fn.fnamemodify(path, ":t:r") end,
-  }, function(choice)
-    if choice then tour.apply_tour(choice) end
-  end)
-end, { desc = "Toggle agent code tour" })
-
 -- Diff current buffer against HEAD (inline, single file)
 vim.keymap.set("n", "<leader>gd", "<cmd>Gitsigns diffthis<cr>", { desc = "Diff this file against HEAD" })
 
@@ -159,8 +134,3 @@ end
 
 -- Keymap usage telemetry (see lua/config/keylog.lua)
 require("config.keylog").setup()
-
--- Agent code tours: registers :TourApply / :TourClear and the autocmd that keeps
--- annotations on screen as buffers come and go (see lua/agent-tour.lua). Nothing
--- else pulls this module in, so without the require even :TourApply is missing.
-require("agent-tour")

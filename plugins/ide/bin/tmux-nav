@@ -3,7 +3,7 @@
 #   tmux-nav {L|D|U|R} [pane_id] [client_tty]
 # At a session's edge, hop to the pane hosting this session's client (tx nests via
 # `TMUX= tmux attach` on the same server) and retry there; at the top level, hop to the
-# next screen's terminal window that way (`tx _screen hop`), if there is one.
+# next screen's terminal window that way (`tx _focus-adjacent-screen`), if there is one.
 # Both callers are edge-only: the tx-ide nav bind (passes #{client_tty}, pinning the
 # first hop) and nvim's config/tmux-nav.lua (no client_tty; resolves via client list).
 # The client_tty↔pane_tty join is the inverse of tmux-pane-session-name's; keep every
@@ -67,10 +67,10 @@ for _ in 1 2 3 4 5 6 7 8; do
         # Word-split @tx-arguments intentionally (`install` refuses paths with whitespace/shell chars).
         if [[ -n "$origin_client_tty" ]]; then
           # shellcheck disable=SC2086
-          exec "$tx_bin" $tx_arguments _screen hop "$direction" "$pane" "$origin_client_tty"
+          exec "$tx_bin" $tx_arguments _focus-adjacent-screen "$direction" "$pane" "$origin_client_tty"
         else
           # shellcheck disable=SC2086
-          exec "$tx_bin" $tx_arguments _screen hop "$direction" "$pane"
+          exec "$tx_bin" $tx_arguments _focus-adjacent-screen "$direction" "$pane"
         fi
       fi
     fi

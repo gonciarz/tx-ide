@@ -15,7 +15,7 @@
 #   M-1..9          select-pane
 #   User0..8        select-window (the terminal must send ESC W <digit>; not a setting)
 #   pane borders    colours, heavy lines, both indicators; the border format is `labels`'
-#   screen tags     client-attached / client-detached renumber the screens (`tx _screen tag`)
+#   screen tags     client-attached / client-detached renumber the screens (`tx _refresh-screen-tags`)
 #   tx-attach-to    the key table that picks a pane to attach a session into (tx-client's `show.rs`)
 #
 # The status bar, status-right included, is conf/tmux.conf's.
@@ -145,7 +145,7 @@ for n in 1 2 3 4 5 6 7 8 9; do
   i=$((i + 1))
 done
 
-# --- Screen title marker (invisible zero-width tty digits for `tx _screen` window matching) ---
+# --- Screen title marker (invisible zero-width tty digits for `tx _focus-adjacent-screen` window matching) ---
 # Kept in lockstep with `plugins/ide/src/navigation/screens/mod.rs` (DIGIT_CODES and SENTINEL).
 zw_b=$(printf '\342\200\213') # U+200B ZERO WIDTH SPACE
 zw_c=$(printf '\342\200\214') # U+200C ZERO WIDTH NON-JOINER
@@ -166,18 +166,18 @@ printf "set -g @tx-screen-title-mark '#{?#{client_tty},%s%s%s,}'\n" \
 
 if [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
   cat >>"$CONF" <<EOF2
-set-hook -g client-attached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
-set-hook -g client-detached "run-shell -b \"$TX_BIN $ARGUMENTS _screen tag >/dev/null 2>&1 || true\""
+set-hook -g client-attached "run-shell -b \"$TX_BIN $ARGUMENTS _refresh-screen-tags >/dev/null 2>&1 || true\""
+set-hook -g client-detached "run-shell -b \"$TX_BIN $ARGUMENTS _refresh-screen-tags >/dev/null 2>&1 || true\""
 EOF2
 fi
 
 # --- Attach-to (tx-attach-to: pick a pane, attach a session there) ---
-# `tx _show <client> attach-to <session>` enters the table on the terminal client, preselects a
+# `tx _show-session <client> attach-to <session>` enters the table on the terminal client, preselects a
 # pane, turns the window's active border gold and keeps @tx-attach-to-session (tx-client's show.rs).
 # Sticky: every bind switches back into the table; Any swallows the rest (stray keys, mouse
 # release and wheel). A pane number attaches directly — a non-existent pane fails select-pane,
 # which ends the command list, so the picker stays. Enter runs
-# `tx _attach-into`; Enter, Esc and q leave, undoing the option and the border. MESSAGE is
+# `tx _attach-to-pane`; Enter, Esc and q leave, undoing the option and the border. MESSAGE is
 # `show::MESSAGE`, kept in LOCKSTEP (a test there checks it).
 if [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
   MESSAGE='attach #{@tx-attach-to-session}: h/j/k/l, a number attaches, click or Enter confirms, Esc cancels'
@@ -194,13 +194,13 @@ bind -T tx-attach-to Up { select-pane -U ; $STAY }
 bind -T tx-attach-to Right { select-pane -R ; $STAY }
 bind -T tx-attach-to MouseDown1Pane { select-pane -t = ; $STAY }
 bind -T tx-attach-to Any { $STAY }
-bind -T tx-attach-to Enter { run-shell -b "$TX_BIN $ARGUMENTS _attach-into '#{client_name}' '#{@tx-attach-to-session}' '#{pane_id}' >/dev/null 2>&1 || true" ; $LEAVE }
+bind -T tx-attach-to Enter { run-shell -b "$TX_BIN $ARGUMENTS _attach-to-pane '#{client_name}' '#{@tx-attach-to-session}' '#{pane_id}' >/dev/null 2>&1 || true" ; $LEAVE }
 bind -T tx-attach-to Escape { $LEAVE }
 bind -T tx-attach-to q { $LEAVE }
 EOF2
   for n in 0 1 2 3 4 5 6 7 8 9; do
     cat >>"$CONF" <<EOF2
-bind -T tx-attach-to $n { $STAY ; select-pane -t :.$n ; display-message "attached #{@tx-attach-to-session} to #{pane_id}" ; run-shell -b "$TX_BIN $ARGUMENTS _attach-into '#{client_name}' '#{@tx-attach-to-session}' '#{pane_id}' >/dev/null 2>&1 || true" ; $LEAVE ; switch-client -T root }
+bind -T tx-attach-to $n { $STAY ; select-pane -t :.$n ; display-message "attached #{@tx-attach-to-session} to #{pane_id}" ; run-shell -b "$TX_BIN $ARGUMENTS _attach-to-pane '#{client_name}' '#{@tx-attach-to-session}' '#{pane_id}' >/dev/null 2>&1 || true" ; $LEAVE ; switch-client -T root }
 EOF2
   done
 fi

@@ -9,7 +9,14 @@ use std::sync::Arc;
 use tx_core::Registry;
 
 pub(super) fn register(registry: &mut Registry) {
-    registry.verb(Arc::new(screens::commands::ScreenVerb));
-    registry.verb(Arc::new(sessions::ShowVerb));
-    registry.verb(Arc::new(sessions::AttachIntoVerb));
+    for name in ["_show-session", "_show"] {
+        registry.verb(Arc::new(sessions::ShowSession(name)));
+    }
+    for name in ["_attach-to-pane", "_attach-into"] {
+        registry.verb(Arc::new(sessions::AttachToPane(name)));
+    }
+    use screens::commands::ScreenCommand::{FocusAdjacent, Legacy, RefreshTags};
+    for command in [RefreshTags, FocusAdjacent, Legacy] {
+        registry.verb(Arc::new(command));
+    }
 }

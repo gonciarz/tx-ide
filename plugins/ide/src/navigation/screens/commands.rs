@@ -1,5 +1,4 @@
-//! `tx _screen tag | hop {L|R} <pane>`: terminal-agnostic screen numbering (`@tx-screens`) and
-//! left/right focus hopping across attached terminal windows.
+//! Screen numbering and focus across attached terminal windows.
 
 use std::collections::HashSet;
 
@@ -8,51 +7,69 @@ use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use super::{Direction, OuterClient, PlatformBackend, Screen, TmuxSnapshot, WindowQuery};
 
-const USAGE: &str = "usage: tx _screen tag | hop {L|R} <pane> [<client_tty>]\n";
 const SCREENS_OPTION: &str = "@tx-screens";
 const ACCESSIBILITY_HINT: &str =
     "screen jump needs macOS Accessibility permission — grant in System Settings";
 
-pub struct ScreenVerb;
+pub enum ScreenCommand {
+    RefreshTags,
+    FocusAdjacent,
+    Legacy,
+}
 
-impl Verb for ScreenVerb {
+impl Verb for ScreenCommand {
     fn name(&self) -> &'static str {
-        "_screen"
+        match self {
+            Self::RefreshTags => "_refresh-screen-tags",
+            Self::FocusAdjacent => "_focus-adjacent-screen",
+            Self::Legacy => "_screen",
+        }
     }
 
     fn usage(&self) -> &'static str {
-        "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
+        match self {
+            Self::RefreshTags => {
+                "_refresh-screen-tags   number attached terminal windows (internal)"
+            }
+            Self::FocusAdjacent => {
+                "_focus-adjacent-screen {L|R} <pane> [<client_tty>]   focus the next terminal window (internal)"
+            }
+            Self::Legacy => {
+                "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
+            }
+        }
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let ui = Ui::from_core(core);
-        let backend = super::default_backend();
-        match argv {
-            [subcommand] if subcommand == "tag" => {
-                run_tag(&ui, &backend);
-                Ok(0)
-            }
-            [subcommand, direction_text, pane] if subcommand == "hop" => {
-                let Some(direction) = Direction::parse(direction_text) else {
-                    return Ok(0);
-                };
-                run_hop(&ui, &backend, direction, pane, None);
-                Ok(0)
-            }
-            [subcommand, direction_text, pane, client_tty] if subcommand == "hop" => {
-                let Some(direction) = Direction::parse(direction_text) else {
-                    return Ok(0);
-                };
-                run_hop(&ui, &backend, direction, pane, Some(client_tty.as_str()));
-                Ok(0)
-            }
-            _ => {
-                io.stderr
-                    .write_all(USAGE.as_bytes())
-                    .map_err(|error| VerbError::Failed(error.to_string()))?;
-                Ok(2)
+        if let (Self::Legacy, [command, rest @ ..]) = (self, argv) {
+            match command.as_str() {
+                "tag" => return Self::RefreshTags.run(core, io, rest),
+                "hop" => return Self::FocusAdjacent.run(core, io, rest),
+                _ => {}
             }
         }
+        let ui = Ui::from_core(core);
+        let backend = super::default_backend();
+        match (self, argv) {
+            (Self::RefreshTags, []) => run_tag(&ui, &backend),
+            (Self::FocusAdjacent, [direction, pane, client @ ..]) if client.len() <= 1 => {
+                if let Some(direction) = Direction::parse(direction) {
+                    run_hop(
+                        &ui,
+                        &backend,
+                        direction,
+                        pane,
+                        client.first().map(String::as_str),
+                    );
+                }
+            }
+            _ => {
+                writeln!(io.stderr, "usage: tx {}", self.usage())
+                    .map_err(|error| VerbError::Failed(error.to_string()))?;
+                return Ok(2);
+            }
+        }
+        Ok(0)
     }
 }
 

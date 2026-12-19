@@ -8,17 +8,15 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use tx_client::views::ViewKind;
 use wait_timeout::ChildExt;
 
 pub(super) struct View {
     pub id: String,
     pub name: String,
-    pub kind: String,
+    pub kind: ViewKind,
     pub prefix: String,
-    pub windows: String,
-    pub attached: bool,
     last_attached: u64,
-    overview: bool,
 }
 
 pub(super) struct Instance {
@@ -29,7 +27,7 @@ pub(super) struct Instance {
 }
 
 // A stopped server may still have its socket open. Drain output concurrently so a large
-// session list or pane capture cannot fill the pipe and stall the child.
+// session list cannot fill the pipe and stall the child.
 fn output(command: &mut Command) -> Option<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -64,7 +62,7 @@ fn tmux(socket: &str, arguments: &[&str]) -> Option<String> {
 }
 
 const TX_FILTER: &str = "#{&&:#{@tx-bin},#{&&:#{@tx-data},#{@tx-arguments}}}";
-const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{session_windows}\t#{session_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{pane_current_command}\t#{window_panes}\t#{session_name}";
+const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{session_name}";
 
 impl Instance {
     pub fn read(socket: &str) -> Option<Self> {
@@ -73,39 +71,22 @@ impl Instance {
         let (switch_key, _) = rest.split_once('\t')?;
         let mut views = Vec::new();
         for line in listing.lines() {
-            let fields: Vec<_> = line.splitn(12, '\t').collect();
-            let [
-                _,
-                _,
-                prefix,
-                id,
-                last,
-                windows,
-                attached,
-                "1",
-                kind,
-                command,
-                panes,
-                name,
-            ] = fields.as_slice()
-            else {
+            let fields: Vec<_> = line.splitn(8, '\t').collect();
+            let [_, _, prefix, id, last, "1", kind, name] = fields.as_slice() else {
                 continue;
             };
-            if kind.is_empty() {
+            let Ok(kind) = kind.parse() else {
                 continue;
-            }
+            };
             views.push(View {
                 id: id.to_string(),
                 name: name.to_string(),
-                kind: kind.to_string(),
+                kind,
                 prefix: prefix.to_string(),
-                windows: windows.to_string(),
-                attached: *attached != "0",
                 last_attached: last.parse().unwrap_or(0),
-                overview: *panes != "1" || *command == "tmux" || *kind == "remote",
             });
         }
-        views.sort_by_key(|view| view.kind != "home");
+        views.sort_by_key(|view| view.kind != ViewKind::Home);
         Some(Self {
             socket: socket.to_owned(),
             server: server.parse().ok()?,
@@ -127,24 +108,6 @@ impl Instance {
         self.socket
             .strip_suffix("/tmux.sock")
             .unwrap_or(&self.socket)
-    }
-
-    pub fn preview(&self, view: &View) -> Option<String> {
-        let target = format!("{}:", view.id);
-        // A single pane capture of a workspace often shows only the nested agent.
-        if view.overview {
-            return tmux(
-                &self.socket,
-                &[
-                    "list-panes",
-                    "-t",
-                    &target,
-                    "-F",
-                    "#{?pane_active,*, } Pane #{pane_index}   #{pane_current_command}   #{pane_width}×#{pane_height}",
-                ],
-            );
-        }
-        tmux(&self.socket, &["capture-pane", "-p", "-t", &target])
     }
 }
 

@@ -1,4 +1,4 @@
-//! prefix+s: local views followed by expandable tx instances.
+//! prefix+s: tx servers and their views, with the current server expanded.
 mod instances;
 mod tree;
 
@@ -17,26 +17,26 @@ pub(crate) fn run(core: &TxCore, client: &str) -> Result<i32, VerbError> {
     let instances = instances::discover(local);
     let choice =
         tree::choose(&instances, &current).map_err(|error| VerbError::Failed(error.to_string()))?;
-    let Some((destination, session)) = choice else {
+    let Some((destination, view)) = choice else {
         return Ok(0);
     };
     let source = &instances[0];
     let result = if destination.server == source.server {
-        if session.name == current {
+        if view.name == current {
             return Ok(0);
         }
-        ui.run(&["switch-client", "-c", &terminal, "-t", &session.id])
+        ui.run(&["switch-client", "-c", &terminal, "-t", &view.id])
     } else {
         // Session ids are unique for the lifetime of a server. Don't silently land in
         // another session if a test server was restarted while the tree was open.
         let Some(fresh) = Instance::read(&destination.socket).filter(|fresh| {
             fresh.server == destination.server
-                && fresh.views.iter().any(|view| view.id == session.id)
+                && fresh.views.iter().any(|candidate| candidate.id == view.id)
         }) else {
             ui.display_status(&terminal, "The selected tx destination closed");
             return Ok(1);
         };
-        let command = handoff(&fresh, &session.id, source, &current);
+        let command = handoff(&fresh, &view.id, source, &current);
         ui.run(&["detach-client", "-t", &terminal, "-E", &command])
     };
     if let Err(error) = result {

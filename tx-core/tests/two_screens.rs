@@ -237,8 +237,14 @@ fn switch_to_a_view_on_another_instance_and_back() {
         "{}",
         tree()
     );
-    assert!(tree().contains("(0)   original*"), "{}", tree());
-    assert!(tree().contains("Other instances"));
+    assert!(tree().contains("(0) - "), "{}", tree());
+    assert!(tree().contains("(current)  1 view"), "{}", tree());
+    assert!(tree().contains("(1)   └─ original*"), "{}", tree());
+    assert!(tree().contains("(2) + "), "{}", tree());
+    assert!(!tree().contains("preview"));
+    press(&source, "outer", &["-"]);
+    assert!(source.wait_for(5, || !tree().contains("original*")));
+    assert!(tree().contains("(0) + "), "{}", tree());
     assert!(!tree().contains("outer.sock"));
     assert!(!tree().contains("second"));
     press(&source, "outer", &["Tab", "+"]);

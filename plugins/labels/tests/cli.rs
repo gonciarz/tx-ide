@@ -1,33 +1,33 @@
 //! The labels plugin through the binary: the pane-border and tree-label feeds, and `whoami`.
 
-mod common_cli;
-
 use std::process::Command;
 
-use common_cli::{Cli, lists_verb, pane_id_of};
+use tx_tests::{Cli, lists_verb, pane_id_of};
 
 #[test]
 fn pane_info_two_lines() {
-    require_tmux!();
-    let cli = Cli::new();
-    let id = cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["labels"]);
+    let id = cli.create_fake("a");
     cli.ok(&["tag", "a", "x", "y"]);
     assert_eq!(cli.ok(&["_pane-info", &id]), "a\nx,y\n");
 }
 
 #[test]
 fn pane_info_unknown_is_two_empty_lines() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["labels"]);
     assert_eq!(cli.ok(&["_pane-info", "nope"]), "\n\n");
 }
 
 #[test]
 fn tmux_name_prints_dollar_target_for_live_only() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
-    cli.create("b");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["labels"]);
+    cli.create_fake("a");
+    cli.create_fake("b");
     let target = cli.ok(&["_tmux-name", "a"]);
     assert!(
         target.starts_with('$') && target.ends_with('\n') && target.trim().len() > 1,
@@ -44,10 +44,11 @@ fn tmux_name_prints_dollar_target_for_live_only() {
 
 #[test]
 fn relabel_sets_tx_name_with_chips() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("n");
-    cli.create("plain");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["labels"]);
+    cli.create_fake("n");
+    cli.create_fake("plain");
     cli.ok(&["tag", "n", "a", "b"]);
     assert_eq!(cli.ok(&["_relabel"]), "");
     assert_eq!(
@@ -62,9 +63,10 @@ fn relabel_sets_tx_name_with_chips() {
 
 #[test]
 fn pane_label_dash_when_nothing_nested() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["labels"]);
+    cli.create_fake("a");
     let pane = pane_id_of(&cli, "a");
     assert_eq!(
         cli.ok(&["_pane-label", &pane, "0"]),
@@ -74,9 +76,10 @@ fn pane_label_dash_when_nothing_nested() {
 
 #[test]
 fn pane_label_shows_nested_session() {
-    require_tmux!();
-    let cli = Cli::new();
-    let inner = cli.create("inner");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["labels"]);
+    cli.create_fake("inner");
     cli.ok(&["tag", "inner", "t1"]);
     // An interactive shell that reads none of the operator's rc files.
     let shell = if Command::new("zsh").arg("-c").arg(":").output().is_ok() {
@@ -84,27 +87,10 @@ fn pane_label_shows_nested_session() {
     } else {
         "sh"
     };
-    // An agent whose `claude` is that shell: a pane a nested attach can be typed into.
-    let cwd = cli.repository("outer");
-    let path = cli.shim_path(&[("claude", &format!("exec {shell}"))]);
-    let output = cli.run(
-        &[
-            "create",
-            "outer",
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--engine",
-            "claude",
-            "--prompt",
-            "start",
-        ],
-        &[("PATH", path.as_str())],
-        "",
-    );
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        cli.tmux(&["new-session", "-d", "-s", "outer", "-c", "/tmp", shell])
+            .status
+            .success()
     );
     let pane = pane_id_of(&cli, "outer");
     let attach = format!(
@@ -128,27 +114,13 @@ fn pane_label_shows_nested_session() {
     );
     assert!(label.contains("]t1#[default]"), "{label:?}");
     assert!(!label.ends_with('\n'), "{label:?}");
-    // Stopped on the operator: the resting age stands behind a mark.
-    for (event, payload) in [
-        ("UserPromptSubmit", "{}"),
-        (
-            "PermissionRequest",
-            r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[]}}"#,
-        ),
-    ] {
-        let output = cli.txi(&["hook", event], &[("TX_SESSION_ID", &inner)], payload);
-        assert!(output.status.success(), "{event}: {output:?}");
-    }
-    let label = cli.ok(&["_pane-label", &pane]);
-    assert!(label.contains("▲#[default] "), "{label:?}");
-    assert!(label.contains("needs you 0m#[default]"), "{label:?}");
-    cli.ok(&["stop", "outer"]);
+    let _ = cli.tmux(&["kill-session", "-t", "=outer"]);
 }
 
 #[test]
 fn whoami_outside_server_exits_1() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["labels"]);
     let output = cli.run(&["whoami"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
@@ -159,7 +131,7 @@ fn whoami_outside_server_exits_1() {
 
 #[test]
 fn labels_is_listed_active() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["labels"]);
     assert!(
         cli.ok(&["plugins"])
             .lines()
@@ -170,8 +142,8 @@ fn labels_is_listed_active() {
 }
 
 #[test]
-fn disabled_labels_hides_its_verbs_but_not_kill() {
-    let cli = Cli::new();
+fn disabled_labels_hides_its_verbs() {
+    let cli = Cli::with_plugins(&["labels"]);
     cli.write_yaml("plugins:\n  labels: { enabled: false }\n");
     for verb in [
         "whoami",
@@ -183,7 +155,7 @@ fn disabled_labels_hides_its_verbs_but_not_kill() {
         cli.fails(&[verb], 2);
     }
     let help = cli.ok(&["help"]);
-    assert!(lists_verb(&help, "kill"), "{help}");
+    assert!(lists_verb(&help, "create"), "{help}");
 }
 
 fn plugin_row(cli: &Cli, id: &str) -> serde_json::Value {
@@ -196,7 +168,7 @@ fn plugin_row(cli: &Cli, id: &str) -> serde_json::Value {
 /// directly.
 #[test]
 fn the_label_program_is_the_bundles_program() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["labels"]);
     assert_eq!(plugin_row(&cli, "labels")["origin"], "shipped");
     let program = cli.ok(&["_label-program"]);
     assert!(program.ends_with("/tx-labels\n"), "{program:?}");

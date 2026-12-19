@@ -1,10 +1,8 @@
 //! The picker plugin through the binary: the feed, the nesting `pick`, the plugin switch.
 
-mod common_cli;
-
 use std::process::Command;
 
-use common_cli::{Cli, pane_id_of};
+use tx_tests::{Cli, pane_id_of};
 
 fn assert_rows(feed: &str, expected: usize) {
     let lines: Vec<&str> = feed.lines().collect();
@@ -18,20 +16,22 @@ fn assert_rows(feed: &str, expected: usize) {
 
 #[test]
 fn list_prints_one_row_per_running_session() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
-    cli.create("b");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
+    cli.create_fake("a");
+    cli.create_fake("b");
     assert_rows(&cli.ok(&["_list"]), 2);
 }
 
 #[test]
 fn list_tolerates_malformed_hooks_ext() {
-    require_tmux!();
-    let cli = Cli::new();
-    let id = cli.create("a");
-    cli.create("b");
-    let record = common_cli::record_path(&cli, &id);
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
+    let id = cli.create_fake("a");
+    cli.create_fake("b");
+    let record = tx_tests::record_path(&cli, &id);
     let mut json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
     json["ext"] = serde_json::json!({"hooks": 5});
@@ -41,25 +41,26 @@ fn list_tolerates_malformed_hooks_ext() {
 
 #[test]
 fn list_is_empty_newline_without_sessions() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["picker"]);
     assert_eq!(cli.ok(&["_list"]), "\n");
 }
 
 #[test]
 fn pick_nests_into_a_view_pane() {
-    require_tmux!();
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
     if Command::new("fzf").arg("--version").output().is_err() {
         eprintln!("fzf not available; skipping");
         return;
     }
-    let cli = Cli::new();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
     let shell = if Command::new("zsh").arg("-c").arg(":").output().is_ok() {
         "zsh"
     } else {
         "sh"
     };
-    cli.create("inner");
+    cli.create_fake("inner");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "Views", "-c", "/tmp", shell])
             .status
@@ -79,7 +80,7 @@ fn pick_nests_into_a_view_pane() {
     // set while the pane's foreground process is still the shell.
     let pick = format!(
         "FZF_DEFAULT_OPTS='--filter=inner' {} {} pick",
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         cli.arguments()
     );
     assert!(
@@ -87,12 +88,18 @@ fn pick_nests_into_a_view_pane() {
             .status
             .success()
     );
-    let mut label = String::new();
+    let mut clients = String::new();
+    let mut pane_tty = String::new();
     let nested = cli.wait_for(5, || {
-        label = cli.ok(&["_pane-label", &pane]);
-        label.contains("]inner#[default]")
+        pane_tty = cli.tmux_out(&["display-message", "-p", "-t", &pane, "#{pane_tty}"]);
+        clients = cli.tmux_out(&["list-clients", "-F", "#{client_tty} #{session_name}"]);
+        let expected = format!("{pane_tty} inner");
+        clients.lines().any(|line| line == expected)
     });
-    assert!(nested, "pane never showed the nested session: {label:?}");
+    assert!(
+        nested,
+        "pane never hosted the nested session (pane_tty={pane_tty:?}): {clients:?}"
+    );
 }
 
 fn plugin_row(cli: &Cli, id: &str) -> serde_json::Value {
@@ -103,7 +110,7 @@ fn plugin_row(cli: &Cli, id: &str) -> serde_json::Value {
 
 #[test]
 fn picker_is_listed_active() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["picker"]);
     assert_eq!(plugin_row(&cli, "picker")["origin"], "shipped");
     assert!(
         cli.ok(&["plugins"])
@@ -116,7 +123,7 @@ fn picker_is_listed_active() {
 
 #[test]
 fn disabled_picker_hides_its_verbs() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["picker"]);
     cli.write_yaml("plugins:\n  picker: { enabled: false }\n");
     cli.fails(&["pick"], 2);
     cli.fails(&["_list"], 2);

@@ -1839,6 +1839,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tx-client",
  "tx-core",
+ "tx-tests",
  "uuid",
 ]
 
@@ -1886,6 +1887,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tx-client",
  "tx-core",
+ "tx-tests",
  "uuid",
 ]
 
@@ -1932,6 +1934,7 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2067,15 +2070,18 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
 name = "tx-labels"
 version = "0.3.1"
 dependencies = [
+ "serde_json",
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2100,6 +2106,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]
@@ -2117,9 +2124,11 @@ name = "tx-picker"
 version = "0.3.1"
 dependencies = [
  "libc",
+ "serde_json",
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
 ]
 
 [[package]]

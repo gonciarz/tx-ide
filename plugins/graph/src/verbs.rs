@@ -298,21 +298,8 @@ impl Verb for GraphOpen {
             .map(|word| shell_quote(word))
             .collect::<Vec<_>>()
             .join(" ");
-        let title = tx_client::theme::popup_title("graph");
-        ui.run(&[
-            "display-popup",
-            "-c",
-            client,
-            "-E",
-            "-w",
-            POPUP_WIDTH,
-            "-h",
-            POPUP_HEIGHT,
-            "-T",
-            &title,
-            &command,
-        ])
-        .map_err(failed)?;
+        ui.display_popup(client, POPUP_WIDTH, POPUP_HEIGHT, "graph", &command)
+            .map_err(failed)?;
         let Some(after) = ui.session_option(POPUP_SESSION, run::AFTER_OPTION) else {
             return Ok(0);
         };

@@ -18,7 +18,7 @@ use tx_core::sdk::TX_BIN_ENV;
 use tx_core::updates::Outcome;
 use tx_core::{PluginError, TxCore, Updater, Verb, VerbError, VerbIo, keys, validate_name};
 
-use crate::{PLUGIN_ID, artifacts_verb, message_verb, view_verb};
+use crate::{PLUGIN_ID, artifacts_verb, message_verb, popup_verb, view_verb};
 
 /// The view `ui attach` lands on unless `plugins.ide.settings.default_view` names another.
 const HOME_SESSION: &str = "home";
@@ -462,6 +462,7 @@ impl Verb for UiVerb {
             [sub] if sub == "attach" => attach(core, io, &self.settings.default_view),
             [sub, view] if sub == "attach" && !view.starts_with('-') => attach(core, io, view),
             [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "_popup" => popup_verb::run(core, io, rest),
             [sub, rest @ ..] if sub == "message" => message_verb::run(core, io, rest),
             [sub, rest @ ..] if sub == "artifacts" => artifacts_verb::run(core, io, rest),
             _ => usage(io),

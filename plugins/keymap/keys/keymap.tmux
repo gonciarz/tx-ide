@@ -24,7 +24,7 @@ CONF=$(mktemp -t tx-keymap-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Show the shortcuts" '$KEY' display-popup -E -w 118 -h 30 -x C -y 1 -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · keys ' "$TX keymap"
+bind -N "Show the shortcuts" '$KEY' run-shell -b "$TX ui _popup '#{client_name}' 118 30 1 keys keymap >/dev/null 2>&1 || true"
 EOF2
 
 tmux source-file "$CONF"

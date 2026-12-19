@@ -7,6 +7,7 @@
 pub mod artifacts_verb;
 pub mod install;
 pub mod message_verb;
+mod popup_verb;
 pub mod screen;
 pub mod screen_verb;
 pub mod show_verb;

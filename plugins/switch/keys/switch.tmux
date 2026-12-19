@@ -23,7 +23,7 @@ CONF=$(mktemp -t tx-switch-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Turn plugins on or off" '$KEY' display-popup -E -w 60 -h 30 -x C -y C -T '#[#{@tx-accent-style}] #{@tx-mark}#[default] · plugins ' "$TX switch"
+bind -N "Turn plugins on or off" '$KEY' run-shell -b "$TX ui _popup '#{client_name}' 60 30 C plugins switch >/dev/null 2>&1 || true"
 EOF2
 
 tmux source-file "$CONF"

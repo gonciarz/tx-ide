@@ -5,13 +5,15 @@
 //! single master connection per host, so sshd's `MaxSessions` (default 10) caps how many can run
 //! at once; hosts serving many open remote panes need it raised.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
-use tx_core::{Agent, RemoteHost};
+use tx_client::remote::{RemoteAgentArtifacts, RemoteArtifactSummary};
+use tx_core::{Agent, LlmEngineState, RemoteHost};
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
 /// socket at `<ControlPath>.<16 random chars>` before renaming it into place, so the configured path
@@ -319,6 +321,319 @@ pub fn fetch_timeline_json(
     })
 }
 
+/// Payload returned by [`fetch_artifact`]: either unchanged relative to the caller's stamp or
+/// the full record JSON plus raw content bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteArtifactTransfer {
+    Unchanged {
+        stamp: String,
+    },
+    Changed {
+        stamp: String,
+        record: serde_json::Value,
+        content: Vec<u8>,
+    },
+}
+
+/// Fetches a remote agent's record, its host's live peers, and every non-archived artifact it
+/// touched in one SSH round trip.
+pub fn list_agent_artifacts(
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+) -> Result<RemoteAgentArtifacts, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
+    let tx_program = shell_quote(&host.tx);
+    let agent_quoted = shell_quote(agent);
+    let script = format!(
+        "tx_program={tx_program}\n\
+         agent={agent_quoted}\n\
+         target_json=$(\"$tx_program\" show \"$agent\") || exit 1\n\
+         listing=$(\"$tx_program\" artifact ls --session \"$agent\") || exit 1\n\
+         printf '%s\\n---TX-SECTION---\\n' \"$target_json\"\n\
+         for id in $(\"$tx_program\" ls | cut -f1); do\n\
+           \"$tx_program\" show \"$id\"\n\
+           printf '\\n---TX-RECORD---\\n'\n\
+         done\n\
+         printf '\\n---TX-SECTION---\\n'\n\
+         \"$tx_program\" ls --ended --json 2>/dev/null || printf '[]'\n\
+         printf '\\n---TX-SECTION---\\n'\n\
+         printf '%s\\n' \"$listing\" | sed '1d' | awk '$1 != \"(none)\" {{print $1}}' | while IFS= read -r short_id; do\n\
+           [ -n \"$short_id\" ] || continue\n\
+           dir=$(\"$tx_program\" artifact path \"$short_id\" 2>/dev/null) || continue\n\
+           if [ -f \"${{dir}}.json\" ]; then\n\
+             cat \"${{dir}}.json\"\n\
+             printf '\\n---TX-RECORD---\\n'\n\
+           fi\n\
+         done"
+    );
+    let output = base_ssh_command(&socket, &host.ssh)
+        .arg(login_shell_command(&script))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(SshError::Spawn)?;
+    if !output.status.success() {
+        return Err(remote_command_error(host_name, &output));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let remote_tag = host.effective_tag(host_name);
+    parse_agent_artifacts_output(host_name, &remote_tag, &stdout)
+}
+
+pub fn parse_agent_artifacts_output(
+    host_name: &str,
+    remote_tag: &str,
+    stdout: &str,
+) -> Result<RemoteAgentArtifacts, SshError> {
+    let sections: Vec<&str> = stdout.split("\n---TX-SECTION---\n").collect();
+    if sections.len() < 4 {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!(
+                "expected 4 artifact listing sections, got {}",
+                sections.len()
+            ),
+        });
+    }
+    let agent: Agent =
+        serde_json::from_str(sections[0].trim()).map_err(|error| SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("target `tx show`: {error}"),
+        })?;
+
+    let mut live_agents = Vec::new();
+    for chunk in sections[1].split("\n---TX-RECORD---\n") {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: Agent =
+            serde_json::from_str(trimmed).map_err(|error| SshError::Malformed {
+                host: host_name.to_owned(),
+                detail: format!("live `tx show`: {error}"),
+            })?;
+        if record.state != LlmEngineState::Ended {
+            live_agents.push(record);
+        }
+    }
+
+    let mut names: HashMap<String, String> = HashMap::new();
+    if let Ok(ended) = serde_json::from_str::<Vec<RemoteAgent>>(sections[2].trim()) {
+        for entry in ended {
+            names.insert(entry.id, entry.name);
+        }
+    }
+    for live in &live_agents {
+        names.insert(live.id.to_string(), live.name.clone());
+    }
+    names.insert(agent.id.to_string(), agent.name.clone());
+
+    let mut artifacts = Vec::new();
+    for chunk in sections[3].split("\n---TX-RECORD---\n") {
+        let trimmed = chunk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|error| SshError::Malformed {
+                host: host_name.to_owned(),
+                detail: format!("artifact record: {error}"),
+            })?;
+        let Some(summary) = parse_artifact_summary(&value, &names) else {
+            continue;
+        };
+        if !summary.archived {
+            artifacts.push(summary);
+        }
+    }
+    artifacts.sort_by(|left, right| right.updated_at.total_cmp(&left.updated_at));
+
+    Ok(RemoteAgentArtifacts {
+        host: host_name.to_owned(),
+        remote_tag: remote_tag.to_owned(),
+        agent,
+        artifacts,
+        live_agents,
+    })
+}
+
+fn parse_artifact_summary(
+    value: &serde_json::Value,
+    names: &HashMap<String, String>,
+) -> Option<RemoteArtifactSummary> {
+    let id = value.get("id")?.as_str()?.to_owned();
+    let filename = value.get("filename")?.as_str()?.to_owned();
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let kind = value
+        .get("kind")
+        .and_then(|kind| kind.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("document")
+        .to_owned();
+    let archived = value
+        .get("archived")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let history = value.get("history")?.as_array()?;
+    let updated_at = history
+        .last()
+        .and_then(|touch| touch.get("at"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let mut authors = Vec::new();
+    for touch in history {
+        let Some(session_id) = touch.get("session_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let label = if session_id == "user" {
+            "user".to_owned()
+        } else {
+            names
+                .get(session_id)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| session_id.chars().take(8).collect())
+        };
+        if !authors.contains(&label) {
+            authors.push(label);
+        }
+    }
+    Some(RemoteArtifactSummary {
+        id,
+        kind,
+        title,
+        filename,
+        updated_at,
+        archived,
+        authors,
+    })
+}
+
+/// Fetches a remote artifact's record and current working copy bytes, skipping the body transfer
+/// when `held_stamp` matches the remote content checksum.
+pub fn fetch_artifact(
+    host_name: &str,
+    host: &RemoteHost,
+    artifact_id: &str,
+    held_stamp: Option<&str>,
+) -> Result<RemoteArtifactTransfer, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
+    let tx_program = shell_quote(&host.tx);
+    let id_quoted = shell_quote(artifact_id);
+    let held_quoted = shell_quote(held_stamp.unwrap_or(""));
+    let script = format!(
+        "tx_program={tx_program}\n\
+         artifact_id={id_quoted}\n\
+         held_stamp={held_quoted}\n\
+         dir=$(\"$tx_program\" artifact path \"$artifact_id\") || exit 1\n\
+         record=\"${{dir}}.json\"\n\
+         [ -f \"$record\" ] || {{ printf 'artifact record not found: %s\\n' \"$record\" >&2; exit 1; }}\n\
+         current=\"\"\n\
+         for candidate in \"$dir\"/current*; do\n\
+           if [ -f \"$candidate\" ]; then\n\
+             current=\"$candidate\"\n\
+             break\n\
+           fi\n\
+         done\n\
+         [ -n \"$current\" ] || {{ printf 'artifact content not found in %s\\n' \"$dir\" >&2; exit 1; }}\n\
+         stamp=$(cksum \"$current\" | awk '{{print $1 \":\" $2}}')\n\
+         if [ -n \"$held_stamp\" ] && [ \"$stamp\" = \"$held_stamp\" ]; then\n\
+           printf 'UNCHANGED\\t%s\\n' \"$stamp\"\n\
+           exit 0\n\
+         fi\n\
+         record_bytes=$(wc -c < \"$record\" | tr -d ' \\t\\r\\n')\n\
+         printf 'CHANGED\\t%s\\t%s\\n' \"$stamp\" \"$record_bytes\"\n\
+         cat \"$record\"\n\
+         cat \"$current\""
+    );
+    let output = base_ssh_command(&socket, &host.ssh)
+        .arg(login_shell_command(&script))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(SshError::Spawn)?;
+    if !output.status.success() {
+        return Err(remote_command_error(host_name, &output));
+    }
+    parse_fetch_artifact_output(host_name, &output.stdout)
+}
+
+pub fn parse_fetch_artifact_output(
+    host_name: &str,
+    stdout: &[u8],
+) -> Result<RemoteArtifactTransfer, SshError> {
+    let Some(newline) = stdout.iter().position(|&byte| byte == b'\n') else {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: "missing fetch header line".to_owned(),
+        });
+    };
+    let header = std::str::from_utf8(&stdout[..newline])
+        .map_err(|error| SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("non-utf8 fetch header: {error}"),
+        })?
+        .trim_end_matches('\r');
+    let body = &stdout[newline + 1..];
+    let fields: Vec<&str> = header.split('\t').collect();
+    match fields.as_slice() {
+        ["UNCHANGED", stamp] => Ok(RemoteArtifactTransfer::Unchanged {
+            stamp: (*stamp).to_owned(),
+        }),
+        ["CHANGED", stamp, length_text] => {
+            let record_length: usize =
+                length_text.parse().map_err(|error| SshError::Malformed {
+                    host: host_name.to_owned(),
+                    detail: format!("invalid record length {length_text:?}: {error}"),
+                })?;
+            if body.len() < record_length {
+                return Err(SshError::Malformed {
+                    host: host_name.to_owned(),
+                    detail: format!(
+                        "truncated artifact record ({} < {record_length} bytes)",
+                        body.len()
+                    ),
+                });
+            }
+            let record: serde_json::Value = serde_json::from_slice(&body[..record_length])
+                .map_err(|error| SshError::Malformed {
+                    host: host_name.to_owned(),
+                    detail: format!("artifact record json: {error}"),
+                })?;
+            let content = body[record_length..].to_vec();
+            Ok(RemoteArtifactTransfer::Changed {
+                stamp: (*stamp).to_owned(),
+                record,
+                content,
+            })
+        }
+        _ => Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("unexpected fetch header: {header:?}"),
+        }),
+    }
+}
+
+fn remote_command_error(host_name: &str, output: &Output) -> SshError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let message = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("ssh exited with {}", output.status)
+    };
+    SshError::Remote {
+        host: host_name.to_owned(),
+        message,
+    }
+}
+
 /// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control
 /// mode (`tmux -C`), starting with `-f no-output` so the proxy can hydrate cleanly first.
 pub fn spawn_tmux_control(
@@ -376,5 +691,104 @@ mod tests {
             }
         );
         assert!(parse_where_output("studio", "garbage").is_err());
+    }
+
+    #[test]
+    fn parses_agent_artifacts_sections_and_resolves_author_names() {
+        let target = serde_json::json!({
+            "version": 2,
+            "id": "agent-1",
+            "name": "worker",
+            "engine": "claude",
+            "working_directory": "/srv/repo",
+            "roles": [],
+            "state": "idle",
+            "created_at": 100.0,
+            "last_modified_at": 100.0,
+            "tags": ["feat"]
+        });
+        let ended = serde_json::json!([
+            {
+                "id": "agent-old",
+                "name": "planner",
+                "state": "ended",
+                "working_directory": "/srv/repo",
+                "tags": []
+            }
+        ]);
+        let artifact_doc = serde_json::json!({
+            "artifact_schema_version": 2,
+            "id": "art-doc",
+            "title": "Design",
+            "filename": "design.md",
+            "created_at": 10.0,
+            "group": null,
+            "kind": { "kind": "document", "file": "design.md" },
+            "archived": false,
+            "history": [
+                { "session_id": "agent-old", "at": 10.0, "rev": 0, "changes": null },
+                { "session_id": "agent-1", "at": 20.0, "rev": 1, "changes": "revise" }
+            ]
+        });
+        let artifact_diff = serde_json::json!({
+            "artifact_schema_version": 2,
+            "id": "art-diff",
+            "title": "Patch",
+            "filename": "diff.patch",
+            "created_at": 15.0,
+            "group": null,
+            "kind": { "kind": "diff", "worktree": "/srv/repo", "base": "abc1234" },
+            "archived": false,
+            "history": [
+                { "session_id": "agent-1", "at": 30.0, "rev": 0, "changes": null },
+                { "session_id": "user", "at": 35.0, "rev": 1, "changes": null }
+            ]
+        });
+        let stdout = format!(
+            "{target}\n---TX-SECTION---\n{target}\n---TX-RECORD---\n\n---TX-SECTION---\n{ended}\n---TX-SECTION---\n{artifact_doc}\n---TX-RECORD---\n{artifact_diff}\n---TX-RECORD---\n"
+        );
+        let parsed = parse_agent_artifacts_output("vps", "remote:vps", &stdout).unwrap();
+        assert_eq!(parsed.host, "vps");
+        assert_eq!(parsed.remote_tag, "remote:vps");
+        assert_eq!(parsed.agent.name, "worker");
+        assert_eq!(parsed.live_agents.len(), 1);
+        assert_eq!(parsed.artifacts.len(), 2);
+        // Newest first.
+        assert_eq!(parsed.artifacts[0].id, "art-diff");
+        assert_eq!(parsed.artifacts[0].kind, "diff");
+        assert_eq!(parsed.artifacts[0].authors, vec!["worker", "user"]);
+        assert_eq!(parsed.artifacts[1].id, "art-doc");
+        assert_eq!(parsed.artifacts[1].kind, "document");
+        assert_eq!(parsed.artifacts[1].authors, vec!["planner", "worker"]);
+    }
+
+    #[test]
+    fn parses_fetch_artifact_unchanged_and_binary_safe_changed() {
+        let unchanged = parse_fetch_artifact_output("vps", b"UNCHANGED\t12345:10\n").unwrap();
+        assert_eq!(
+            unchanged,
+            RemoteArtifactTransfer::Unchanged {
+                stamp: "12345:10".to_owned(),
+            }
+        );
+
+        let record = br#"{"id":"a1","filename":"doc.md","title":"Doc"}"#;
+        let content = b"hello\0world\n---TX-RECORD---\n";
+        let mut payload = format!("CHANGED\t999:28\t{}\n", record.len()).into_bytes();
+        payload.extend_from_slice(record);
+        payload.extend_from_slice(content);
+        let changed = parse_fetch_artifact_output("vps", &payload).unwrap();
+        match changed {
+            RemoteArtifactTransfer::Changed {
+                stamp,
+                record: parsed_record,
+                content: parsed_content,
+            } => {
+                assert_eq!(stamp, "999:28");
+                assert_eq!(parsed_record["id"], "a1");
+                assert_eq!(parsed_content, content);
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
     }
 }

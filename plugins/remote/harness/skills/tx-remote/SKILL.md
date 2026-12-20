@@ -30,6 +30,7 @@ MaxSessions 64
 tx remote ls                        # configured hosts, SSH targets, enabled/disabled, tag
 tx remote agents                    # running agents on all enabled hosts (`<host>:<agent>`)
 tx remote agents <host> [--ended]   # running or ended agents on one host
+tx remote artifacts <host>:<agent>  # artifacts touched by a remote agent
 tx remote enable|disable|toggle <host>
 ```
 

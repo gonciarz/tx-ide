@@ -37,6 +37,7 @@ pub enum MetadataEvent {
         shells: usize,
         updated_at: f64,
     },
+    ModelStatus(String),
 }
 
 pub struct MetadataOptions {
@@ -54,9 +55,6 @@ pub fn spawn(
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        if !options.message_times && !options.background_tasks {
-            return;
-        }
         let Ok(core) = TxCore::open(config) else {
             return;
         };
@@ -92,6 +90,9 @@ fn run(
 
     let mut tracker: Option<BackgroundTracker> = None;
     let mut last_background: Option<(usize, usize)> = None;
+    let mut latest_model: Option<String> = None;
+    let mut latest_tokens: Option<u64> = None;
+    let mut last_model_status: Option<String> = None;
     let mut last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
     let mut last_record_check = Instant::now() - RECORD_CHECK_INTERVAL;
 
@@ -104,10 +105,16 @@ fn run(
         if should_check_record {
             last_record_check = now_instant;
             if let Some(agent) = load_agent(&core, &agent_name) {
+                if latest_model.is_none()
+                    && let Some(model) = configured_model(&agent)
+                {
+                    latest_model = Some(format_model_name(&model));
+                }
                 let next_path = transcript_path(&agent);
                 if next_path != current_path || (next_path.is_some() && reader.is_none()) {
                     current_path = next_path.clone();
                     pending.clear();
+                    latest_tokens = None;
                     reader = current_path
                         .as_deref()
                         .and_then(|path| File::open(path).ok())
@@ -159,6 +166,16 @@ fn run(
                             }
                             last_sent_epoch = sent_epoch;
                         }
+                        if let Some((model, tokens)) = extract_model_and_tokens(&entry) {
+                            if let Some(model_name) = model {
+                                latest_model = Some(format_model_name(&model_name));
+                            }
+                            if let Some(token_count) = tokens
+                                && token_count > 0
+                            {
+                                latest_tokens = Some(token_count);
+                            }
+                        }
                         if let Some(active_tracker) = tracker.as_mut() {
                             let when = entry
                                 .get("timestamp")
@@ -172,6 +189,18 @@ fn run(
                     }
                     Err(_) => break,
                 }
+            }
+        }
+
+        if let Some(formatted_status) = format_model_status(latest_model.as_deref(), latest_tokens)
+            && last_model_status.as_deref() != Some(&formatted_status)
+        {
+            last_model_status = Some(formatted_status.clone());
+            if sender
+                .send(MetadataEvent::ModelStatus(formatted_status))
+                .is_err()
+            {
+                return;
             }
         }
 
@@ -203,6 +232,108 @@ fn run(
 fn load_agent(core: &TxCore, token: &str) -> Option<Agent> {
     let id = core.resolve(token).ok()?;
     core.get_agent(&id).ok()
+}
+
+fn configured_model(agent: &Agent) -> Option<String> {
+    agent
+        .ext
+        .get(agent.engine.as_str())
+        .and_then(|block| block.get("model"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_model_and_tokens(entry: &Value) -> Option<(Option<String>, Option<u64>)> {
+    if entry.get("type").and_then(Value::as_str) == Some("assistant")
+        && let Some(message) = entry.get("message")
+    {
+        let model = message
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty() && !value.starts_with('<'))
+            .map(str::to_owned);
+        let tokens = message.get("usage").and_then(|usage| {
+            let input = usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_create = usage
+                .get("cache_creation_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cache_read = usage
+                .get("cache_read_input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let total = input + cache_create + cache_read;
+            (total > 0).then_some(total)
+        });
+        if model.is_some() || tokens.is_some() {
+            return Some((model, tokens));
+        }
+    }
+    None
+}
+
+fn format_model_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("claude-") {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if let Some((&family, rest_parts)) = parts.split_first() {
+            let mut chars = family.chars();
+            let capitalized = match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            };
+            let numeric: Vec<&str> = rest_parts
+                .iter()
+                .copied()
+                .take_while(|part| part.bytes().all(|byte| byte.is_ascii_digit()))
+                .collect();
+            if !numeric.is_empty() {
+                return format!("{capitalized} {}", numeric.join("."));
+            }
+            return capitalized;
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("gemini-") {
+        let words: Vec<String> = rest
+            .split('-')
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) if first.is_ascii_alphabetic() => {
+                        first.to_uppercase().collect::<String>() + chars.as_str()
+                    }
+                    _ => word.to_owned(),
+                }
+            })
+            .collect();
+        return words.join(" ");
+    }
+    trimmed.to_owned()
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_model_status(model: Option<&str>, tokens: Option<u64>) -> Option<String> {
+    match (model, tokens) {
+        (Some(model), Some(tokens)) if tokens > 0 => {
+            Some(format!("{model} - {}", format_tokens(tokens)))
+        }
+        (Some(model), _) => Some(model.to_owned()),
+        (None, Some(tokens)) if tokens > 0 => Some(format_tokens(tokens)),
+        _ => None,
+    }
 }
 
 fn transcript_path(agent: &Agent) -> Option<PathBuf> {

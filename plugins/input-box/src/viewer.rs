@@ -163,6 +163,8 @@ struct Viewer {
     meta_rx: Receiver<MetadataEvent>,
 
     status: Option<String>,
+    footer_status: String,
+    transcript_status: String,
     pull_pending: bool,
     cleared_at: f64,
     empty_since: Option<f64>,
@@ -226,6 +228,8 @@ impl Viewer {
             scroll_rx,
             meta_rx,
             status: None,
+            footer_status: String::new(),
+            transcript_status: String::new(),
             pull_pending: false,
             cleared_at: 0.0,
             empty_since: None,
@@ -295,6 +299,10 @@ impl Viewer {
                 } => {
                     self.background = Some((agents, shells));
                     self.background_updated_at = updated_at;
+                }
+                MetadataEvent::ModelStatus(status) => {
+                    self.transcript_status = status;
+                    self.sync_status();
                 }
             }
         }
@@ -544,7 +552,7 @@ impl Viewer {
     }
 
     fn publish_status(&mut self, footer: &str) {
-        let status = if let Some(captures) = self.profile.status_pattern.captures(footer) {
+        self.footer_status = if let Some(captures) = self.profile.status_pattern.captures(footer) {
             let mut parts = Vec::new();
             if let Some(model) = captures.name("model") {
                 parts.push(model.as_str().trim().to_owned());
@@ -555,6 +563,15 @@ impl Viewer {
             parts.join(" - ")
         } else {
             String::new()
+        };
+        self.sync_status();
+    }
+
+    fn sync_status(&mut self) {
+        let status = if !self.footer_status.is_empty() {
+            self.footer_status.clone()
+        } else {
+            self.transcript_status.clone()
         };
         if self.status.as_deref() == Some(&status) {
             return;
@@ -693,10 +710,7 @@ impl Viewer {
     }
 
     fn is_message(&self, line: &str) -> bool {
-        let text = plain(line);
-        let prompt = format!("{} ", self.profile.input_prompt);
-        text.strip_prefix(&prompt)
-            .is_some_and(|rest| !rest.trim().is_empty())
+        self.profile.is_user_message(line, &plain(line))
     }
 
     fn messages(&self, lines: &[String]) -> Vec<usize> {
@@ -728,7 +742,7 @@ impl Viewer {
             .iter()
             .filter(|&&index| index <= self.frame_top)
             .count();
-        let mut label = if current < messages.len() {
+        let mut label = if current < messages.len() || self.held.is_some() {
             format!("{current}/{}", messages.len())
         } else {
             String::new()
@@ -837,6 +851,7 @@ impl Viewer {
                         && latest
                             .as_ref()
                             .is_some_and(|(latest_index, _)| *latest_index == target_index)
+                        && lines.len().saturating_sub(target_index) <= height
                     {
                         self.pinned_text = latest.as_ref().map(|(_, text)| text.clone());
                         self.pinning = true;

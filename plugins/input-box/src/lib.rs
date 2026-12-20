@@ -53,7 +53,7 @@ pub struct Settings {
     pub auto_open: bool,
     #[serde(default = "default_toggle_key")]
     pub toggle_key: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_host: bool,
     #[serde(default = "default_true")]
     pub message_times: bool,
@@ -77,7 +77,7 @@ impl Default for Settings {
             position: Position::Top,
             auto_open: false,
             toggle_key: default_toggle_key(),
-            show_host: false,
+            show_host: true,
             message_times: true,
             background_tasks: true,
             keys: Value::Null,

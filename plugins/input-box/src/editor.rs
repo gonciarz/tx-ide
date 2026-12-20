@@ -197,6 +197,7 @@ struct InputBox {
     interrupt_key: &'static str,
     clear_input_key: Option<&'static str>,
     show_host: bool,
+    host: String,
     details: String,
     text: String,
     cursor: usize,
@@ -237,6 +238,11 @@ impl InputBox {
             .output_lossy(&["display", "-p", "-t", &own_pane, "#{pane_at_top}"])
             .trim()
             == "1";
+        let host = server
+            .output(&["show", "-gv", "@tx_host"])
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "local".to_owned());
         if borders {
             let window = server
                 .output_lossy(&["display", "-p", "-t", &own_pane, "#{window_id}"])
@@ -261,6 +267,7 @@ impl InputBox {
             interrupt_key: profile.interrupt_key,
             clear_input_key: profile.clear_input_key,
             show_host: config.show_host,
+            host,
             details: String::new(),
             text: saved_text.clone(),
             cursor,
@@ -760,7 +767,8 @@ impl InputBox {
         let above = format!("#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}{right}");
         let below = if self.show_host {
             format!(
-                "#[align=right]{BORDER_TEXT} #{{?@tx_background,#{{@tx_background}} - ,}}local {BORDER_LINE}─"
+                "#[align=right]{BORDER_TEXT} #{{?@tx_background,#{{@tx_background}} - ,}}{} {BORDER_LINE}─",
+                escape_tmux(&self.host)
             )
         } else {
             format!(
@@ -816,11 +824,12 @@ impl InputBox {
         if !self.show_host {
             return format!("{RULE_ANSI}{}", "─".repeat(columns));
         }
-        let host = " local ";
-        if columns <= host.len() + 1 {
+        let host = format!(" {} ", self.host);
+        let host_width = display_width(&host);
+        if columns <= host_width + 1 {
             return format!("{RULE_ANSI}{}", "─".repeat(columns));
         }
-        let fill = columns - host.len() - 1;
+        let fill = columns - host_width - 1;
         format!(
             "{RULE_ANSI}{}{DIM_ANSI}{host}{RULE_ANSI}─",
             "─".repeat(fill)

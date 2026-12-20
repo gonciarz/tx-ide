@@ -8,7 +8,7 @@ settings:
   position: top                  # top | bottom
   auto_open: false               # wrap inline local agents on client-session-changed
   toggle_key: C-]                # switch between the input-box view and direct mode
-  show_host: false               # append "- local" after background work in the divider rule
+  show_host: true                # show the host ("local") in the divider rule
   message_times: true            # show send timestamps on the scrolled-back message counter
   background_tasks: true         # show running subagents and background shells in the divider rule
   keys:

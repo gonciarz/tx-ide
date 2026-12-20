@@ -592,7 +592,7 @@ mod tests {
             let shown = view("v", kind, None, NOW);
             assert_eq!(
                 listed(PickerEntry::View(&shown)),
-                !matches!(kind, ViewKind::Home | ViewKind::Layout),
+                !matches!(kind, ViewKind::Home | ViewKind::Layout | ViewKind::Tutor),
                 "{kind}"
             );
         }

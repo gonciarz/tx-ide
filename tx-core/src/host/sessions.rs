@@ -86,7 +86,10 @@ impl SessionKind {
     /// A view owns the terminal's layout. Other kinds represent processes the
     /// session picker can show inside that layout, including shells and editors.
     pub fn is_attachable(self) -> bool {
-        matches!(self, SessionKind::Home | SessionKind::Layout)
+        matches!(
+            self,
+            SessionKind::Home | SessionKind::Layout | SessionKind::Tutor
+        )
     }
 }
 

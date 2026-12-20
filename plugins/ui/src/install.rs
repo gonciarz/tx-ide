@@ -927,8 +927,8 @@ const TERMINAL_FLAG: &str = "no-detach-on-destroy";
 pub(crate) fn attach(core: &TxCore, io: &mut VerbIo<'_>, view: &str) -> Result<i32, VerbError> {
     let ui = Ui::from_core(core);
     ensure_home(&ui, view)?;
-    // A saved layout already owns its panes. Installing the home screen would replace one.
-    if ui.view_kind(view) != Some(ViewKind::Layout) {
+    // Saved layouts and the tutor already own their panes. A missing kind is a legacy home.
+    if matches!(ui.view_kind(view), Some(ViewKind::Home) | None) {
         install_floor(core, &ui, io, view);
     }
     let env = std::env::var("TMUX").ok();

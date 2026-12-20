@@ -11,7 +11,7 @@ const HELP: &str = "tx process — running agents and programs
   ls                  List processes on this server
   open NAME --kind KIND [--parent AGENT] [--cwd DIR] [--tag TAG]… [--bound VALUE] [-- COMMAND…]
                       Start a program in a detached session
-                      Kinds include shell, editor, diff, tour, timeline, graph, tutor, mockup, board and remote
+                      Kinds include shell, editor, diff, tour, timeline, graph, mockup, board and remote
   close NAME          Close a program
 
 Examples

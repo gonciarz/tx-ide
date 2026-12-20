@@ -57,9 +57,11 @@ verbs:
   show TARGET                                                       the record as JSON
   rename TARGET NAME
   tag TARGET [TAG]...                                               replace the tag list
-  send [--via NAME] TARGET [--] TEXT...                             type a message into the session; as the
+  send [--via NAME | --from-agent NAME] TARGET [--] TEXT...
+                                                                    type a message into the session; as the
                                                                     agent this runs in, else as you from the
-                                                                    view this runs in, else as you from NAME;
+                                                                    view this runs in, else as you from NAME
+                                                                    (or as a remote peer agent with --from-agent);
                                                                     a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session
@@ -229,6 +231,8 @@ pub enum Verb {
         text: String,
         /// Where the operator typed, when the CLI cannot tell (an nvim buffer).
         via: Option<String>,
+        /// Peer agent name forwarded across hosts (`--from-agent NAME`).
+        from_agent: Option<String>,
     },
     Where {
         target: String,
@@ -483,12 +487,16 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             }
         }
         Some("send") => {
-            let via = match cursor.peek() {
+            let (via, from_agent) = match cursor.peek() {
                 Some("--via") => {
                     cursor.next();
-                    Some(via_name(cursor.value("--via")?)?)
+                    (Some(via_name(cursor.value("--via")?)?), None)
                 }
-                _ => None,
+                Some("--from-agent") => {
+                    cursor.next();
+                    (None, Some(via_name(cursor.value("--from-agent")?)?))
+                }
+                _ => (None, None),
             };
             let target = target(&mut cursor, "send")?;
             if cursor.peek() == Some("--") {
@@ -502,6 +510,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                 target,
                 text: words.join(" "),
                 via,
+                from_agent,
             }
         }
         Some("where") => Verb::Where {
@@ -1244,6 +1253,7 @@ mod tests {
                 target: "x".into(),
                 text: "hello big world".into(),
                 via: None,
+                from_agent: None,
             }
         );
         assert_eq!(
@@ -1252,6 +1262,7 @@ mod tests {
                 target: "x".into(),
                 text: "--flag".into(),
                 via: None,
+                from_agent: None,
             }
         );
         assert_eq!(
@@ -1260,6 +1271,16 @@ mod tests {
                 target: "x".into(),
                 text: "hi".into(),
                 via: Some("plan.md".into()),
+                from_agent: None,
+            }
+        );
+        assert_eq!(
+            parse_str("send --from-agent worker-1 x hi").unwrap().verb,
+            Verb::Send {
+                target: "x".into(),
+                text: "hi".into(),
+                via: None,
+                from_agent: Some("worker-1".into()),
             }
         );
         assert_eq!(
@@ -1268,6 +1289,7 @@ mod tests {
                 target: "x".into(),
                 text: "--via plan.md".into(),
                 via: None,
+                from_agent: None,
             }
         );
         assert!(parse_str("send --via").unwrap_err().0.contains("--via"));

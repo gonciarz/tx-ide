@@ -1080,4 +1080,26 @@ fn ls_all_includes_cached_remotes_and_send_routes_qualified_targets_through_remo
         args,
         vec!["send", "--via", "vps--plan", "vps:worker", "--", "hello world"]
     );
+
+    // `tx send --from-agent NAME <host>:<agent> -- TEXT` preserves peer agent identity.
+    let routed_peer = cli.ok(&[
+        "send",
+        "--from-agent",
+        "local-a",
+        "vps:worker",
+        "--",
+        "peer hello",
+    ]);
+    let peer_args: Vec<&str> = routed_peer.lines().collect();
+    assert_eq!(
+        peer_args,
+        vec![
+            "send",
+            "--from-agent",
+            "local-a",
+            "vps:worker",
+            "--",
+            "peer hello"
+        ]
+    );
 }

@@ -406,15 +406,17 @@ fn agent_session_round_trip() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // Cross-host peer agent messages arrive framed as `<from-agent>`, never `<from-user>`.
+    cli.ok(&["send", "--from-agent", "remote-peer", "ag-2", "from remote peer"]);
     let typed = loop {
         let text = wait_for(&cwd.join("input.txt"), Duration::from_secs(5));
-        if text.lines().count() >= 7 {
+        if text.lines().count() >= 8 {
             break text;
         }
     };
     assert_eq!(
         typed,
-        "<from-user>hello there;</from-user>\n<from-user>--flag</from-user>\n<from-agent session=\"ag-2\">from me</from-agent>\n<from-user>not me</from-user>\n<from-user session=\"plan.md\">from a buffer</from-user>\n<from-user session=\"notes\">from notes</from-user>\n<from-user session=\"notes\">unknown id</from-user>\n"
+        "<from-user>hello there;</from-user>\n<from-user>--flag</from-user>\n<from-agent session=\"ag-2\">from me</from-agent>\n<from-user>not me</from-user>\n<from-user session=\"plan.md\">from a buffer</from-user>\n<from-user session=\"notes\">from notes</from-user>\n<from-user session=\"notes\">unknown id</from-user>\n<from-agent session=\"remote-peer\">from remote peer</from-agent>\n"
     );
 
     assert_eq!(cli.ok(&["stop", "ag-2"]).trim(), format!("{id}\tended"));

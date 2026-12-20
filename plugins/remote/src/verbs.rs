@@ -31,7 +31,7 @@ subcommands:
                                                  open or focus local tmux proxy for a remote agent
   attach <host>:<agent>                          open and attach terminal to a remote agent
   create <host>:<name> [tx create flags...]      create an agent on <host> using its own harness
-  send [--via <name>] <host>:<agent> [--] <text...>
+  send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>
                                                  send a message to a remote agent
   interrupt <host>:<agent>                       interrupt a remote agent's turn
   stop <host>:<agent>                            stop a remote agent on its host
@@ -680,15 +680,23 @@ fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     Ok(output.status.code().unwrap_or(1))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SendOrigin<'a> {
+    User,
+    Via(&'a str),
+    FromAgent(&'a str),
+}
+
 struct SendArguments<'a> {
-    via: Option<&'a str>,
+    origin: SendOrigin<'a>,
     target: &'a str,
     rest: &'a [String],
 }
 
 fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static str> {
-    const USAGE: &str = "usage: tx remote send [--via <name>] <host>:<agent> [--] <text...>";
-    let (via, remaining) = match argv.first().map(String::as_str) {
+    const USAGE: &str =
+        "usage: tx remote send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>";
+    let (origin, remaining) = match argv.first().map(String::as_str) {
         Some("--via") => {
             let Some(name) = argv
                 .get(1)
@@ -697,9 +705,19 @@ fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static s
             else {
                 return Err(USAGE);
             };
-            (Some(name), &argv[2..])
+            (SendOrigin::Via(name), &argv[2..])
         }
-        _ => (None, argv),
+        Some("--from-agent") => {
+            let Some(name) = argv
+                .get(1)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                return Err(USAGE);
+            };
+            (SendOrigin::FromAgent(name), &argv[2..])
+        }
+        _ => (SendOrigin::User, argv),
     };
     let Some((target, rest)) = remaining.split_first() else {
         return Err(USAGE);
@@ -713,7 +731,7 @@ fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static s
         return Err(USAGE);
     }
     Ok(SendArguments {
-        via,
+        origin,
         target: target.as_str(),
         rest,
     })
@@ -721,14 +739,22 @@ fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static s
 
 fn build_forwarded_send_arguments<'a>(
     agent: &'a str,
-    via: Option<&'a str>,
+    origin: &SendOrigin<'a>,
     rest: &'a [String],
 ) -> Vec<&'a str> {
-    let mut forwarded = Vec::with_capacity(2 + usize::from(via.is_some()) * 2 + rest.len());
+    let flag_words = usize::from(!matches!(origin, SendOrigin::User)) * 2;
+    let mut forwarded = Vec::with_capacity(2 + flag_words + rest.len());
     forwarded.push("send");
-    if let Some(label) = via {
-        forwarded.push("--via");
-        forwarded.push(label);
+    match origin {
+        SendOrigin::User => {}
+        SendOrigin::Via(label) => {
+            forwarded.push("--via");
+            forwarded.push(label);
+        }
+        SendOrigin::FromAgent(name) => {
+            forwarded.push("--from-agent");
+            forwarded.push(name);
+        }
     }
     forwarded.push(agent);
     for argument in rest {
@@ -747,7 +773,7 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     };
     let (host_name, agent) = parse_target(parsed.target).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let forwarded = build_forwarded_send_arguments(agent, parsed.via, parsed.rest);
+    let forwarded = build_forwarded_send_arguments(agent, &parsed.origin, parsed.rest);
     let output = ssh::run_tx(host_name, &host, &forwarded)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
@@ -809,20 +835,29 @@ mod tests {
     fn parses_send_arguments_with_and_without_via() {
         let plain = strings(&["studio:agent", "--", "hello world"]);
         let parsed = parse_send_arguments(&plain).unwrap();
-        assert_eq!(parsed.via, None);
+        assert_eq!(parsed.origin, SendOrigin::User);
         assert_eq!(parsed.target, "studio:agent");
         assert_eq!(
-            build_forwarded_send_arguments("agent", parsed.via, parsed.rest),
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
             vec!["send", "agent", "--", "hello world"]
         );
 
         let with_via = strings(&["--via", "studio--plan", "studio:agent", "--", "question"]);
         let parsed = parse_send_arguments(&with_via).unwrap();
-        assert_eq!(parsed.via, Some("studio--plan"));
+        assert_eq!(parsed.origin, SendOrigin::Via("studio--plan"));
         assert_eq!(parsed.target, "studio:agent");
         assert_eq!(
-            build_forwarded_send_arguments("agent", parsed.via, parsed.rest),
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
             vec!["send", "--via", "studio--plan", "agent", "--", "question"]
+        );
+
+        let from_agent = strings(&["--from-agent", "local-a", "studio:agent", "--", "peer hi"]);
+        let parsed = parse_send_arguments(&from_agent).unwrap();
+        assert_eq!(parsed.origin, SendOrigin::FromAgent("local-a"));
+        assert_eq!(parsed.target, "studio:agent");
+        assert_eq!(
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            vec!["send", "--from-agent", "local-a", "agent", "--", "peer hi"]
         );
     }
 
@@ -835,6 +870,10 @@ mod tests {
             strings(&["--via", "plan.md"]),
             strings(&["--via", "plan.md", "studio:agent"]),
             strings(&["--via", "plan.md", "studio:agent", "--"]),
+            strings(&["--from-agent"]),
+            strings(&["--from-agent", ""]),
+            strings(&["--from-agent", "local-a", "studio:agent"]),
+            strings(&["--from-agent", "local-a", "studio:agent", "--"]),
             strings(&["studio:agent"]),
             strings(&["studio:agent", "--"]),
         ] {

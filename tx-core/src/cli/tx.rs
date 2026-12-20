@@ -62,13 +62,21 @@ pub fn tx() -> ExitCode {
 
 /// Who `send` speaks as. Inside tx's tmux server (`$TMUX` names its socket): the agent whose
 /// `$TX_SESSION_ID` `create_agent` set, when core knows it; else the user from the view this
-/// pane belongs to. Otherwise the user, from `--via` when given.
-fn sender_from_env(core: &TxCore, via: Option<String>) -> Result<Sender, CoreError> {
+/// pane belongs to. Otherwise a remote peer agent when `--from-agent` is given, else the user
+/// from `--via` when given.
+fn sender_from_env(
+    core: &TxCore,
+    via: Option<String>,
+    from_agent: Option<String>,
+) -> Result<Sender, CoreError> {
     let inside = std::env::var("TMUX")
         .ok()
         .and_then(|value| value.split(',').next().map(str::to_owned))
         .is_some_and(|socket| !socket.is_empty() && Path::new(&socket) == core.socket_path());
     if !inside {
+        if let Some(name) = from_agent {
+            return Ok(Sender::RemoteAgent { name });
+        }
         return Ok(Sender::User { via });
     }
     if let Some(id) = std::env::var("TX_SESSION_ID")
@@ -80,6 +88,9 @@ fn sender_from_env(core: &TxCore, via: Option<String>) -> Result<Sender, CoreErr
             Err(CoreError::NotFound(_)) => {}
             Err(error) => return Err(error),
         }
+    }
+    if let Some(name) = from_agent {
+        return Ok(Sender::RemoteAgent { name });
     }
     let view = std::env::var("TMUX_PANE")
         .ok()
@@ -875,25 +886,39 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             let session = core.set_agent_tags(&core.resolve(&target)?, tags)?;
             writeln!(out, "{}\t{}", session.id, session.tags.join(",")).ok();
         }
-        Verb::Send { target, text, via } => {
+        Verb::Send {
+            target,
+            text,
+            via,
+            from_agent,
+        } => {
+            let sender = sender_from_env(core, via, from_agent)?;
             if target.contains(':') {
-                let effective_via = match sender_from_env(core, via.clone())? {
-                    Sender::User { via: label } => label,
-                    Sender::Agent { .. } => via,
-                };
-                drop(out);
                 let mut remote_arguments = Vec::with_capacity(6);
                 remote_arguments.push("send".to_owned());
-                if let Some(label) = effective_via {
-                    remote_arguments.push("--via".to_owned());
-                    remote_arguments.push(label);
+                match sender {
+                    Sender::User { via: Some(label) } => {
+                        remote_arguments.push("--via".to_owned());
+                        remote_arguments.push(label);
+                    }
+                    Sender::User { via: None } => {}
+                    Sender::Agent { id } => {
+                        let sender_name = core.get_agent(&id)?.name;
+                        remote_arguments.push("--from-agent".to_owned());
+                        remote_arguments.push(sender_name);
+                    }
+                    Sender::RemoteAgent { name } => {
+                        remote_arguments.push("--from-agent".to_owned());
+                        remote_arguments.push(name);
+                    }
                 }
+                drop(out);
                 remote_arguments.push(target);
                 remote_arguments.push("--".to_owned());
                 remote_arguments.push(text);
                 return plugin_verb(&invocation.global, "remote", &remote_arguments);
             }
-            let options = SendOptions::from(sender_from_env(core, via)?);
+            let options = SendOptions::from(sender);
             let receipt = core.send_message(&core.resolve(&target)?, &text, options)?;
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();
         }

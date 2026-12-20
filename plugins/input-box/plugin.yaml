@@ -6,14 +6,14 @@ requires: [ui]
 needs: [tmux]
 settings:
   position: top                  # top | bottom
-  auto_open: false               # wrap inline local agents on client-session-changed
-  toggle_key: C-]                # switch between the input-box view and direct mode
-  show_host: true                # show the host ("local") in the divider rule
+  auto_open: false               # open the in-session input-box window on client-session-changed
+  toggle_key: C-]                # switch between the input-box window and direct mode
+  show_host: true                # show the remote host name in the divider rule (hidden for local agents)
   message_times: true            # show send timestamps on the scrolled-back message counter
   background_tasks: true         # show running subagents and background shells in the divider rule
   sticky_message: true           # glue the active message's prompt under the top input bar while reading its reply
   keys:
-    open: null                   # optional prefix+<key> to open the input-box view for the active agent
+    open: null                   # optional prefix+<key> to open the input-box window for the active agent
 
 verbs:
   - name: input-box
@@ -21,7 +21,7 @@ verbs:
     bin: tx-input-box
     args: [input-box]
   - name: _input-box-program
-    usage: "_input-box-program   binary path and auto_open flag for keys/input-box.tmux (internal)"
+    usage: "_input-box-program   binary path, auto_open flag, and toggle_key for keys/input-box.tmux (internal)"
     bin: tx-input-box
     args: [_input-box-program]
   - name: _input-box-hook
@@ -29,21 +29,17 @@ verbs:
     bin: tx-input-box
     args: [_input-box-hook]
   - name: _input-box-editor
-    usage: "_input-box-editor <socket> <raw-pane> <engine> <view-pane> <view-name>   input box pane (internal)"
+    usage: "_input-box-editor <socket> <session-id> <raw-pane> <engine> <view-pane> <agent-id>   input box pane (internal)"
     bin: tx-input-box
     args: [_input-box-editor]
   - name: _input-box-viewer
-    usage: "_input-box-viewer <socket> <raw-pane> <outer-socket> <outer-pane> <agent> <engine> <view-name>   viewer pane (internal)"
+    usage: "_input-box-viewer <socket> <session-id> <raw-window> <raw-pane> <agent-id> <engine>   viewer pane (internal)"
     bin: tx-input-box
     args: [_input-box-viewer]
   - name: _input-box-toggle
-    usage: "_input-box-toggle <socket> <raw-window> <main-window> <composer-pane>   direct-mode toggle (internal)"
+    usage: "_input-box-toggle <socket> <session-id>   direct-mode toggle (internal)"
     bin: tx-input-box
     args: [_input-box-toggle]
-  - name: _input-box-outer-menu
-    usage: "_input-box-outer-menu <outer-socket> <view-name> <agent>   bridge prefix+a to outer server (internal)"
-    bin: tx-input-box
-    args: [_input-box-outer-menu]
 
 resources:
   - keys/input-box.tmux

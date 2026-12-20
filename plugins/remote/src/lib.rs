@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn proxy_session_name_is_tmux_safe() {
         let name = proxy_session_name("studio", "tx-assistant");
-        assert_eq!(name, "remote--studio--tx-assistant");
+        assert_eq!(name, "tx-assistant@studio");
         assert!(!name.contains(':'));
         assert!(!name.contains('.'));
     }

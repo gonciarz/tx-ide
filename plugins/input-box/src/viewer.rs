@@ -20,6 +20,7 @@ use crate::ansi::{
     unwrap_input,
 };
 use crate::editor::SENT_KEY;
+use crate::launch::COMPOSER_PANE_OPTION;
 use crate::metadata::{self, MetadataEvent, MetadataOptions};
 use crate::profile::EngineProfile;
 use crate::scrollback::{self, ScrollbackEvent};
@@ -39,13 +40,12 @@ const MAX_STICKY_ROWS: usize = 2;
 
 pub struct ViewerConfig {
     pub core_config: CoreConfig,
-    pub socket_name: String,
-    pub raw_pane: String,
     pub outer_socket: String,
-    pub outer_pane: String,
-    pub agent_name: String,
+    pub session_id: String,
+    pub raw_window: String,
+    pub raw_pane: String,
+    pub agent_id: String,
     pub engine: String,
-    pub view_name: String,
     pub plugin_data_dir: PathBuf,
     pub message_times: bool,
     pub background_tasks: bool,
@@ -53,7 +53,7 @@ pub struct ViewerConfig {
 }
 
 pub fn run(config: ViewerConfig) -> Result<i32, String> {
-    let view_dir = config.plugin_data_dir.join("views").join(&config.view_name);
+    let view_dir = config.plugin_data_dir.join("views").join(&config.agent_id);
     let _ = fs::create_dir_all(&view_dir);
     let crash_log = view_dir.join("crash.log");
 
@@ -91,15 +91,15 @@ fn run_inner(config: ViewerConfig) -> Result<i32, String> {
     let outer_server = TmuxServer::by_path(&config.outer_socket);
     let _scroll_thread = scrollback::spawn(
         outer_server.clone(),
-        config.outer_pane.clone(),
+        config.raw_pane.clone(),
         scroll_tx,
         Arc::clone(&stop),
     );
     let _meta_thread = metadata::spawn(
         config.core_config.clone(),
         outer_server,
-        config.outer_pane.clone(),
-        config.agent_name.clone(),
+        config.raw_pane.clone(),
+        config.agent_id.clone(),
         MetadataOptions {
             message_times: config.message_times,
             background_tasks: config.background_tasks,
@@ -136,15 +136,23 @@ fn run_inner(config: ViewerConfig) -> Result<i32, String> {
                 Err(_) => break,
             }
         }
-        viewer.drain_scrollback();
+        if !viewer.drain_scrollback() {
+            break;
+        }
         viewer.drain_metadata();
         viewer.update_background_label();
-        page = viewer.draw(&mut stdout);
+        let Some(drawn_page) = viewer.draw(&mut stdout) else {
+            break;
+        };
+        page = drawn_page;
     }
 
     stop.store(true, Ordering::Relaxed);
     let _ = stdout.write_all(b"\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
     let _ = stdout.flush();
+    if viewer.pane_gone {
+        viewer.close_box_window();
+    }
     Ok(0)
 }
 
@@ -153,6 +161,8 @@ type SentLookupCache = (SentLookupKey, Option<f64>);
 
 struct Viewer {
     server: TmuxServer,
+    session_id: String,
+    raw_window: String,
     raw_pane: String,
     own_pane: String,
     profile: EngineProfile,
@@ -164,6 +174,8 @@ struct Viewer {
     sticky_message: bool,
     scroll_rx: Receiver<ScrollbackEvent>,
     meta_rx: Receiver<MetadataEvent>,
+    last_raw_size: Option<(usize, usize)>,
+    pane_gone: bool,
 
     status: Option<String>,
     footer_status: String,
@@ -215,10 +227,12 @@ impl Viewer {
         let pulled_path = config
             .plugin_data_dir
             .join("views")
-            .join(&config.view_name)
+            .join(&config.agent_id)
             .join("pulled.txt");
         Self {
-            server: TmuxServer::by_name(&config.socket_name),
+            server: TmuxServer::by_path(&config.outer_socket),
+            session_id: config.session_id,
+            raw_window: config.raw_window,
             raw_pane: config.raw_pane,
             own_pane: std::env::var("TMUX_PANE").unwrap_or_default(),
             profile: EngineProfile::for_engine(&config.engine),
@@ -231,6 +245,8 @@ impl Viewer {
             sticky_message: config.sticky_message,
             scroll_rx,
             meta_rx,
+            last_raw_size: None,
+            pane_gone: false,
             status: None,
             footer_status: String::new(),
             transcript_status: String::new(),
@@ -270,7 +286,7 @@ impl Viewer {
         }
     }
 
-    fn drain_scrollback(&mut self) {
+    fn drain_scrollback(&mut self) -> bool {
         while let Ok(event) = self.scroll_rx.try_recv() {
             match event {
                 ScrollbackEvent::Reset => {
@@ -286,7 +302,18 @@ impl Viewer {
                         self.history.push(line);
                     }
                 }
+                ScrollbackEvent::PaneGone => {
+                    self.pane_gone = true;
+                    return false;
+                }
             }
+        }
+        true
+    }
+
+    fn close_box_window(&self) {
+        if !self.own_pane.is_empty() {
+            let _ = self.server.status(&["kill-window", "-t", &self.own_pane]);
         }
     }
 
@@ -384,10 +411,10 @@ impl Viewer {
         sent
     }
 
-    fn live_screen(&mut self) -> (Vec<String>, bool, bool) {
+    fn live_screen(&mut self) -> Option<(Vec<String>, bool, bool)> {
         let captured =
             self.server
-                .output_lossy(&["capture-pane", "-p", "-e", "-N", "-t", &self.raw_pane]);
+                .output(&["capture-pane", "-p", "-e", "-N", "-t", &self.raw_pane])?;
         let mut raw_lines: Vec<&str> = captured.split('\n').collect();
         if raw_lines.last() == Some(&"") {
             raw_lines.pop();
@@ -400,13 +427,13 @@ impl Viewer {
         }
         let texts: Vec<String> = rows.iter().map(|row| plain(row)).collect();
 
-        let meta_raw = self.server.output_lossy(&[
+        let meta_raw = self.server.output(&[
             "display",
             "-p",
             "-t",
             &self.raw_pane,
             "#{cursor_x}\t#{cursor_y}\t#{pane_width}\t#{window_active}\t#{@tx_pull_until}",
-        ]);
+        ])?;
         let meta_parts: Vec<&str> = meta_raw.trim_end_matches('\n').split('\t').collect();
         let cursor_x = meta_parts
             .first()
@@ -453,11 +480,11 @@ impl Viewer {
                     while live.last().is_some_and(|line| plain(line).is_empty()) {
                         live.pop();
                     }
-                    return (live, worth, false);
+                    return Some((live, worth, false));
                 }
             }
         }
-        (rows, false, true)
+        Some((rows, false, true))
     }
 
     fn follow_draft(&mut self, typed: bool, direct: bool, rows: &[String], width: usize) {
@@ -467,7 +494,8 @@ impl Viewer {
             self.stale_published = Some(stale);
             let _ = self.server.status(&[
                 "set",
-                "-g",
+                "-t",
+                &self.session_id,
                 "@tx_engine_stale",
                 if stale { "1" } else { "0" },
             ]);
@@ -514,7 +542,9 @@ impl Viewer {
         if self.placeholder_regex.is_match(draft) {
             return;
         }
-        let _ = self.server.status(&["set", "-gu", "@tx_pull_until"]);
+        let _ = self
+            .server
+            .status(&["set", "-u", "-t", &self.session_id, "@tx_pull_until"]);
         self.pull_armed = false;
         self.retry_clear_until = tx_core::events::now() + 2.0 * CLEAR_RETRY_SECONDS + 1.0;
         let _ = fs::write(&self.pulled_path, draft);
@@ -581,12 +611,14 @@ impl Viewer {
             return;
         }
         self.status = Some(status.clone());
-        let _ = self.server.status(&["set", "-g", "@tx_status", &status]);
+        let _ = self
+            .server
+            .status(&["set", "-t", &self.session_id, "@tx_status", &status]);
         self.signal_other_panes(libc::SIGWINCH);
     }
 
-    fn compose(&mut self) -> (Vec<String>, bool, bool) {
-        let (live, worth, waiting) = self.live_screen();
+    fn compose(&mut self) -> Option<(Vec<String>, bool, bool)> {
+        let (live, worth, waiting) = self.live_screen()?;
         let tail_start = self.history.len().saturating_sub(60);
         let history_texts: Vec<String> = self.history[tail_start..]
             .iter()
@@ -604,7 +636,7 @@ impl Viewer {
         let mut combined = Vec::with_capacity(self.history.len() + live.len() - overlap);
         combined.extend(self.history.iter().cloned());
         combined.extend(live.into_iter().skip(overlap));
-        (combined, worth, waiting)
+        Some((combined, worth, waiting))
     }
 
     fn handle_input(&mut self, data: &[u8], page: usize) {
@@ -625,6 +657,7 @@ impl Viewer {
                 let kind = &captures[4];
                 if button == 0 && kind == "M" {
                     self.open_link(row.saturating_sub(1), col.saturating_sub(1));
+                    self.refocus_composer();
                 } else if button == 64 {
                     self.offset = self.offset.saturating_add(WHEEL_LINES);
                 } else if button == 65 {
@@ -825,19 +858,68 @@ impl Viewer {
         pills
     }
 
-    fn draw(&mut self, stdout: &mut io::Stdout) -> usize {
+    fn refocus_composer(&self) {
+        if let Some(composer_pane) = self
+            .server
+            .output(&[
+                "show-options",
+                "-vqt",
+                &self.session_id,
+                COMPOSER_PANE_OPTION,
+            ])
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            let _ = self.server.status(&["select-pane", "-t", &composer_pane]);
+        }
+    }
+
+    fn sync_raw_window_size(&mut self) {
+        let Some(info) = self.server.output(&[
+            "display",
+            "-p",
+            "-t",
+            &self.own_pane,
+            "#{window_width}\t#{window_height}\t#{pane_at_top}\t#{window_active}",
+        ]) else {
+            return;
+        };
+        let parts: Vec<&str> = info.trim().split('\t').collect();
+        if let [width_str, height_str, at_top, active] = parts.as_slice() {
+            self.box_above = *at_top == "0";
+            if *active == "1"
+                && let (Ok(width), Ok(height)) =
+                    (width_str.parse::<usize>(), height_str.parse::<usize>())
+            {
+                let target_size = (width, height.saturating_sub(1).max(1));
+                if self.last_raw_size != Some(target_size) {
+                    self.last_raw_size = Some(target_size);
+                    let _ = self.server.status(&[
+                        "resize-window",
+                        "-t",
+                        &self.raw_window,
+                        "-x",
+                        &target_size.0.to_string(),
+                        "-y",
+                        &target_size.1.to_string(),
+                    ]);
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, stdout: &mut io::Stdout) -> Option<usize> {
         let (width, height) = terminal_size();
         if height < 1 {
-            return 1;
+            return Some(1);
         }
         if self.resized {
-            self.box_above = self
-                .server
-                .output_lossy(&["display", "-p", "-t", &self.own_pane, "#{pane_at_top}"])
-                .trim()
-                == "0";
+            self.sync_raw_window_size();
         }
-        let (lines, worth, waiting) = self.compose();
+        let Some((lines, worth, waiting)) = self.compose() else {
+            self.pane_gone = true;
+            return None;
+        };
         let messages = self.messages(&lines);
         let latest = messages
             .last()
@@ -1003,7 +1085,7 @@ impl Viewer {
             let _ = stdout.flush();
         }
         self.previous_frame = frame;
-        height
+        Some(height)
     }
 }
 

@@ -32,11 +32,12 @@ const PASTE_END: &str = "\x1b[201~";
 const PULL_WINDOW_SECONDS: f64 = 5.0;
 
 pub struct EditorConfig {
-    pub socket_name: String,
+    pub outer_socket: String,
+    pub session_id: String,
     pub agent_pane: String,
     pub engine: String,
     pub view_pane: String,
-    pub view_name: String,
+    pub agent_id: String,
     pub plugin_data_dir: PathBuf,
     pub show_host: bool,
 }
@@ -190,6 +191,7 @@ fn decode_utf8_incremental(buffer: &mut Vec<u8>) -> String {
 
 struct InputBox {
     server: TmuxServer,
+    session_id: String,
     agent_pane: String,
     view_pane: String,
     own_pane: String,
@@ -220,10 +222,10 @@ struct InputBox {
 impl InputBox {
     fn new(config: EditorConfig) -> Result<Self, String> {
         let profile = EngineProfile::for_engine(&config.engine);
-        let server = TmuxServer::by_name(&config.socket_name);
+        let server = TmuxServer::by_path(&config.outer_socket);
         let own_pane = std::env::var("TMUX_PANE").unwrap_or_default();
 
-        let view_dir = config.plugin_data_dir.join("views").join(&config.view_name);
+        let view_dir = config.plugin_data_dir.join("views").join(&config.agent_id);
         let _ = fs::create_dir_all(&view_dir);
         let history_path = config.plugin_data_dir.join("input-history.jsonl");
         let draft_path = view_dir.join("draft.txt");
@@ -239,10 +241,15 @@ impl InputBox {
             .trim()
             == "1";
         let host = server
-            .output(&["show", "-gv", "@tx_host"])
+            .output(&[
+                "show-options",
+                "-vqt",
+                &config.session_id,
+                "@tx-remote-host",
+            ])
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "local".to_owned());
+            .unwrap_or_default();
         if borders {
             let window = server
                 .output_lossy(&["display", "-p", "-t", &own_pane, "#{window_id}"])
@@ -260,6 +267,7 @@ impl InputBox {
 
         let mut editor = Self {
             server,
+            session_id: config.session_id,
             agent_pane: config.agent_pane,
             view_pane: config.view_pane,
             own_pane,
@@ -350,7 +358,7 @@ impl InputBox {
     fn read_status(&mut self) {
         self.details = self
             .server
-            .output_lossy(&["show", "-gv", "@tx_status"])
+            .output_lossy(&["show-options", "-vqt", &self.session_id, "@tx_status"])
             .trim()
             .to_owned();
     }
@@ -513,7 +521,7 @@ impl InputBox {
             if let Some(clear_key) = self.clear_input_key {
                 let stale = self
                     .server
-                    .output_lossy(&["show", "-gv", "@tx_engine_stale"])
+                    .output_lossy(&["show-options", "-vqt", &self.session_id, "@tx_engine_stale"])
                     .trim()
                     == "1";
                 if stale {
@@ -597,7 +605,13 @@ impl InputBox {
                 self.forward_key(self.interrupt_key);
                 self.message = "→ interrupt sent".to_owned();
                 let until = format!("{:.3}", tx_core::events::now() + PULL_WINDOW_SECONDS);
-                let _ = self.server.status(&["set", "-g", "@tx_pull_until", &until]);
+                let _ = self.server.status(&[
+                    "set-option",
+                    "-t",
+                    &self.session_id,
+                    "@tx_pull_until",
+                    &until,
+                ]);
                 return 1;
             }
             return consume_unknown_escape(rest);
@@ -765,7 +779,7 @@ impl InputBox {
             )
         };
         let above = format!("#{{?@tx_message,{BORDER_TEXT} #{{@tx_message}} ,}}{right}");
-        let below = if self.show_host {
+        let below = if self.show_host && !self.host.is_empty() {
             format!(
                 "#[align=right]{BORDER_TEXT} #{{?@tx_background,#{{@tx_background}} - ,}}{} {BORDER_LINE}─",
                 escape_tmux(&self.host)
@@ -821,7 +835,7 @@ impl InputBox {
     }
 
     fn bottom_rule(&self, columns: usize) -> String {
-        if !self.show_host {
+        if !self.show_host || self.host.is_empty() {
             return format!("{RULE_ANSI}{}", "─".repeat(columns));
         }
         let host = format!(" {} ", self.host);

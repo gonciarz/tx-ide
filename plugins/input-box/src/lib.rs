@@ -6,7 +6,6 @@ pub mod editor;
 pub mod hook;
 pub mod launch;
 pub mod metadata;
-pub mod outer_menu;
 pub mod profile;
 pub mod scrollback;
 pub mod terminal;
@@ -18,11 +17,12 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tx_client::remote::{proxy_session_name, split_target};
 use tx_client::tmux::Ui;
-use tx_core::{ListFilter, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 use crate::editor::EditorConfig;
-use crate::launch::{close_view, open_view, view_name_for};
+use crate::launch::{close_view, open_box_window, open_view, resolve_token};
 use crate::viewer::ViewerConfig;
 
 pub const PLUGIN_ID: &str = "input-box";
@@ -112,8 +112,7 @@ impl Plugin for InputBoxPlugin {
         registry.verb(Arc::new(HookVerb(Arc::clone(&shared))));
         registry.verb(Arc::new(EditorVerb(Arc::clone(&shared))));
         registry.verb(Arc::new(ViewerVerb(Arc::clone(&shared))));
-        registry.verb(Arc::new(ToggleVerb));
-        registry.verb(Arc::new(OuterMenuVerb));
+        registry.verb(Arc::new(ToggleVerb(shared)));
         Ok(())
     }
 }
@@ -167,12 +166,18 @@ impl Verb for CliVerb {
                     let _ = writeln!(io.stderr, "tx input-box open: specify an agent name");
                     return Ok(2);
                 };
-                let id = core.resolve(&token)?;
-                let agent = core.get_agent(&id)?;
-                let view_name = view_name_for(&agent.name);
-                if !ui.has_session(&view_name)
-                    && let Err(error) = open_view(core, &ui, &self.0, &agent)
-                {
+                let target = match resolve_token(core, &ui, &token) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if let Some(client_name) = client.as_deref() {
+                            ui.display_status(client_name, &format!("input-box: {error}"));
+                        } else {
+                            let _ = writeln!(io.stderr, "tx input-box open: {error}");
+                        }
+                        return Ok(1);
+                    }
+                };
+                if let Err(error) = open_view(core, &ui, &self.0, &target) {
                     if let Some(client_name) = client.as_deref() {
                         ui.display_status(client_name, &format!("input-box: {error}"));
                     } else {
@@ -180,13 +185,26 @@ impl Verb for CliVerb {
                     }
                     return Ok(1);
                 }
-                if let Some(client_name) = client.as_deref().filter(|name| !name.is_empty()) {
-                    let target = format!("={view_name}");
-                    let _ = ui.run(&["switch-client", "-c", client_name, "-t", &target]);
+                let hosted_in_pane = pane
+                    .as_deref()
+                    .and_then(|pane_id| ui.inner_for_pane(pane_id))
+                    .is_some_and(|inner| inner == target.session_name);
+                if hosted_in_pane {
+                    // Already visible in the pane that invoked `input-box open` (e.g. a `home` tile).
+                } else if let Some(client_name) =
+                    client.as_deref().filter(|name| !name.is_empty())
+                {
+                    let current = ui.display_message("#{client_session}", Some(client_name));
+                    if current.as_deref() != Some(target.session_name.as_str()) {
+                        let session_target = format!("={}", target.session_name);
+                        let _ = ui.run(&["switch-client", "-c", client_name, "-t", &session_target]);
+                    }
                 } else if ui.inside() {
-                    let _ = ui.switch_client(&view_name);
+                    if ui.current_session_name().as_deref() != Some(target.session_name.as_str()) {
+                        let _ = ui.switch_client(&target.session_name);
+                    }
                 } else {
-                    let _ = writeln!(io.stdout, "{view_name}");
+                    let _ = writeln!(io.stdout, "{}", target.session_name);
                 }
                 Ok(0)
             }
@@ -196,8 +214,14 @@ impl Verb for CliVerb {
                     .cloned()
                     .or_else(|| ui.current_session_name())
                     .ok_or_else(|| VerbError::Failed("specify an agent name".into()))?;
-                let target = token.strip_prefix("local-").unwrap_or(&token);
-                close_view(&ui, target).map_err(VerbError::Failed)?;
+                let target = match core.resolve(&token).and_then(|id| core.get_agent(&id)) {
+                    Ok(agent) => agent.name,
+                    Err(_) => match split_target(&token) {
+                        Some((host, agent)) => proxy_session_name(host, agent),
+                        None => token,
+                    },
+                };
+                close_view(&ui, &target).map_err(VerbError::Failed)?;
                 Ok(0)
             }
             "status" => {
@@ -212,11 +236,11 @@ impl Verb for CliVerb {
                     self.0.background_tasks,
                     self.0.sticky_message,
                 );
-                let running = core.list_agents_full(&ListFilter::new().running())?;
-                for agent in running {
-                    let view = view_name_for(&agent.name);
-                    if ui.has_session(&view) {
-                        let _ = writeln!(io.stdout, "open: {view} -> {}", agent.name);
+                let mut sessions: Vec<String> = ui.live_targets().into_keys().collect();
+                sessions.sort();
+                for session_name in sessions {
+                    if let Some(box_window) = open_box_window(&ui, &session_name) {
+                        let _ = writeln!(io.stdout, "open: {session_name} ({box_window})");
                     }
                 }
                 Ok(0)
@@ -237,14 +261,19 @@ impl Verb for ProgramVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_input-box-program   binary path and auto_open flag for keys/input-box.tmux (internal)"
+        "_input-box-program   binary path, auto_open flag, and toggle_key for keys/input-box.tmux (internal)"
     }
 
     fn run(&self, _core: &TxCore, io: &mut VerbIo<'_>, _argv: &[String]) -> Result<i32, VerbError> {
         let program = std::env::current_exe()
             .map_err(|error| VerbError::Failed(format!("current_exe: {error}")))?;
         let auto_open = if self.0.auto_open { 1 } else { 0 };
-        let _ = writeln!(io.stdout, "{}\t{auto_open}", program.display());
+        let _ = writeln!(
+            io.stdout,
+            "{}\t{auto_open}\t{}",
+            program.display(),
+            self.0.toggle_key
+        );
         Ok(0)
     }
 }
@@ -277,20 +306,29 @@ impl Verb for EditorVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_input-box-editor <socket> <raw-pane> <engine> <view-pane> <view-name>   input box pane (internal)"
+        "_input-box-editor <socket> <session-id> <raw-pane> <engine> <view-pane> <agent-id>   input box pane (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [socket_name, agent_pane, engine, view_pane, view_name] = argv else {
+        let [
+            outer_socket,
+            session_id,
+            agent_pane,
+            engine,
+            view_pane,
+            agent_id,
+        ] = argv
+        else {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
             return Ok(2);
         };
         let config = EditorConfig {
-            socket_name: socket_name.clone(),
+            outer_socket: outer_socket.clone(),
+            session_id: session_id.clone(),
             agent_pane: agent_pane.clone(),
             engine: engine.clone(),
             view_pane: view_pane.clone(),
-            view_name: view_name.clone(),
+            agent_id: agent_id.clone(),
             plugin_data_dir: core.config().plugin_data_dir(PLUGIN_ID),
             show_host: self.0.show_host,
         };
@@ -306,18 +344,17 @@ impl Verb for ViewerVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_input-box-viewer <socket> <raw-pane> <outer-socket> <outer-pane> <agent> <engine> <view-name>   viewer pane (internal)"
+        "_input-box-viewer <socket> <session-id> <raw-window> <raw-pane> <agent-id> <engine>   viewer pane (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let [
-            socket_name,
-            raw_pane,
             outer_socket,
-            outer_pane,
-            agent_name,
+            session_id,
+            raw_window,
+            raw_pane,
+            agent_id,
             engine,
-            view_name,
         ] = argv
         else {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
@@ -325,13 +362,12 @@ impl Verb for ViewerVerb {
         };
         let config = ViewerConfig {
             core_config: core.config().clone(),
-            socket_name: socket_name.clone(),
-            raw_pane: raw_pane.clone(),
             outer_socket: outer_socket.clone(),
-            outer_pane: outer_pane.clone(),
-            agent_name: agent_name.clone(),
+            session_id: session_id.clone(),
+            raw_window: raw_window.clone(),
+            raw_pane: raw_pane.clone(),
+            agent_id: agent_id.clone(),
             engine: engine.clone(),
-            view_name: view_name.clone(),
             plugin_data_dir: core.config().plugin_data_dir(PLUGIN_ID),
             message_times: self.0.message_times,
             background_tasks: self.0.background_tasks,
@@ -341,7 +377,7 @@ impl Verb for ViewerVerb {
     }
 }
 
-struct ToggleVerb;
+struct ToggleVerb(Arc<Settings>);
 
 impl Verb for ToggleVerb {
     fn name(&self) -> &'static str {
@@ -349,39 +385,14 @@ impl Verb for ToggleVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_input-box-toggle <socket> <raw-window> <main-window> <composer-pane>   direct-mode toggle (internal)"
+        "_input-box-toggle <socket> <session-id>   direct-mode toggle (internal)"
     }
 
     fn run(&self, _core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [socket_name, raw_window, main_window, composer_pane] = argv else {
+        let [outer_socket, session_id] = argv else {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
             return Ok(2);
         };
-        Ok(toggle::run(
-            socket_name,
-            raw_window,
-            main_window,
-            composer_pane,
-        ))
-    }
-}
-
-struct OuterMenuVerb;
-
-impl Verb for OuterMenuVerb {
-    fn name(&self) -> &'static str {
-        "_input-box-outer-menu"
-    }
-
-    fn usage(&self) -> &'static str {
-        "_input-box-outer-menu <outer-socket> <view-name> <agent>   bridge prefix+a to outer server (internal)"
-    }
-
-    fn run(&self, _core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [outer_socket, view_name, agent_name] = argv else {
-            let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
-            return Ok(2);
-        };
-        outer_menu::run(outer_socket, view_name, agent_name).map_err(VerbError::Failed)
+        Ok(toggle::run(outer_socket, session_id, &self.0.toggle_key))
     }
 }

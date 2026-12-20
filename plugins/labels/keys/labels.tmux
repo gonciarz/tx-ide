@@ -41,7 +41,7 @@ LABEL=$($TX _label-program 2>/dev/null) || LABEL=""
 
 cat >>"$CONF" <<EOF2
 set -g pane-border-format " #[#{?pane_active,#{@tx-accent-style},#{@tx-muted-style}}]#P#[default] #($LABEL #{@tx-arguments} _pane-label #D #{@tx-label-rev}) "
-set-hook -g after-new-window "if-shell -F '#{@tx-view}' 'setw pane-border-status top'"
+set-hook -g after-new-window "if-shell -F '#{&&:#{@tx-view},#{!=:#{@tx-view-kind},remote}}' 'setw pane-border-status top'"
 EOF2
 
 if [ -n "$KEY" ]; then

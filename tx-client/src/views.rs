@@ -91,6 +91,13 @@ impl ViewKind {
         }
     }
 
+    /// A view owns the terminal's layout. Other kinds represent processes the
+    /// session picker can show inside that layout, including shells and editors.
+    /// The on-disk and tmux name for an attachable view remains `home`.
+    pub fn is_attachable(self) -> bool {
+        self == ViewKind::Home
+    }
+
     /// Whether the picker's Enter may replace one of this view's shell panes with a nested
     /// attach: the home base and the tutor (its viewer pane) are built for that; a shell,
     /// editor, diff, tour, mockup, timeline, graph or board view is the operator's own and gets the client

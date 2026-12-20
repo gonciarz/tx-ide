@@ -132,7 +132,7 @@ fn ls(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, attachable: bool) -> Result<i
     for view in views::list(ui)
         .map_err(failed)?
         .into_iter()
-        .filter(|view| !attachable || view.kind == ViewKind::Home)
+        .filter(|view| !attachable || view.kind.is_attachable())
     {
         let parent = match &view.parent_id {
             Some(id) => core.get_agent(id)?.name,

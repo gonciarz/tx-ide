@@ -167,7 +167,7 @@ pub fn role_of(entry: PickerEntry<'_>) -> &'static str {
 /// Whether the picker lists `entry`: every agent and every view but the home base, which is
 /// where the picker is opened from.
 pub fn listed(entry: PickerEntry<'_>) -> bool {
-    !matches!(entry, PickerEntry::View(view) if view.kind == ViewKind::Home)
+    !matches!(entry, PickerEntry::View(view) if view.kind.is_attachable())
 }
 
 /// The picker's sort key: when an agent last did something (its last record write for a record

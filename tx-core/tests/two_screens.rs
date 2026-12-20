@@ -189,8 +189,111 @@ keys! {
     fork => "f", true;
     spawn => "n", true;
     kill => "X", true;
-    labels => "s", true;
+    views => "s", true;
+    labels => "S", true;
     nuke => "Q", true;
+}
+
+/// Supply only the two test IDEs and the unrelated outer server to discovery. The target
+/// has no switcher, like an older test build, so detaching should return to the source.
+#[test]
+fn switch_to_a_view_on_another_instance_and_back() {
+    require_tmux!();
+    let source = Cli::new();
+    let target = Cli::new();
+    target.write_yaml("plugins:\n  ide: { settings: { keys: { views: null } } }\n");
+    target.ok(&["update"]);
+    target.create("hidden-agent");
+    for (name, kind) in [
+        ("first", "home"),
+        ("second", "home"),
+        ("home-console", "shell"),
+        ("hidden-editor", "editor"),
+        ("hidden-timeline", "timeline"),
+    ] {
+        target.ok(&[
+            "ui", "view", "open", name, "--kind", kind, "--", "sleep", "60",
+        ]);
+    }
+    source.write_yaml("plugins:\n  assistant: { enabled: false }\n");
+    source.ok(&["update"]);
+    let sockets = format!(
+        "printf 'n%s\\0' {} {} {}",
+        source.sock().display(),
+        source.outer_sock().display(),
+        target.sock().display(),
+    );
+    source.shim_path(&[("lsof", &sockets)]);
+    // First execution of a new script on macOS can outlast the discovery timeout.
+    let listing = Command::new(source.dir.path().join("shim/lsof"))
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    source.in_outer_pane(&format!(
+        "env SHELL=/bin/dash PATH={}/shim:$PATH {} {} ui attach original",
+        source.dir.path().display(),
+        env!("CARGO_BIN_EXE_tx"),
+        source.arguments()
+    ));
+    assert!(source.wait_for(10, || !client_on(&source, "original").is_empty()));
+    press(&source, "outer", &["C-a", "s"]);
+    let tree = || screen(&source, "outer");
+    assert!(
+        source.wait_for(10, || tree().contains("original*")),
+        "{}",
+        tree()
+    );
+    assert!(tree().contains("(0) - "), "{}", tree());
+    assert!(tree().contains("(current)  1 view"), "{}", tree());
+    assert!(tree().contains("(1)   └─ original*"), "{}", tree());
+    assert!(tree().contains("(2) + "), "{}", tree());
+    assert!(!tree().contains("preview"));
+    press(&source, "outer", &["-"]);
+    assert!(source.wait_for(5, || !tree().contains("original*")));
+    assert!(tree().contains("(0) + "), "{}", tree());
+    assert!(!tree().contains("outer.sock"));
+    assert!(!tree().contains("second"));
+    press(&source, "outer", &["Tab", "+"]);
+    assert!(
+        source.wait_for(5, || tree().contains("second")),
+        "{}",
+        tree()
+    );
+    assert!(tree().contains("2 views"), "{}", tree());
+    for name in [
+        "hidden-agent",
+        "home-console",
+        "hidden-editor",
+        "hidden-timeline",
+    ] {
+        assert!(!tree().contains(name), "{}", tree());
+    }
+    assert!(tree().contains("C-a d returns here"), "{}", tree());
+    press(&source, "outer", &["Down", "Down", "Enter"]);
+    assert!(
+        source.wait_for(5, || !client_on(&target, "second").is_empty()),
+        "{}",
+        tree()
+    );
+    assert!(client_on(&source, "original").is_empty());
+    press(&source, "outer", &["C-a", "d"]);
+    assert!(
+        source.wait_for(5, || !client_on(&source, "original").is_empty()),
+        "{}",
+        tree()
+    );
+    assert!(client_on(&target, "second").is_empty());
+    assert_eq!(
+        source.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            "=original:",
+            "#{pane_in_mode}"
+        ]),
+        "0",
+        "the handoff left the launcher’s exit status in view mode"
+    );
 }
 
 /// Attach-to started on both screens at once: each Enter attaches its own screen's pick.

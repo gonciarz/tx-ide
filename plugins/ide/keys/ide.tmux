@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# keys: send_prefix split_right split_below
+# keys: send_prefix split_right split_below views
 # keys: pane_left pane_down pane_up pane_right
 # root-keys: pane_left pane_down pane_up pane_right scroll_up scroll_down
 # root-keys: window_next window_previous select_pane
@@ -50,6 +50,15 @@ if [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
   cat >>"$CONF" <<EOF2
 set-hook -g client-dark-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply dark >/dev/null 2>&1 || true\""
 set-hook -g client-light-theme "run-shell -b \"$TX_BIN $ARGUMENTS _theme-apply light >/dev/null 2>&1 || true\""
+EOF2
+fi
+
+# A cross-server switch detaches this client while the popup is still open. As with
+# the picker, keep run-shell from leaving its exit status in the old pane's view mode.
+key=$(tmux show-option -gqv @tx-key-ide-views)
+if [ -n "$key" ] && [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
+  cat >>"$CONF" <<EOF2
+bind -N "Switch view or tx instance" '$key' run-shell -b "$TX_BIN $ARGUMENTS ui _popup '#{client_name}' 100% 100% 1 views ui _switch-views '#{client_name}' >/dev/null 2>&1 || true"
 EOF2
 fi
 

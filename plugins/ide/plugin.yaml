@@ -10,6 +10,7 @@ settings:
     send_prefix: C-a             # send the active prefix to the program or nested tmux client
     split_right: "|"             # split side by side in the pane's working directory
     split_below: "-"             # split top and bottom in the pane's working directory
+    views: s                     # switch views and local tx instances
     # Without the prefix. Set an action to null to pass its key to the program.
     pane_left: C-h               # the pane (or nvim split) to the left; the prefix, then C-h, sends C-h itself
     pane_down: C-j               # the pane below; the prefix, then C-j, sends C-j itself

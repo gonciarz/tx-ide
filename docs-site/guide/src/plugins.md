@@ -176,6 +176,7 @@ a key runs tx with), and reloads a running server, unbinding what a fragment tha
 declared. It writes no resources: `tx update` publishes them itself, the `ide`'s like
 every plugin's. It publishes the theme and status line, the navigation keys (`C-h`/`C-j`/`C-k`/`C-l` across nested sessions,
 `C-u`/`C-d` to page an agent's scrollback), screen switching and the attach-to table.
+Prefix+s opens the [view and instance tree](tmux-and-views.md#switching-views-and-local-instances).
 The key overrides remain under `plugins.ide.settings.keys`.
 When the plugin is disabled, or leaves the shipped plugins, `tx update` retires it: the same
 program, told `TX_PLUGIN_RETIRE=1`, writes core's default `tmux.conf` back, takes out of a running
@@ -184,7 +185,7 @@ server every key, option and hook recorded in `<data>/keys/.installed`, and remo
 `ui attach` hands the `home` view's pane to the `home` plugin through its verb `_home-install`,
 which from `tx-ide` runs the program `tx-home`.
 
-**`labels`**: `whoami` prints the session the terminal runs in. prefix+s refreshes labels and opens
+**`labels`**: `whoami` prints the session the terminal runs in. prefix+S refreshes labels and opens
 tmux's session tree. Its fragment draws the pane-border label: the nested session's name and tags,
 with a green bar while the agent works and the age since its last activity while idle, behind a
 `▲` when it is idle on you (an approval, a question, a plan to accept).

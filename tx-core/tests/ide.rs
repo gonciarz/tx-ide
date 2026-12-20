@@ -34,6 +34,7 @@ fn exe() -> PathBuf {
 const DEFAULT_KEYS: &str = "set -g @tx-key-ide-send_prefix 'C-a'\n\
      set -g @tx-key-ide-split_right '|'\n\
      set -g @tx-key-ide-split_below '-'\n\
+     set -g @tx-key-ide-views 's'\n\
      set -g @tx-key-ide-pane_left 'C-h'\n\
      set -g @tx-key-ide-pane_down 'C-j'\n\
      set -g @tx-key-ide-pane_up 'C-k'\n\
@@ -53,7 +54,7 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ide-send_prefix 'C-a'\n\
      set -g @tx-key-home-open 'm'\n\
      set -g @tx-key-keymap-open '?'\n\
      set -g @tx-key-kill-kill 'X'\n\
-     set -g @tx-key-labels-sessions 's'\n\
+     set -g @tx-key-labels-sessions 'S'\n\
      set -g @tx-key-nuke-nuke 'Q'\n\
      set -g @tx-key-picker-open 't'\n\
      set -g @tx-key-spawn-new_agent 'n'\n\
@@ -129,7 +130,7 @@ fn start_server(cli: &Cli) {
                     .tmux_out(&["list-keys", "-T", "prefix", "e"])
                     .contains("edit")
                 && cli
-                    .tmux_out(&["list-keys", "-T", "prefix", "s"])
+                    .tmux_out(&["list-keys", "-T", "prefix", "S"])
                     .contains("_relabel")
                 && cli
                     .tmux_out(&["list-keys", "-T", "prefix", "n"])
@@ -308,7 +309,7 @@ fn update_materialises_resources() {
     );
     let installed = installed(&cli);
     for (id, keys) in [
-        ("labels", "keys=s"),
+        ("labels", "keys=S"),
         ("kill", "keys=X"),
         ("picker", "keys=t"),
         ("edit", "keys=e"),
@@ -453,7 +454,8 @@ fn update_fragment_loads() {
     assert!(bound("prefix", "t").contains("pick"));
     assert!(bound("prefix", "X").contains("tmux-kill-tx-session"));
     assert!(bound("prefix", "e").contains("tmux-edit-tx-session"));
-    assert!(bound("prefix", "s").contains("_relabel"));
+    assert!(bound("prefix", "s").contains("_switch-views"));
+    assert!(bound("prefix", "S").contains("_relabel"));
     assert!(bound("root", "C-h").contains("tmux-nav"));
     let format = cli.tmux_out(&["show-option", "-gv", "pane-border-format"]);
     assert!(format.contains("_pane-label"), "{format:?}");
@@ -538,7 +540,7 @@ fn update_fragment_loads() {
         .to_owned();
     assert!(
         ide.starts_with(
-            "ide\tkeys=C-a | - C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
+            "ide\tkeys=C-a | - s C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
         ),
         "{ide:?}"
     );
@@ -695,7 +697,7 @@ fn disabling_labels_unsets_border_format_on_reload() {
     // An unset hook is listed by name only, with no command behind it.
     let hook = cli.tmux_out(&["show-hooks", "-g", "after-new-window"]);
     assert!(!hook.contains("@tx-view"), "{hook:?}");
-    let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "s"]);
+    let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "S"]);
     assert!(!relabel.contains("_relabel"), "{relabel:?}");
     // The border look stays: it belongs to ide.
     assert_eq!(
@@ -725,7 +727,7 @@ fn unbinding_the_labels_key_keeps_the_border_labels() {
     );
     let hook = cli.tmux_out(&["show-hooks", "-g", "after-new-window"]);
     assert!(hook.contains("@tx-view"), "{hook:?}");
-    let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "s"]);
+    let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "S"]);
     assert!(!relabel.contains("_relabel"), "{relabel:?}");
 }
 
@@ -804,7 +806,8 @@ fn disabling_ide_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_t
         ("m", "_home-open"),
         ("X", "tmux-kill-tx-session"),
         ("e", "tmux-edit-tx-session"),
-        ("s", "_relabel"),
+        ("s", "_switch-views"),
+        ("S", "_relabel"),
     ] {
         assert!(!bound(key).contains(command), "{key}: {:?}", bound(key));
     }

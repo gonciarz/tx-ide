@@ -2042,11 +2042,13 @@ name = "tx-ide"
 version = "0.3.1"
 dependencies = [
  "libc",
+ "ratatui",
  "serde",
  "serde_json",
  "tempfile",
  "tx-client",
  "tx-core",
+ "wait-timeout",
 ]
 
 [[package]]

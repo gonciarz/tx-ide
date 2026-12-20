@@ -6,7 +6,8 @@ M-1..9	jump to pane N
 {prefix} f	fork this pane's session (popup asks the name)
 {prefix} /	ask the tx-assistant
 {prefix} e	rename / tag this pane's session
-{prefix} s	session tree — lost? pick tutor-python
+{prefix} s	switch views and tx servers
+{prefix} S	all tmux sessions — lost? pick tutor-python
 {prefix} X	kill this pane's session
 C-u / C-d	scroll an agent (claude / codex) pane
 Enter	on a lesson command: type it into the shell (not run)

@@ -931,8 +931,9 @@ impl Viewer {
 
         let mut sticky_rows = 0_usize;
         let mut frame: Vec<String> = if let Some(top) = top_line {
-            let slice_end = (top + height).min(lines.len());
-            let mut built: Vec<String> = lines[top..slice_end]
+            let display_top = message_block_start(&lines, top);
+            let slice_end = (display_top + height).min(lines.len());
+            let mut built: Vec<String> = lines[display_top..slice_end]
                 .iter()
                 .map(|line| fit(line, width))
                 .collect();
@@ -1011,8 +1012,21 @@ fn background_sgr_regex() -> &'static Regex {
     REGEX.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*48[;:]").expect("background sgr regex"))
 }
 
-/// Returns the active user message's prompt line(s) to glue under the top input bar when the
-/// prompt itself has scrolled above `top_index`, capped to `MAX_STICKY_ROWS`.
+/// Returns `index - 1` when the row right above a message is its own blank background-filled top
+/// padding bar (such as Codex's grey bubble padding), so pinned/jumped views keep it intact.
+fn message_block_start(lines: &[String], index: usize) -> usize {
+    if index > 0
+        && let Some(previous) = lines.get(index - 1)
+        && plain(previous).is_empty()
+        && background_sgr_regex().is_match(previous)
+    {
+        return index - 1;
+    }
+    index
+}
+
+/// Returns the active user message's prompt block (including its top/bottom padding and a blank
+/// separator row) to glue under the top input bar when the prompt has scrolled above `top_index`.
 fn sticky_header_lines(
     lines: &[String],
     messages: &[usize],
@@ -1020,7 +1034,7 @@ fn sticky_header_lines(
     width: usize,
     height: usize,
 ) -> Vec<String> {
-    if height < 4 {
+    if height < 6 {
         return Vec::new();
     }
     let Some(message_position) = messages.iter().rposition(|&index| index <= top_index) else {
@@ -1054,18 +1068,37 @@ fn sticky_header_lines(
         prompt_end += 1;
     }
 
+    let mut sticky = Vec::new();
+    // Keep the engine's own top padding row (grey padding bar in Codex, blank row in Claude).
+    if message_index > 0 && plain(&lines[message_index - 1]).is_empty() {
+        sticky.push(fit(&lines[message_index - 1], width));
+    }
+
     let cap = MAX_STICKY_ROWS.min(height / 3).max(1);
     let total_prompt_rows = prompt_end - message_index;
     let shown_rows = total_prompt_rows.min(cap);
-    let mut sticky: Vec<String> = lines[message_index..message_index + shown_rows]
-        .iter()
-        .map(|line| fit(line, width))
-        .collect();
+    for line in &lines[message_index..message_index + shown_rows] {
+        sticky.push(fit(line, width));
+    }
     if total_prompt_rows > shown_rows
         && let Some(last) = sticky.last_mut()
     {
         let trimmed = fit(last, width.saturating_sub(1));
         *last = format!("{trimmed}…");
+    }
+
+    // Keep the engine's bottom background-filled padding bar (if present), plus one blank row so
+    // the scrolling answer below never sits flush against the glued prompt.
+    if prompt_end < next_message
+        && plain(&lines[prompt_end]).is_empty()
+        && background_sgr_regex().is_match(&lines[prompt_end])
+    {
+        sticky.push(fit(&lines[prompt_end], width));
+    }
+    sticky.push(String::new());
+
+    if sticky.len() * 2 >= height {
+        return Vec::new();
     }
     sticky
 }
@@ -1085,18 +1118,24 @@ mod tests {
     }
 
     #[test]
-    fn sticky_header_glues_prompt_and_caps_multiline_with_ellipsis() {
+    fn sticky_header_glues_prompt_with_top_and_bottom_padding() {
         let lines = vec![
-            "\x1b[48;5;236m❯ first line".to_owned(),
-            "\x1b[48;5;236m  second line".to_owned(),
-            "\x1b[48;5;236m  third line".to_owned(),
+            "\x1b[48;2;68;68;68m    ".to_owned(),
+            "\x1b[48;2;68;68;68m› first line".to_owned(),
+            "\x1b[48;2;68;68;68m  second line".to_owned(),
+            "\x1b[48;2;68;68;68m  third line".to_owned(),
+            "\x1b[48;2;68;68;68m    ".to_owned(),
             "".to_owned(),
             "answer 1".to_owned(),
             "answer 2".to_owned(),
         ];
-        let sticky = sticky_header_lines(&lines, &[0], 4, 80, 20);
-        assert_eq!(sticky.len(), 2);
-        assert_eq!(plain(&sticky[0]), "❯ first line");
-        assert!(plain(&sticky[1]).ends_with('…'));
+        let sticky = sticky_header_lines(&lines, &[1], 6, 80, 20);
+        // top padding + 2 capped prompt lines + bottom padding + blank separator = 5 rows
+        assert_eq!(sticky.len(), 5);
+        assert!(plain(&sticky[0]).is_empty());
+        assert_eq!(plain(&sticky[1]), "› first line");
+        assert!(plain(&sticky[2]).ends_with('…'));
+        assert!(plain(&sticky[3]).is_empty());
+        assert!(sticky[4].is_empty());
     }
 }

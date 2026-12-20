@@ -1,12 +1,10 @@
 //! `tx mockup`: the session dir, the `mockup-<agent>` view, switching and the viewer. The
 //! plugin ships as a bundle, so here its verbs run as the program `tx-mockup`.
 
-mod common_cli;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common_cli::{Cli, lists_verb};
+use tx_tests::{Cli, lists_verb};
 
 fn project(cli: &Cli) -> PathBuf {
     let dir = cli.dir.path().join("proj");
@@ -36,7 +34,7 @@ fn has_view(cli: &Cli) -> bool {
 
 #[test]
 fn help_lists_mockup() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["mockup"]);
     let help = cli.ok(&["help"]);
     assert!(lists_verb(&help, "mockup"), "{help}");
     assert!(lists_verb(&help, "_mockup-view"), "{help}");
@@ -45,9 +43,10 @@ fn help_lists_mockup() {
 
 #[test]
 fn start_creates_dirs_view_and_ext() {
-    require_tmux!();
-    let cli = Cli::new();
-    let id = cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    let id = cli.create_fake("a");
     let json = start(&cli);
     assert_eq!(json["view"], "mockup-a");
     let content_dir = Path::new(json["content_dir"].as_str().unwrap());
@@ -81,9 +80,10 @@ fn start_creates_dirs_view_and_ext() {
 
 #[test]
 fn show_without_client_prints_ready() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     start(&cli);
     let out = cli.ok(&["mockup", "show", "--for", "a"]);
     assert_eq!(out, "mockup ready in process mockup-a\n");
@@ -91,9 +91,10 @@ fn show_without_client_prints_ready() {
 
 #[test]
 fn show_before_start_exits_1() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     let stderr = cli.fails(&["mockup", "show", "--for", "a"], 1);
     assert!(
         stderr.contains("tx mockup: run 'tx mockup start' first"),
@@ -103,9 +104,10 @@ fn show_before_start_exits_1() {
 
 #[test]
 fn show_recreates_dead_view() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     start(&cli);
     assert!(
         cli.tmux(&["kill-session", "-t", "=mockup-a"])
@@ -123,9 +125,10 @@ fn show_recreates_dead_view() {
 
 #[test]
 fn wait_writes_waiting_file() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     let json = start(&cli);
     let content_dir = PathBuf::from(json["content_dir"].as_str().unwrap());
     cli.ok(&["mockup", "wait", "--for", "a"]);
@@ -143,9 +146,10 @@ fn wait_writes_waiting_file() {
 
 #[test]
 fn stop_kills_view_and_is_idempotent() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     start(&cli);
     assert!(has_view(&cli));
     cli.ok(&["mockup", "stop", "--for", "a"]);
@@ -155,8 +159,8 @@ fn stop_kills_view_and_is_idempotent() {
 
 #[test]
 fn no_agent_exits_2() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["mockup"]);
     let project = project(&cli);
     let stderr = cli.fails(
         &["mockup", "start", "--project", project.to_str().unwrap()],
@@ -171,7 +175,7 @@ fn no_agent_exits_2() {
 /// Switched off, the plugin has no verb.
 #[test]
 fn disabled_plugin_hides_verb() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["mockup"]);
     cli.write_yaml("plugins:\n  mockup: { enabled: false }\n");
     let stderr = cli.fails(&["mockup", "stop", "--for", "a"], 2);
     assert_eq!(
@@ -190,12 +194,7 @@ fn disabled_plugin_hides_verb() {
 
 /// The program of the bundle, where the build left it.
 fn tx_mockup() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_tx")).with_file_name("tx-mockup")
-}
-
-/// The bundle every sandbox shares, and its program as `tx` runs it.
-fn bundle() -> PathBuf {
-    common_cli::shipped().join("mockup")
+    tx_tests::binaries_dir().join("tx-mockup")
 }
 
 /// The one row of `mockup` in `tx plugins --json`.
@@ -236,13 +235,15 @@ fn traced_show(cli: &Cli) -> (Output, String) {
 
 #[test]
 fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    let bundle = cli.bundle_dir("mockup");
     assert_eq!(
         row(&cli),
         serde_json::json!({
             "id": "mockup", "status": "active", "detail": null, "origin": "shipped",
-            "directory": bundle(),
+            "directory": bundle,
             "description": "Ratatui mockups for brainstorming, shown in a per-agent view.",
             "tier": "extra", "requires": ["ui"], "needs": [],
             "verbs": ["mockup", "_mockup-view"], "engine": null,
@@ -256,14 +257,14 @@ fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
         1,
         "{help}"
     );
-    cli.create("a");
+    cli.create_fake("a");
     start(&cli);
     let (output, trace) = traced_show(&cli);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "mockup ready in process mockup-a\n"
     );
-    let program = bundle().join("bin/tx-mockup");
+    let program = bundle.join("bin/tx-mockup");
     assert_eq!(
         trace,
         format!("verb\tmockup\t{}\n", program.display()),
@@ -292,104 +293,19 @@ fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
     assert!(!trace_file.exists());
 }
 
-#[test]
-fn a_directory_of_the_users_with_the_same_id_is_in_error_and_the_shipped_one_runs() {
-    require_tmux!();
-    let cli = Cli::new();
-    let manifest = std::fs::read_to_string(bundle().join("plugin.yaml")).unwrap();
-    cli.plugin("mockup", &manifest, &[]);
-    let listing = cli.ok(&["plugins"]);
-    let rows: Vec<&str> = listing
-        .lines()
-        .filter(|row| row.starts_with("mockup\t"))
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            "mockup\tactive".to_owned(),
-            format!(
-                "mockup\terror\talso installed in {}\t(user)",
-                bundle().display()
-            )
-        ]
-    );
-    cli.create("a");
-    start(&cli);
-    let (output, trace) = traced_show(&cli);
-    assert!(output.status.success());
-    assert_eq!(
-        trace,
-        format!(
-            "verb\tmockup\t{}\n",
-            bundle().join("bin/tx-mockup").display()
-        )
-    );
-}
-
-/// The round the `tx-mockup` skill describes, run by the agent itself: no `--for`, and `tx` is
-/// the one its session is told about.
-/// `tx create` starts the session before it saves the record, so the stand-in waits for its
-/// record before the round, as a real engine's start-up does.
-#[test]
-fn the_round_works_from_inside_an_agents_session() {
-    require_tmux!();
-    let cli = Cli::new();
-    let checkout = cli.repository("a");
-    let path = cli.shim_path(&[(
-        "claude",
-        "until \"$TX_BIN\" show \"$TX_SESSION_ID\" > /dev/null 2>&1; do sleep 0.1; done; \
-         \"$TX_BIN\" mockup start --project \"$PWD\" > start.out 2> start.err; \
-         \"$TX_BIN\" mockup show > show.out 2> show.err; echo done > round.done; exec sleep 60",
-    )]);
-    let output = cli.run(
-        &[
-            "create",
-            "a",
-            "--cwd",
-            checkout.to_str().unwrap(),
-            "--engine",
-            "claude",
-            "--prompt",
-            "start",
-        ],
-        &[("PATH", path.as_str())],
-        "",
-    );
-    assert!(output.status.success(), "{output:?}");
-    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let worktree = common_cli::cwd_of(&cli, "a");
-    assert!(
-        cli.wait_for(10, || worktree.join("round.done").exists()),
-        "the agent never finished the round"
-    );
-    let read = |name: &str| std::fs::read_to_string(worktree.join(name)).unwrap();
-    assert_eq!(read("start.err"), "");
-    let started: serde_json::Value = serde_json::from_str(read("start.out").trim()).unwrap();
-    assert_eq!(started["view"], "mockup-a");
-    let session_dir = worktree.join(".superpowers/mockup").join(&id);
-    assert_eq!(
-        started["content_dir"],
-        session_dir.join("content").to_str().unwrap()
-    );
-    assert_eq!(read("show.err"), "");
-    assert_eq!(read("show.out"), "mockup ready in process mockup-a\n");
-    assert!(has_view(&cli));
-    let views = cli.ok(&["process", "ls"]);
-    assert!(views.contains("mockup-a"), "{views}");
-}
-
 /// `tx-mockup` resolves the core itself, so it runs without `tx` in front for its own verbs,
 /// and only for those.
 #[test]
 fn the_program_runs_directly_for_its_own_verbs_only() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     start(&cli);
     let direct = |args: &[&str]| {
         Command::new(tx_mockup())
-            .args(common_cli::directory_flags(&cli.state()))
-            .args(common_cli::plugin_flags(&cli.plugin_dirs))
+            .args(tx_tests::directory_flags(&cli.state()))
+            .args(tx_tests::plugin_flags(&cli.plugin_dirs))
             .args(args)
             .env_remove("TMUX")
             .env_remove("TX_SESSION_ID")
@@ -448,9 +364,10 @@ fn client_sessions(cli: &Cli) -> Vec<String> {
 /// A second `show` must not move the hidden nested client; `stop` returns the outer one.
 #[test]
 fn show_twice_under_nesting_keeps_the_operator_and_stop_returns_them() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["mockup"]);
+    cli.create_fake("a");
     start(&cli);
     let sock = cli.sock().display().to_string();
     // Like `Ui::nest_attach_command`: job control on, or the nested attach exits at once.

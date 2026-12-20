@@ -63,7 +63,8 @@ const TWO_DAYS: f64 = 2.0 * 24.0 * 3600.0;
 #[test]
 fn ended_agents_lose_their_build_output_and_running_ones_keep_it() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (ended, ended_worktree) = ended_agent(&cli, "ended", TWO_DAYS);
     let running = cli.create("running");
     let running_worktree = cwd_of(&cli, &running);
@@ -86,8 +87,7 @@ fn ended_agents_lose_their_build_output_and_running_ones_keep_it() {
     assert_eq!(lines[1], format!("{}\ttotal", fields[0]), "{printed}");
     // The worktree, its files and the record stay, so the agent respawns.
     assert!(ended_worktree.join("README.md").exists());
-    let path = cli.fake_claude_path();
-    let respawned = cli.run(&["respawn", &ended], &[("PATH", path.as_str())], "");
+    let respawned = cli.run(&["respawn", &ended], &[], "");
     assert!(
         respawned.status.success(),
         "{}",
@@ -98,7 +98,8 @@ fn ended_agents_lose_their_build_output_and_running_ones_keep_it() {
 #[test]
 fn only_agents_ended_before_the_threshold_are_cleaned() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "recent", 2.0 * 3600.0);
     let file = build_output(&worktree);
 
@@ -113,7 +114,8 @@ fn only_agents_ended_before_the_threshold_are_cleaned() {
 #[test]
 fn a_dry_run_prints_the_same_and_deletes_nothing() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "dry", TWO_DAYS);
     let file = build_output(&worktree);
 
@@ -131,7 +133,8 @@ fn a_dry_run_prints_the_same_and_deletes_nothing() {
 #[test]
 fn a_path_git_tracks_is_left_alone() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "tracked", TWO_DAYS);
     let file = build_output(&worktree);
     git(&worktree, &["add", "-f", "target/debug/build.bin"]);
@@ -153,7 +156,8 @@ fn a_path_git_tracks_is_left_alone() {
 #[test]
 fn a_symlink_is_never_followed() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "linked", TWO_DAYS);
     // `target` leads out of the worktree; `web/dist` lies under a link to a directory inside it.
     let outside = cli.dir.path().join("outside");
@@ -187,7 +191,8 @@ fn a_symlink_is_never_followed() {
 #[test]
 fn a_worktree_that_fails_does_not_stop_the_others() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, stuck) = ended_agent(&cli, "stuck", TWO_DAYS);
     let (_, fine) = ended_agent(&cli, "fine", TWO_DAYS);
     let stuck_file = build_output(&stuck);
@@ -222,7 +227,8 @@ fn a_worktree_that_fails_does_not_stop_the_others() {
 #[test]
 fn a_configured_path_leaving_the_worktree_is_a_usage_error() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "dotdot", TWO_DAYS);
     let file = build_output(&worktree);
 
@@ -237,7 +243,8 @@ fn a_configured_path_leaving_the_worktree_is_a_usage_error() {
 #[test]
 fn orphaned_worktrees_without_records_are_detected_and_cleaned() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (ended_id, ended_worktree) = ended_agent(&cli, "orphan-maker", TWO_DAYS);
     let repo_group = ended_worktree.parent().unwrap().to_path_buf();
     // Create a second linked worktree directly under `<data>/worktrees/<repo-key>/` with no agent record.
@@ -275,7 +282,8 @@ fn orphaned_worktrees_without_records_are_detected_and_cleaned() {
 #[test]
 fn default_build_outputs_include_node_python_and_js_caches() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, worktree) = ended_agent(&cli, "polyglot", TWO_DAYS);
     let mut created = Vec::new();
     for directory in ["target", "node_modules", ".venv", "dist", ".next"] {
@@ -295,7 +303,8 @@ fn default_build_outputs_include_node_python_and_js_caches() {
 #[test]
 fn prune_worktrees_removes_clean_merged_and_refuses_dirty_or_unmerged() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (_, clean_wt) = ended_agent(&cli, "clean-merged", TWO_DAYS);
     let (_, dirty_wt) = ended_agent(&cli, "dirty", TWO_DAYS);
     let (_, unmerged_wt) = ended_agent(&cli, "unmerged", TWO_DAYS);
@@ -337,7 +346,8 @@ fn prune_worktrees_removes_clean_merged_and_refuses_dirty_or_unmerged() {
 #[test]
 fn gc_prunes_stale_locks_and_keeps_active_and_create_locks() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (ended_id, _) = ended_agent(&cli, "stale-lock", TWO_DAYS);
     let running_id = cli.create("live-lock");
     cli.ok(&["tag", &running_id, "live"]);
@@ -365,7 +375,8 @@ fn gc_prunes_stale_locks_and_keeps_active_and_create_locks() {
 #[test]
 fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
     require_tmux!();
-    let cli = Cli::new();
+    require_python3!();
+    let cli = Cli::with_fake_engine();
     let (ended_id, _) = ended_agent(&cli, "archived-transcript", TWO_DAYS);
     let archive_dir = cli.state().join(format!("agents/{ended_id}/archive"));
     std::fs::create_dir_all(&archive_dir).unwrap();
@@ -392,8 +403,7 @@ fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
     assert!(std::fs::metadata(&gz).unwrap().len() < payload.len() as u64 / 4);
 
     // Respawn transparently decompresses the archived transcript back to `.jsonl`.
-    let path = cli.fake_claude_path();
-    let respawned = cli.run(&["respawn", &ended_id], &[("PATH", path.as_str())], "");
+    let respawned = cli.run(&["respawn", &ended_id], &[], "");
     assert!(
         respawned.status.success(),
         "{}",

@@ -1,0 +1,139 @@
+//! `kill` + `ui` views/processes integration: `tx kill <process>` and prefix+X.
+
+use std::process::Command;
+
+use tx_tests::{Cli, pane_id_of, state_of};
+
+fn has_session(cli: &Cli, name: &str) -> bool {
+    cli.tmux(&["has-session", "-t", &format!("={name}")])
+        .status
+        .success()
+}
+
+/// The general kill command also accepts a managed program by name.
+#[test]
+fn kill_closes_a_process_by_name() {
+    tx_tests::require_tmux!();
+    let cli = Cli::shipped();
+    cli.create("a");
+    cli.ok(&[
+        "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
+    ]);
+    assert_eq!(cli.ok(&["kill", "s"]), "Killed 's'\n");
+    assert!(!has_session(&cli, "s"));
+}
+
+/// `tx update`, then a server started from its conf so the kill script finds `@tx-bin` and
+/// `@tx-arguments`.
+fn installed_server(cli: &Cli) {
+    cli.write_yaml("plugins:\n  assistant: { enabled: false }\n");
+    cli.ok(&["update"]);
+    let started = Command::new("tmux")
+        .arg("-S")
+        .arg(cli.sock())
+        .arg("-f")
+        .arg(cli.state().join("tmux.conf"))
+        .args(["new-session", "-d", "-s", "probe", "sleep", "600"])
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+}
+
+fn outer_screen(cli: &Cli) -> String {
+    let captured = Command::new("tmux")
+        .arg("-S")
+        .arg(cli.outer_sock())
+        .args(["capture-pane", "-p", "-t", "=outer:"])
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&captured.stdout).into_owned()
+}
+
+fn outer_send_keys(cli: &Cli, key: &str) {
+    let sent = Command::new("tmux")
+        .arg("-S")
+        .arg(cli.outer_sock())
+        .args(["send-keys", "-t", "=outer:", key])
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+}
+
+/// Runs the installed prefix+X script against `view` the way the binding does, from inside the
+/// server with a client attached to the view. In the background: the script's `confirm-before`
+/// returns only once the prompt is answered.
+fn press_prefix_x(cli: &Cli, view: &str) {
+    let pane = pane_id_of(cli, view);
+    let script = format!(
+        "{} '{pane}' '{view}'",
+        cli.state().join("bin/tmux-kill-tx-session").display()
+    );
+    let run = cli.tmux(&["run-shell", "-b", "-t", &pane, &script]);
+    assert!(run.status.success(), "{run:?}");
+}
+
+fn attach_outer_client(cli: &Cli, view: &str) {
+    cli.in_outer_pane(&format!(
+        "TMUX= tmux -S {} attach -t ={view}",
+        cli.sock().display()
+    ));
+    assert!(
+        cli.wait_for(5, || cli
+            .tmux_out(&["list-clients", "-F", "#{client_session}"])
+            .lines()
+            .any(|line| line == view)),
+        "no client attached to {view}"
+    );
+}
+
+#[test]
+fn prefix_x_closes_a_shell_process_after_confirming() {
+    tx_tests::require_tmux!();
+    let cli = Cli::shipped();
+    installed_server(&cli);
+    cli.create("a");
+    cli.ok(&[
+        "process", "open", "qa-shell", "--kind", "shell", "--", "sleep", "600",
+    ]);
+    attach_outer_client(&cli, "qa-shell");
+    press_prefix_x(&cli, "qa-shell");
+    assert!(
+        cli.wait_for(5, || outer_screen(&cli).contains("kill \"qa-shell\"")),
+        "no confirmation prompt: {}",
+        outer_screen(&cli)
+    );
+    outer_send_keys(&cli, "y");
+    assert!(
+        cli.wait_for(5, || !has_session(&cli, "qa-shell")),
+        "the shell process is still there: {}",
+        outer_screen(&cli)
+    );
+    assert_ne!(state_of(&cli, "a"), "ended");
+    assert!(has_session(&cli, "probe"));
+}
+
+#[test]
+fn prefix_x_refuses_the_home_view() {
+    tx_tests::require_tmux!();
+    let cli = Cli::shipped();
+    installed_server(&cli);
+    cli.ok(&["ui", "view", "open", "home"]);
+    assert_eq!(cli.ok(&["view", "ls"]), "home\n");
+    assert!(
+        cli.fails(&["process", "close", "home"], 1)
+            .contains("tx ui view close")
+    );
+    attach_outer_client(&cli, "home");
+    press_prefix_x(&cli, "home");
+    assert!(
+        cli.wait_for(5, || outer_screen(&cli).contains("is a view")),
+        "no refusal shown: {}",
+        outer_screen(&cli)
+    );
+    outer_send_keys(&cli, "y");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(has_session(&cli, "home"), "the home view was closed");
+}

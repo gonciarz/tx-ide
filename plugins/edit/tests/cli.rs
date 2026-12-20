@@ -1,14 +1,13 @@
 //! The edit plugin through the binary: `_edit-session`, and the plugin switch.
 
-mod common_cli;
-
-use common_cli::Cli;
+use tx_tests::Cli;
 
 #[test]
 fn edit_session_on_view_home_exits_1() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["edit"]);
+    cli.create_fake("a");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "Views", "sleep", "60"])
             .status
@@ -32,7 +31,7 @@ fn edit_session_on_view_home_exits_1() {
 
 #[test]
 fn edit_is_listed_active() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["edit"]);
     assert!(
         cli.ok(&["plugins"])
             .lines()
@@ -44,7 +43,7 @@ fn edit_is_listed_active() {
 
 #[test]
 fn disabled_edit_hides_its_verbs() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["edit"]);
     cli.write_yaml("plugins:\n  edit: { enabled: false }\n");
     cli.fails(&["_edit-session", "%0", "c"], 2);
     cli.fails(&["_edit-tag", "x"], 2);

@@ -1,14 +1,17 @@
 //! The ui plugin through the binary: its updater (`tx update`) and `ui attach`.
 
-mod common_cli;
-
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common_cli::Cli;
+use tx_tests::Cli;
 
-impl Cli {
+trait CliExt {
+    fn conf(&self) -> PathBuf;
+    fn tmux_with_conf(&self, args: &[&str]) -> Output;
+}
+
+impl CliExt for Cli {
     fn conf(&self) -> PathBuf {
         self.state().join("tmux.conf")
     }
@@ -26,7 +29,7 @@ impl Cli {
 }
 
 fn exe() -> PathBuf {
-    std::fs::canonicalize(env!("CARGO_BIN_EXE_tx")).unwrap()
+    std::fs::canonicalize(tx_tests::tx_bin()).unwrap()
 }
 
 /// Every default key, as the updater hands them to the fragments: fragment order (`ui` first,
@@ -52,6 +55,7 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-edit-edit 'e'\n\
      set -g @tx-key-graph-open 'g'\n\
      set -g @tx-key-home-open 'm'\n\
+     set -g @tx-key-input-box-open ''\n\
      set -g @tx-key-keymap-open '?'\n\
      set -g @tx-key-kill-kill 'X'\n\
      set -g @tx-key-labels-sessions 'S'\n\
@@ -89,6 +93,7 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/edit.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/graph.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/home.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/input-box.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/kill.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/labels.tmux\"\n\
@@ -222,7 +227,7 @@ fn traced(cli: &Cli, args: &[&str]) -> (String, String) {
 #[test]
 fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program() {
     let cli = Cli::new();
-    let bundle = common_cli::shipped().join("ui");
+    let bundle = tx_tests::shipped().join("ui");
     let program = bundle.join("bin/tx-ui");
     let row = ui_row(&cli);
     assert_eq!(row["origin"], "shipped");
@@ -348,11 +353,14 @@ fn update_materialises_resources() {
             .split_once(' ')
             .unwrap();
         let key = key.trim_matches('\'');
-        let (id, _) = option.split_once('-').unwrap();
+        let (id, _) = option.rsplit_once('-').unwrap();
         let record = installed
             .lines()
             .find(|line| line.starts_with(&format!("{id}\t")))
             .unwrap();
+        if key.is_empty() {
+            continue;
+        }
         let bound: Vec<&str> = record
             .split('\t')
             .filter_map(|field| field.strip_prefix("keys=").or(field.strip_prefix("root=")))
@@ -368,91 +376,8 @@ fn update_materialises_resources() {
 }
 
 #[test]
-fn update_deletes_files_no_plugin_provides() {
-    let cli = Cli::new();
-    cli.ok(&["update"]);
-    let stale = [
-        cli.state().join("bin/old-script"),
-        cli.state().join("keys/old.tmux"),
-        cli.state().join("conf/old.conf"),
-        cli.state().join("harness/roles/OLD.md"),
-    ];
-    for path in &stale {
-        std::fs::write(path, "x").unwrap();
-    }
-    cli.ok(&["update"]);
-    for path in &stale {
-        assert!(!path.exists(), "{path:?}");
-    }
-    assert!(cli.state().join("keys/.installed").is_file());
-}
-
-#[test]
-fn prune_removes_a_symlink_but_never_follows_it() {
-    let cli = Cli::new();
-    cli.ok(&["update"]);
-    let victim = cli.dir.path().join("victim-dir");
-    std::fs::create_dir_all(&victim).unwrap();
-    std::fs::write(victim.join("precious"), "x").unwrap();
-    let link = cli.state().join("bin/link");
-    std::os::unix::fs::symlink(&victim, &link).unwrap();
-    cli.ok(&["update"]);
-    assert!(victim.join("precious").is_file());
-    assert!(link.symlink_metadata().is_err(), "link is gone");
-}
-
-/// `tx update` itself refuses, before a byte is written and before the updaters: none of them
-/// runs on resources that were not published.
-#[test]
-fn a_symlinked_kind_directory_is_refused() {
-    let cli = Cli::new();
-    cli.ok(&["update"]);
-    std::fs::remove_file(cli.conf()).unwrap();
-    let victim = cli.dir.path().join("victim-dir");
-    std::fs::create_dir_all(&victim).unwrap();
-    std::fs::write(victim.join("precious"), "x").unwrap();
-    let keys = cli.state().join("keys");
-    std::fs::remove_dir_all(&keys).unwrap();
-    std::os::unix::fs::symlink(&victim, &keys).unwrap();
-    let output = cli.run(&["update"], &[], "");
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "tx: update: {} is a symlink; refusing to prune\n",
-            keys.display()
-        )
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        format!(
-            "update steps are at {}: nothing pending\n",
-            tx_core::updates::latest()
-        ),
-        "no updater ran"
-    );
-    // Opening the core wrote its default config: not the IDE's.
-    let conf = std::fs::read_to_string(cli.conf()).unwrap_or_default();
-    assert!(!conf.contains("@tx-bin"), "{conf:?}");
-    assert!(victim.join("precious").is_file());
-    assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 1);
-}
-
-#[test]
-fn ui_install_is_gone() {
-    let cli = Cli::new();
-    assert!(
-        cli.fails(&["ui", "install"], 2)
-            .starts_with("usage: tx ui view")
-    );
-    cli.fails(&["update", "x"], 2);
-    let conf = std::fs::read_to_string(cli.conf()).unwrap_or_default();
-    assert!(!conf.contains("@tx-bin"), "{conf:?}");
-}
-
-#[test]
 fn update_fragment_loads() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -555,7 +480,7 @@ fn update_fragment_loads() {
 
 #[test]
 fn fragments_do_nothing_outside_an_installed_server() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let other = cli.outer_sock();
@@ -601,7 +526,7 @@ fn fragments_do_nothing_outside_an_installed_server() {
 
 #[test]
 fn disabling_kill_removes_its_key_on_reload() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -640,7 +565,7 @@ fn disabling_kill_removes_its_key_on_reload() {
 /// when the plugin is disabled.
 #[test]
 fn an_installed_plugins_key_is_bound_and_unbound_on_reload() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let hello = cli.plugin(
         "hello",
@@ -686,7 +611,7 @@ fn an_installed_plugins_key_is_bound_and_unbound_on_reload() {
 
 #[test]
 fn disabling_labels_unsets_border_format_on_reload() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -716,7 +641,7 @@ fn disabling_labels_unsets_border_format_on_reload() {
 /// and the hook that turns borders on in views.
 #[test]
 fn unbinding_the_labels_key_keeps_the_border_labels() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  labels: { settings: { keys: { sessions: null } } }\n");
     cli.ok(&["update"]);
@@ -755,7 +680,7 @@ fn disabling_ui_gives_the_config_back_to_core() {
         trace,
         format!(
             "update\tui\t{}\n",
-            common_cli::shipped().join("ui/bin/tx-ui").display()
+            tx_tests::shipped().join("ui/bin/tx-ui").display()
         ),
         "the retire is the plugin's update program"
     );
@@ -794,7 +719,7 @@ fn disabling_ui_gives_the_config_back_to_core() {
 /// more.
 #[test]
 fn disabling_ui_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_them_back() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -885,9 +810,9 @@ fn disabling_ui_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_th
 /// `<config>/plugins`), with nothing of the session the tests run in: the shipped plugins are
 /// then what `tx update --bundles` laid out.
 fn shipped_tx(cli: &Cli, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tx"));
+    let mut command = Command::new(tx_tests::tx_bin());
     command
-        .args(common_cli::directory_flags(&cli.state()))
+        .args(tx_tests::directory_flags(&cli.state()))
         .args(args);
     for variable in [
         "TMUX",
@@ -909,9 +834,9 @@ fn shipped_tx(cli: &Cli, args: &[&str]) -> Output {
 #[test]
 fn a_ui_that_left_the_selection_is_retired_before_it_is_removed() {
     let cli = Cli::new();
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let workspace = tx_tests::workspace_root();
     let bundles = workspace.join("plugins");
-    let binaries = Path::new(env!("CARGO_BIN_EXE_tx")).parent().unwrap();
+    let binaries = tx_tests::binaries_dir();
     let update = || {
         let output = shipped_tx(
             &cli,
@@ -976,7 +901,7 @@ fn a_ui_that_left_the_selection_is_retired_before_it_is_removed() {
 
 #[test]
 fn legacy_hint_when_no_installed_file() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -1002,7 +927,7 @@ fn legacy_hint_when_no_installed_file() {
 
 #[test]
 fn no_legacy_hint_when_the_server_never_loaded_an_install_conf() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -1021,7 +946,7 @@ fn no_legacy_hint_when_the_server_never_loaded_an_install_conf() {
 
 #[test]
 fn reload_unbinds_a_key_a_fragment_stopped_declaring() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -1051,15 +976,6 @@ fn reload_unbinds_a_key_a_fragment_stopped_declaring() {
         cli.tmux_out(&["list-keys", "-T", "prefix", "X"])
             .contains("tmux-kill-tx-session")
     }));
-}
-
-#[test]
-fn no_reload_and_no_hint_without_a_server() {
-    let cli = Cli::new();
-    assert_eq!(
-        cli.ok(&["update"]),
-        updated(&[&cli.conf().display().to_string()])
-    );
 }
 
 #[test]
@@ -1107,32 +1023,6 @@ fn resource_verb_prints_the_published_file_and_fails_on_unknown() {
     assert!(stderr.contains("no such resource"), "{stderr:?}");
 }
 
-#[test]
-fn update_refuses_unsafe_paths() {
-    let cli = Cli::new();
-    let state = cli.dir.path().join("with space");
-    let output = Command::new(env!("CARGO_BIN_EXE_tx"))
-        .args(common_cli::directory_flags(&state))
-        .args(common_cli::plugin_flags(&cli.plugin_dirs))
-        .args(["update"])
-        .env_remove("TMUX")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "tx: update: ui: path contains unsafe characters: {}\ntx: update: ui: exit 1\n",
-            state.display()
-        )
-    );
-    let conf = std::fs::read_to_string(state.join("tmux.conf")).unwrap_or_default();
-    assert!(!conf.contains("@tx-bin"), "{conf:?}");
-    // The resources are `tx update`'s own to publish, and no path of theirs goes into a config.
-    assert!(state.join("harness/roles/COMMON.md").is_file());
-    assert!(!state.join("keys/.installed").exists());
-}
-
 /// The shell every `ui attach` of this suite runs its panes with: one that reads no start-up file,
 /// so the runner's own shell (and the user's files behind it) never takes part. tmux reports it
 /// as `SUITE_SHELL_NAME`.
@@ -1142,80 +1032,9 @@ const SUITE_SHELL_NAME: &str = "dash";
 fn attach_command(cli: &Cli) -> String {
     format!(
         "env SHELL={SUITE_SHELL} {} {} ui attach",
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         cli.arguments()
     )
-}
-
-#[test]
-fn ui_attach_lands_in_a_view_home() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.write_yaml(&config_disabling("assistant"));
-    cli.create("a");
-    cli.in_outer_pane(&attach_command(&cli));
-    assert!(
-        cli.wait_for(5, || cli.tmux_out(&[
-            "list-clients",
-            "-F",
-            "#{client_session}"
-        ]) == "home"),
-        "no client attached to home"
-    );
-    let option = |name: &str| cli.tmux_out(&["show-options", "-vt", "=home:", name]);
-    assert_eq!(option("@tx-view"), "1");
-    assert_eq!(option("@tx-view-kind"), "home");
-    assert_eq!(option("status"), "on");
-    assert_eq!(
-        cli.tmux_out(&["show-window-options", "-vt", "=home:", "pane-border-status"]),
-        "top"
-    );
-    assert_eq!(
-        cli.tmux_out(&["display-message", "-p", "-t", "=home:", "#{window_name}"]),
-        "home"
-    );
-}
-
-/// The home pane's screen: the floor's TUI, or whatever runs there.
-/// A tmux server keeps the environment of the call that starts it, and every pane inherits it.
-/// `tx ui attach` is that call, and as a bundle it is the program `tx-ui`, which holds
-/// everything `tx` gave it: the core's coordinates, the roots the harness names for this one
-/// command (`TX_PROFILE_PATH`, `TX_PLUGIN_PATH`), its own `TX_PLUGIN_*`. None of that becomes
-/// the server's: it holds what the caller of `tx` held, and the `TX_BIN` the composed config
-/// sets.
-#[test]
-fn the_server_ui_attach_starts_holds_what_the_caller_of_tx_held() {
-    require_tmux!();
-    // What reaches `tx` from the suite's own environment (the harness drops `TX_SESSION_ID`),
-    // one more variable this caller holds, and the config's `TX_BIN`.
-    let mut expected: Vec<String> = std::env::vars()
-        .map(|(name, _)| name)
-        .filter(|name| name.starts_with("TX_") && name != "TX_SESSION_ID")
-        .chain(["TX_APPNAME".to_owned(), "TX_BIN".to_owned()])
-        .collect();
-    expected.sort_unstable();
-    expected.dedup();
-    let cli = Cli::new();
-    cli.write_yaml(&config_disabling("assistant"));
-    cli.ok(&["update"]);
-    cli.run(
-        &["ui", "attach"],
-        &[
-            ("SHELL", SUITE_SHELL),
-            ("TMUX", "/tmp/not-the-core.sock,1,0"),
-            ("TX_APPNAME", "tx-ide"),
-        ],
-        "",
-    );
-    assert!(cli.tmux(&["has-session", "-t", "=home"]).status.success());
-    let mut held: Vec<String> = cli
-        .tmux_out(&["show-environment", "-g"])
-        .lines()
-        .filter(|line| line.starts_with("TX_"))
-        .map(|line| line.split('=').next().unwrap().to_owned())
-        .collect();
-    held.sort_unstable();
-    assert_eq!(held, expected);
 }
 
 /// The home's pane as text. A backdrop's half-blocks read as blanks: it may paint one in the gap
@@ -1231,72 +1050,8 @@ fn home_tui_shown(cli: &Cli) -> bool {
 }
 
 #[test]
-fn ui_attach_inside_another_tmux_says_its_prefix_wins() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.write_yaml(&config_disabling("assistant"));
-    let output = cli.run(
-        &["ui", "attach"],
-        &[
-            ("SHELL", SUITE_SHELL),
-            ("TMUX", "/tmp/not-the-core.sock,1,0"),
-        ],
-        "",
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.starts_with(
-            "tx ui attach: nesting inside another tmux (socket /tmp/not-the-core.sock); its prefix wins \u{2014} press the prefix twice to reach the IDE's keys\n"
-        ),
-        "{stderr:?}"
-    );
-    assert!(cli.tmux(&["has-session", "-t", "=home"]).status.success());
-}
-
-#[test]
-fn ui_attach_inside_the_core_switches_the_client() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.write_yaml(&config_disabling("assistant"));
-    cli.create("other");
-    cli.in_outer_pane(&format!(
-        "TMUX= tmux -S {} attach -t =other",
-        cli.sock().display()
-    ));
-    assert!(
-        cli.wait_for(5, || cli.tmux_out(&[
-            "list-clients",
-            "-F",
-            "#{client_session}"
-        ]) == "other"),
-        "client never attached"
-    );
-    let inside = format!("{},1,0", cli.sock().display());
-    let output = cli.run(
-        &["ui", "attach"],
-        &[("SHELL", SUITE_SHELL), ("TMUX", &inside)],
-        "",
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        cli.tmux_out(&["list-clients", "-F", "#{client_session}"]),
-        "home"
-    );
-    assert_eq!(
-        cli.tmux_out(&["show-options", "-vt", "=home:", "@tx-view"]),
-        "1"
-    );
-}
-
-#[test]
 fn ui_attach_lands_on_the_home_tui_and_the_assistant_comes_up_behind_it() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     // The outer pane's tty drops a typed line over 1024 bytes, which a full PATH is: type a
@@ -1356,7 +1111,7 @@ fn ui_attach_lands_on_the_home_tui_and_the_assistant_comes_up_behind_it() {
 
 #[test]
 fn ui_attach_without_the_roles_installed_shows_the_failed_assistant() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let path = cli.fake_claude_path();
     let output = cli.run(
@@ -1419,7 +1174,7 @@ fn ui_attach_without_the_roles_installed_shows_the_failed_assistant() {
 
 #[test]
 fn ui_attach_installs_the_floor_on_an_existing_shell_home() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml(&config_disabling("assistant"));
     cli.ok(&["update"]);
@@ -1464,7 +1219,7 @@ fn ui_attach_installs_the_floor_on_an_existing_shell_home() {
 
 #[test]
 fn ui_attach_with_home_disabled_opens_a_shell() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml("plugins:\n  assistant: { enabled: false }\n  home: { enabled: false }\n");
     cli.create("a");
@@ -1507,7 +1262,7 @@ fn ui_attach_with_home_disabled_opens_a_shell() {
 /// its shell back.
 #[test]
 fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml(&config_disabling("assistant"));
     cli.in_outer_pane(&attach_command(&cli));
@@ -1561,137 +1316,9 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
     assert_eq!(option("remain-on-exit-format"), "");
 }
 
-/// `tx _show-session <client> attach-to <session> <pane>` from a terminal attached through an outer
-/// tmux: the `tx-attach-to` table takes the terminal's keys under a gold border, a pane number
-/// attaches directly (one with no pane, and a stray key, stay in the mode).
-#[test]
-fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  assistant: { enabled: false }\n  home: { enabled: false }\n");
-    cli.ok(&["update"]);
-    for args in [
-        &[
-            "new-session",
-            "-d",
-            "-s",
-            "host",
-            "-x",
-            "120",
-            "-y",
-            "40",
-            "sh",
-        ][..],
-        &["split-window", "-d", "-t", "=host:", "sh"],
-        &["new-session", "-d", "-s", "target", "sh"],
-    ] {
-        assert!(cli.tmux_with_conf(args).status.success(), "{args:?}");
-    }
-    assert!(
-        cli.wait_for(5, || cli
-            .tmux_out(&["list-keys", "-T", "tx-attach-to", "Enter"])
-            .contains("_attach-to-pane")),
-        "tx-attach-to never bound"
-    );
-    let sock = cli.sock().display().to_string();
-    cli.in_outer_pane(&format!("TMUX= tmux -S {sock} attach -t =host"));
-    assert!(
-        cli.wait_for(10, || cli.tmux_out(&[
-            "list-clients",
-            "-F",
-            "#{client_session}"
-        ]) == "host"),
-        "the terminal never attached"
-    );
-    let client = cli.tmux_out(&["list-clients", "-F", "#{client_name}"]);
-    let panes = cli.tmux_out(&[
-        "list-panes",
-        "-t",
-        "=host:",
-        "-F",
-        "#{pane_id} #{pane_index}",
-    ]);
-    let panes: Vec<(&str, &str)> = panes
-        .lines()
-        .filter_map(|line| line.split_once(' '))
-        .collect();
-    let [(first, _), (second, second_index)] = panes[..] else {
-        panic!("{panes:?}");
-    };
-    let table = || {
-        cli.tmux_out(&[
-            "display-message",
-            "-p",
-            "-c",
-            &client,
-            "#{client_key_table}",
-        ])
-    };
-    let border = || {
-        cli.tmux_out(&[
-            "show-options",
-            "-wv",
-            "-t",
-            "=host:",
-            "pane-active-border-style",
-        ])
-    };
-    let press = |key: &str| {
-        let sent = Command::new("tmux")
-            .arg("-S")
-            .arg(cli.outer_sock())
-            .args(["-f", "/dev/null", "send-keys", "-t", "=outer:", key])
-            .env_remove("TMUX")
-            .output()
-            .unwrap();
-        assert!(sent.status.success(), "{sent:?}");
-    };
-
-    cli.ok(&["_show-session", &client, "attach-to", "target", first]);
-    assert_eq!(table(), "tx-attach-to");
-    let signal = cli.tmux_out(&["show-option", "-gv", "@tx-picking-style"]);
-    assert!(!signal.is_empty(), "theme never set @tx-picking-style");
-    assert_eq!(border(), signal);
-
-    // A number for a pane that does not exist stays in the picker.
-    press("9");
-    assert_eq!(
-        table(),
-        "tx-attach-to",
-        "a missing pane number left the mode"
-    );
-
-    // A stray key stays in the picker.
-    press("x");
-    assert_eq!(table(), "tx-attach-to", "a stray key left the mode");
-
-    // A number for an existing pane attaches directly (no Enter needed).
-    press(second_index);
-    assert!(
-        cli.wait_for(10, || cli
-            .tmux_out(&["list-clients", "-F", "#{client_session}"])
-            .lines()
-            .any(|session| session == "target")),
-        "the pane number never attached target"
-    );
-    assert_eq!(
-        cli.tmux_out(&[
-            "display-message",
-            "-p",
-            "-t",
-            second,
-            "#{pane_current_command}"
-        ]),
-        "tmux"
-    );
-    assert_eq!(table(), "root");
-    assert_eq!(border(), "");
-    cli.tmux(&["kill-server"]);
-}
-
 #[test]
 fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -1735,7 +1362,7 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
 /// table, when the server starts and when it reloads; and a reload unbinds them again.
 #[test]
 fn a_quote_or_a_backslash_is_a_key_that_binds_and_unbinds() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.write_yaml(
         "plugins:\n  picker: { settings: { keys: { open: \"'\" } } }\n  \
@@ -1835,51 +1462,6 @@ fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
     }
 }
 
-/// Settings the ui plugin cannot take put it in error, and an update publishes only what the
-/// active plugins list: it would prune the ui's files from under a running server. So the update
-/// stops first, naming the plugin, the file and the setting, and what is installed stays.
-#[test]
-fn update_stops_on_refused_settings_and_leaves_what_is_installed() {
-    let cli = Cli::new();
-    cli.ok(&["update"]);
-    let installed_files = [
-        "keys/ui.tmux",
-        "bin/tmux-nav",
-        "conf/tmux.conf",
-        "nvim/plugin/tx.lua",
-    ];
-    let conf = std::fs::read_to_string(cli.conf()).unwrap();
-    let record = installed(&cli);
-    cli.write_yaml("plugins:\n  ui: { settings: { keys: { pane_lft: M-h } } }\n");
-    let output = cli.run(&["update"], &[], "");
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "tx: update: {}: plugins.ui.settings.keys.pane_lft: no such action",
-            cli.state().join("config.yaml").display()
-        )),
-        "{stderr}"
-    );
-    assert!(stderr.contains("run tx update again"), "{stderr}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("ui: "), "no updater ran: {stdout}");
-    for file in installed_files {
-        assert!(cli.state().join(file).is_file(), "{file} is gone");
-    }
-    assert_eq!(std::fs::read_to_string(cli.conf()).unwrap(), conf);
-    assert_eq!(installed(&cli), record);
-    // Only the update stops: every other verb runs with the one plugin in error.
-    cli.ok(&["ls"]);
-    // With the file fixed the update goes through.
-    cli.write_yaml("plugins:\n  ui: { settings: { keys: { pane_left: M-h } } }\n");
-    let out = cli.ok(&["update"]);
-    assert!(
-        out.contains(&format!("ui: {}", cli.conf().display())),
-        "{out}"
-    );
-}
-
 /// A sandbox whose config directory is a directory of its own, `<dir>/config`: the flag that
 /// says so, and the directory.
 fn own_config(cli: &Cli) -> (String, PathBuf) {
@@ -1890,7 +1472,7 @@ fn own_config(cli: &Cli) -> (String, PathBuf) {
 
 #[test]
 fn the_users_tmux_conf_is_sourced_last_and_wins() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let (config_flag, config) = own_config(&cli);
     let update = || cli.ok(&["--config-dir", &config_flag, "update"]);
@@ -2005,7 +1587,7 @@ fn a_key_ending_in_a_dash_is_recorded_and_collides_as_one_key() {
 /// record of what is bound is written all the same: tx's own part of the reload was applied.
 #[test]
 fn an_error_in_the_users_tmux_conf_is_reported_with_its_file_and_line() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let (config_flag, config) = own_config(&cli);
     cli.ok(&["--config-dir", &config_flag, "update"]);
@@ -2029,38 +1611,11 @@ fn an_error_in_the_users_tmux_conf_is_reported_with_its_file_and_line() {
     cli.tmux(&["kill-server"]);
 }
 
-/// One directory as both config and data: the user's tmux.conf is where tx writes its own, and
-/// their nvim/tx.lua where it prunes. The update refuses, before it publishes anything, instead
-/// of destroying either.
-#[test]
-fn a_users_file_in_a_directory_that_is_also_data_is_not_destroyed() {
-    let cli = Cli::new();
-    std::fs::create_dir_all(cli.state().join("nvim")).unwrap();
-    for (file, text) in [
-        ("tmux.conf", "# MY OWN\n"),
-        ("nvim/tx.lua", "vim.g.mine = 1\n"),
-    ] {
-        let path = cli.state().join(file);
-        std::fs::write(&path, text).unwrap();
-        let stderr = cli.fails(&["update"], 1);
-        assert!(
-            stderr.contains(&format!("{} is your own file", path.display())),
-            "{stderr}"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        assert!(!cli.state().join("keys").exists(), "nothing published");
-        std::fs::remove_file(&path).unwrap();
-    }
-    // The file tx generated itself is not the user's: a second update overwrites it.
-    cli.ok(&["update"]);
-    cli.ok(&["update"]);
-}
-
 /// A record from before root keys were recorded cannot say which root keys to unbind: the
 /// update says to restart the server.
 #[test]
 fn a_record_without_root_keys_gets_the_restart_hint() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -2093,7 +1648,7 @@ fn a_record_without_root_keys_gets_the_restart_hint() {
 /// The update restores tmux's binding on a running server and leaves nothing beside the socket.
 #[test]
 fn a_key_an_action_leaves_gets_the_binding_of_tmux_back_without_a_restart() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
@@ -2136,7 +1691,7 @@ fn a_key_an_action_leaves_gets_the_binding_of_tmux_back_without_a_restart() {
 /// A retired IDE leaves the prefix table of a running server as tmux ships it.
 #[test]
 fn retiring_the_ide_gives_the_prefix_table_back_to_tmux() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);

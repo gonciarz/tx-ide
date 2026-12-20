@@ -2,12 +2,10 @@
 //! agent nested in its home pane: every plugin key pressed on one screen shows on that screen
 //! only, and what one screen picks or closes leaves the other alone.
 
-mod common_cli;
-
 use std::process::Command;
 use std::time::Duration;
 
-use common_cli::Cli;
+use tx_tests::Cli;
 
 /// The outer tmux session standing in for each terminal, and the home view it attaches to.
 const SCREENS: [(&str, &str); 2] = [("outer", "left"), ("outer2", "right")];
@@ -72,7 +70,7 @@ fn two_screens() -> Cli {
     let attach = |view: &str| {
         format!(
             "env SHELL=/bin/dash {} {} ui attach {view}",
-            env!("CARGO_BIN_EXE_tx"),
+            tx_tests::tx_bin().display(),
             cli.arguments()
         )
     };
@@ -164,7 +162,7 @@ macro_rules! keys {
         $(
             #[test]
             fn $name() {
-                require_tmux!();
+                tx_tests::require_tmux!();
                 on_one_screen_only($key, $shows);
             }
         )*
@@ -198,7 +196,7 @@ keys! {
 /// has no switcher, like an older test build, so detaching should return to the source.
 #[test]
 fn switch_to_a_view_on_another_instance_and_back() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let source = Cli::new();
     let target = Cli::new();
     target.write_yaml(
@@ -233,7 +231,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
     source.in_outer_pane(&format!(
         "env SHELL=/bin/dash PATH={}/shim:$PATH {} {} ui attach original",
         source.dir.path().display(),
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         source.arguments()
     ));
     assert!(source.wait_for(10, || !client_on(&source, "original").is_empty()));
@@ -300,7 +298,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
 /// Attach-to started on both screens at once: each Enter attaches its own screen's pick.
 #[test]
 fn attach_to_on_both_screens_keeps_each_pick() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = two_screens();
     cli.create("pick-left");
     cli.create("pick-right");
@@ -354,12 +352,12 @@ fn resident_popup_closes_on_one_screen(key: &str, resident: &str) {
 
 #[test]
 fn timeline_closes_on_one_screen() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     resident_popup_closes_on_one_screen("T", "tx-timeline");
 }
 
 #[test]
 fn graph_closes_on_one_screen() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     resident_popup_closes_on_one_screen("g", "tx-graph");
 }

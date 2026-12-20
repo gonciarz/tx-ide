@@ -1,16 +1,15 @@
 //! The kill plugin through the binary: `tx kill`, and the plugin switch.
 
-mod common_cli;
-
 use std::process::Command;
 
-use common_cli::{Cli, state_of};
+use tx_tests::{Cli, state_of};
 
 #[test]
 fn kill_unknown_exits_1() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     let output = cli.run(&["kill", "nope"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
@@ -22,18 +21,20 @@ fn kill_unknown_exits_1() {
 
 #[test]
 fn kill_stops_and_reports() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     assert_eq!(cli.ok(&["kill", "a"]), "Killed 'a'\n");
     assert_eq!(state_of(&cli, "a"), "ended");
 }
 
 #[test]
 fn kill_view_home_without_record() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "Views"])
             .status
@@ -50,9 +51,10 @@ fn kill_view_home_without_record() {
 
 #[test]
 fn kill_does_not_touch_plain_tmux_sessions() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "plain"])
             .status
@@ -64,9 +66,10 @@ fn kill_does_not_touch_plain_tmux_sessions() {
 
 #[test]
 fn kill_view_home_reports_a_failed_kill() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "Views"])
             .status
@@ -107,9 +110,10 @@ fn kill_view_home_reports_a_failed_kill() {
 /// The guard: a session core marked `@tx-id` whose record is gone is still never killed here.
 #[test]
 fn kill_refuses_an_agent_session_without_a_record() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
     assert!(
         cli.tmux(&["new-session", "-d", "-s", "ghost", "sleep", "60"])
             .status
@@ -132,7 +136,7 @@ fn kill_refuses_an_agent_session_without_a_record() {
 
 #[test]
 fn kill_is_listed_active() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["kill"]);
     assert!(
         cli.ok(&["plugins"])
             .lines()
@@ -144,7 +148,7 @@ fn kill_is_listed_active() {
 
 #[test]
 fn disabled_kill_hides_the_verb() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["kill"]);
     cli.write_yaml("plugins:\n  kill: { enabled: false }\n");
     cli.fails(&["kill", "x"], 2);
     assert!(

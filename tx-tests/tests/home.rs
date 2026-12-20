@@ -1,11 +1,9 @@
 //! The home plugin through the binary: the floor (`_home-install`, `_home-tui`, `_home-perform`),
 //! prefix+m, hidden items.
 
-mod common_cli;
-
 use std::process::{Command, Output};
 
-use common_cli::Cli;
+use tx_tests::Cli;
 
 fn outer(cli: &Cli, args: &[&str]) -> Output {
     Command::new("tmux")
@@ -100,7 +98,7 @@ fn traced_home(cli: &Cli) -> (Option<i32>, String) {
 #[test]
 fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
     let cli = Cli::new();
-    let bundle = common_cli::shipped().join("home");
+    let bundle = tx_tests::shipped().join("home");
     assert_eq!(
         row(&cli, "home"),
         serde_json::json!({
@@ -117,7 +115,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
         row(&cli, "home-themes"),
         serde_json::json!({
             "id": "home-themes", "status": "active", "detail": null, "origin": "shipped",
-            "directory": common_cli::shipped().join("home-themes"),
+            "directory": tx_tests::shipped().join("home-themes"),
             "description": "Animated themes for the tx-ide home backdrop, chosen by settings.theme.",
             "tier": "ui", "requires": ["home"], "needs": [],
             "verbs": [], "engine": null,
@@ -147,7 +145,7 @@ const PLAIN_HOME: &str = "plugins:\n  assistant: { enabled: false }\n  home-them
 
 #[test]
 fn update_binds_prefix_m_only() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     let bound = cli.tmux_out(&["list-keys", "-T", "prefix", "m"]);
@@ -175,7 +173,7 @@ fn update_binds_prefix_m_only() {
 /// prefix+m from the home floor: the same screen in a popup, which `q` closes.
 #[test]
 fn prefix_m_opens_the_home_popup_and_q_closes_it() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("a");
@@ -360,7 +358,7 @@ fn floor(cli: &Cli) {
 
 #[test]
 fn home_install_turns_a_shell_home_into_the_tui() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     hand_made_home(&cli, "sh");
@@ -409,7 +407,7 @@ fn home_install_turns_a_shell_home_into_the_tui() {
 /// floor by its mark and touches no other pane.
 #[test]
 fn home_install_leaves_a_split_shell_alone() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     hand_made_home(&cli, "sh");
@@ -459,7 +457,7 @@ fn home_install_leaves_a_split_shell_alone() {
 
 #[test]
 fn an_editor_in_the_home_pane_is_left_alone() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     hand_made_home(&cli, "sleep 600");
@@ -473,7 +471,7 @@ fn an_editor_in_the_home_pane_is_left_alone() {
 /// shells treat specially (agent names cannot).
 #[test]
 fn enter_nests_into_the_picked_session_and_detach_returns_to_the_tui() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("a");
@@ -529,7 +527,7 @@ fn enter_nests_into_the_picked_session_and_detach_returns_to_the_tui() {
 /// exited, the TUI is back.
 #[test]
 fn a_picker_enter_then_exit_returns_to_the_tui() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("a");
@@ -566,7 +564,7 @@ fn a_picker_enter_then_exit_returns_to_the_tui() {
 
 #[test]
 fn the_first_open_warms_the_assistant_once_and_the_header_follows() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, "");
     let path = cli.fake_claude_path();
@@ -617,7 +615,7 @@ fn the_first_open_warms_the_assistant_once_and_the_header_follows() {
 /// (the fake claude stays `starting`, which `assistant ask` would wait out for 20 s).
 #[test]
 fn ask_nests_into_the_assistant_at_once() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, "");
     let path = cli.fake_claude_path();
@@ -662,7 +660,7 @@ fn ask_nests_into_the_assistant_at_once() {
 
 #[test]
 fn x_then_y_stops_the_selected_agent() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("b");
@@ -682,9 +680,9 @@ fn x_then_y_stops_the_selected_agent() {
     );
     press(&cli, &["y"]);
     assert!(
-        cli.wait_for(10, || common_cli::state_of(&cli, "b") == "ended"),
+        cli.wait_for(10, || tx_tests::state_of(&cli, "b") == "ended"),
         "{}",
-        common_cli::state_of(&cli, "b")
+        tx_tests::state_of(&cli, "b")
     );
     assert!(
         cli.wait_for(10, || home_shown(&cli)
@@ -698,7 +696,7 @@ fn x_then_y_stops_the_selected_agent() {
 
 #[test]
 fn the_popup_variant_closes_on_q_and_attach_switches_the_client() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("a");
@@ -708,7 +706,7 @@ fn the_popup_variant_closes_on_q_and_attach_switches_the_client() {
     let choice = cli.dir.path().join("choice");
     let tui = format!(
         "{} {} _home-tui '{pane}' --popup --choice '{}'",
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         cli.arguments(),
         choice.display()
     );
@@ -768,7 +766,7 @@ fn the_popup_variant_closes_on_q_and_attach_switches_the_client() {
 /// The first paint's budget is 100 ms on a quiet machine; 500 ms keeps the suite green under load.
 #[test]
 fn the_tui_paints_within_100ms() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     installed_server(&cli, PLAIN_HOME);
     cli.create("a");
@@ -791,7 +789,7 @@ fn the_tui_paints_within_100ms() {
     )]);
     let tui = format!(
         "env PATH='{slow_git}' {} {} _home-tui '{pane}'",
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         cli.arguments()
     );
     // The first paint shows the agent's row; the first-run screen never shows while it exists.

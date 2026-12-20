@@ -22,5 +22,8 @@ tempfile.workspace = true
 libc.workspace = true
 flate2.workspace = true
 
+[dev-dependencies]
+tx-tests.workspace = true
+
 [lints]
 workspace = true

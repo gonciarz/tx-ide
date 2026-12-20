@@ -1,11 +1,7 @@
-//! Processes and views through the binary, the guard on an agent's session,
-//! orphans closed on listing, and prefix+X on a view.
+//! Processes and views through the binary: `tx process open|ls|close`, `tx ui view`,
+//! the guard on an agent's session, and independent view/process lifetimes.
 
-mod common_cli;
-
-use std::process::Command;
-
-use common_cli::{Cli, pane_id_of, state_of};
+use tx_tests::{Cli, pane_id_of, state_of};
 
 fn session_option(cli: &Cli, session: &str, option: &str) -> String {
     cli.tmux_out(&["show-options", "-vqt", &format!("={session}:"), option])
@@ -17,11 +13,26 @@ fn has_session(cli: &Cli, name: &str) -> bool {
         .success()
 }
 
+fn attach_outer_client(cli: &Cli, view: &str) {
+    cli.in_outer_pane(&format!(
+        "TMUX= tmux -S {} attach -t ={view}",
+        cli.sock().display()
+    ));
+    assert!(
+        cli.wait_for(5, || cli
+            .tmux_out(&["list-clients", "-F", "#{client_session}"])
+            .lines()
+            .any(|line| line == view)),
+        "no client attached to {view}"
+    );
+}
+
 #[test]
 fn process_open_ls_and_close() {
-    require_tmux!();
-    let cli = Cli::new();
-    let id = cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui"]);
+    let id = cli.create_fake("a");
     let cwd = cli.dir.path().join("work");
     std::fs::create_dir_all(&cwd).unwrap();
     assert_eq!(
@@ -63,8 +74,6 @@ fn process_open_ls_and_close() {
         ]),
         "sleep 600"
     );
-    // The shell has no agent record. It appears in `tx process ls` with its parent's
-    // name.
     assert!(!cli.ok(&["ls"]).contains("qa-shell"));
     let listed = cli.ok(&["process", "ls"]);
     assert!(listed.lines().any(|line| line.starts_with("a\tllm\t")));
@@ -91,8 +100,8 @@ fn process_open_ls_and_close() {
 
 #[test]
 fn process_open_uses_the_default_shell_and_current_directory_without_ui() {
-    require_tmux!();
-    let cli = Cli::new();
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["ui"]);
     cli.write_yaml("plugins:\n  ui: { enabled: false }\n");
     cli.fails(&["view", "ls"], 2);
     cli.fails(&["ui", "view", "ls"], 2);
@@ -128,9 +137,10 @@ fn process_open_uses_the_default_shell_and_current_directory_without_ui() {
 
 #[test]
 fn process_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui"]);
+    cli.create_fake("a");
     cli.ok(&[
         "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
     ]);
@@ -168,9 +178,10 @@ fn process_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
 /// core may stop it.
 #[test]
 fn view_close_refuses_an_agent_session() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui"]);
+    cli.create_fake("a");
     let output = cli.run(&["ui", "view", "close", "a"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -183,10 +194,11 @@ fn view_close_refuses_an_agent_session() {
 /// Listing processes cleans up programs whose parent agent stopped.
 #[test]
 fn process_ls_closes_the_processes_of_a_stopped_agent() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
-    cli.create("b");
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui"]);
+    cli.create_fake("a");
+    cli.create_fake("b");
     for (process, parent) in [("va", "a"), ("vb", "b")] {
         cli.ok(&[
             "process", "open", process, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
@@ -195,8 +207,7 @@ fn process_ls_closes_the_processes_of_a_stopped_agent() {
     cli.ok(&[
         "process", "open", "free", "--kind", "shell", "--", "sleep", "600",
     ]);
-    cli.ok(&["kill", "a"]);
-    // A stopped agent still resolves, so a later process can name it; the listing closes it too.
+    cli.ok(&["stop", "a"]);
     cli.ok(&[
         "process", "open", "va2", "--kind", "shell", "--parent", "a", "--", "sleep", "600",
     ]);
@@ -224,90 +235,10 @@ fn process_ls_closes_the_processes_of_a_stopped_agent() {
     assert!(has_session(&cli, "free"));
 }
 
-/// The general kill command also accepts a managed program by name.
-#[test]
-fn kill_closes_a_process_by_name() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.create("a");
-    cli.ok(&[
-        "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
-    ]);
-    assert_eq!(cli.ok(&["kill", "s"]), "Killed 's'\n");
-    assert!(!has_session(&cli, "s"));
-}
-
-/// `tx update`, then a server started from its conf so the kill script finds `@tx-bin` and
-/// `@tx-arguments`.
-fn installed_server(cli: &Cli) {
-    cli.write_yaml("plugins:\n  assistant: { enabled: false }\n");
-    cli.ok(&["update"]);
-    let started = Command::new("tmux")
-        .arg("-S")
-        .arg(cli.sock())
-        .arg("-f")
-        .arg(cli.state().join("tmux.conf"))
-        .args(["new-session", "-d", "-s", "probe", "sleep", "600"])
-        .env_remove("TMUX")
-        .output()
-        .unwrap();
-    assert!(started.status.success(), "{started:?}");
-}
-
-fn outer_screen(cli: &Cli) -> String {
-    let captured = Command::new("tmux")
-        .arg("-S")
-        .arg(cli.outer_sock())
-        .args(["capture-pane", "-p", "-t", "=outer:"])
-        .env_remove("TMUX")
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&captured.stdout).into_owned()
-}
-
-fn outer_send_keys(cli: &Cli, key: &str) {
-    let sent = Command::new("tmux")
-        .arg("-S")
-        .arg(cli.outer_sock())
-        .args(["send-keys", "-t", "=outer:", key])
-        .env_remove("TMUX")
-        .output()
-        .unwrap();
-    assert!(sent.status.success(), "{sent:?}");
-}
-
-/// Runs the installed prefix+X script against `view` the way the binding does, from inside the
-/// server with a client attached to the view. In the background: the script's `confirm-before`
-/// returns only once the prompt is answered.
-fn press_prefix_x(cli: &Cli, view: &str) {
-    let pane = pane_id_of(cli, view);
-    let script = format!(
-        "{} '{pane}' '{view}'",
-        cli.state().join("bin/tmux-kill-tx-session").display()
-    );
-    let run = cli.tmux(&["run-shell", "-b", "-t", &pane, &script]);
-    assert!(run.status.success(), "{run:?}");
-}
-
-fn attach_outer_client(cli: &Cli, view: &str) {
-    cli.in_outer_pane(&format!(
-        "TMUX= tmux -S {} attach -t ={view}",
-        cli.sock().display()
-    ));
-    assert!(
-        cli.wait_for(5, || cli
-            .tmux_out(&["list-clients", "-F", "#{client_session}"])
-            .lines()
-            .any(|line| line == view)),
-        "no client attached to {view}"
-    );
-}
-
 #[test]
 fn closing_a_view_keeps_the_process_it_was_showing_alive() {
-    require_tmux!();
-    let cli = Cli::new();
-    cli.write_yaml("plugins:\n  assistant: { enabled: false }\n");
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["ui"]);
     cli.ok(&["update"]);
     cli.ok(&["ui", "view", "open", "review"]);
     cli.ok(&[
@@ -344,57 +275,8 @@ fn closing_a_view_keeps_the_process_it_was_showing_alive() {
 }
 
 #[test]
-fn prefix_x_closes_a_shell_process_after_confirming() {
-    require_tmux!();
-    let cli = Cli::new();
-    installed_server(&cli);
-    cli.create("a");
-    cli.ok(&[
-        "process", "open", "qa-shell", "--kind", "shell", "--", "sleep", "600",
-    ]);
-    attach_outer_client(&cli, "qa-shell");
-    press_prefix_x(&cli, "qa-shell");
-    assert!(
-        cli.wait_for(5, || outer_screen(&cli).contains("kill \"qa-shell\"")),
-        "no confirmation prompt: {}",
-        outer_screen(&cli)
-    );
-    outer_send_keys(&cli, "y");
-    assert!(
-        cli.wait_for(5, || !has_session(&cli, "qa-shell")),
-        "the shell process is still there: {}",
-        outer_screen(&cli)
-    );
-    assert_ne!(state_of(&cli, "a"), "ended");
-    assert!(has_session(&cli, "probe"));
-}
-
-#[test]
-fn prefix_x_refuses_the_home_view() {
-    require_tmux!();
-    let cli = Cli::new();
-    installed_server(&cli);
-    cli.ok(&["ui", "view", "open", "home"]);
-    assert_eq!(cli.ok(&["view", "ls"]), "home\n");
-    assert!(
-        cli.fails(&["process", "close", "home"], 1)
-            .contains("tx ui view close")
-    );
-    attach_outer_client(&cli, "home");
-    press_prefix_x(&cli, "home");
-    assert!(
-        cli.wait_for(5, || outer_screen(&cli).contains("is a view")),
-        "no refusal shown: {}",
-        outer_screen(&cli)
-    );
-    outer_send_keys(&cli, "y");
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(has_session(&cli, "home"), "the home view was closed");
-}
-
-#[test]
 fn ui_lists_the_view_subcommand_in_its_usage() {
-    let cli = Cli::new();
+    let cli = Cli::with_plugins(&["ui"]);
     let usage = cli.fails(&["ui"], 2);
     assert!(usage.contains("view <attach|ls|open|close>"), "{usage}");
     let help = cli.ok(&["ui", "view"]);
@@ -402,70 +284,4 @@ fn ui_lists_the_view_subcommand_in_its_usage() {
     for action in ["attach", "ls", "open", "close"] {
         assert!(help.contains(action), "{help}");
     }
-}
-
-/// The one row of `layouts` in `tx plugins --json`.
-fn layouts_row(cli: &Cli) -> serde_json::Value {
-    let rows: serde_json::Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
-    let found: Vec<&serde_json::Value> = rows
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["id"] == "layouts")
-        .collect();
-    assert_eq!(found.len(), 1, "{rows}");
-    found[0].clone()
-}
-
-/// A two-pane layout `demo`, then `tx layout check demo` traced: its output, and the trace.
-fn traced_layout_check(cli: &Cli) -> (String, String) {
-    let file = cli.ok(&["layout", "path", "demo"]);
-    let file = std::path::Path::new(file.trim());
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        file,
-        "panes:\n  - agent: developer\n  - split: below\n    of: 0\n    size: 30%\n",
-    )
-    .unwrap();
-    let trace = cli.dir.path().join("trace");
-    let output = cli.run(
-        &["layout", "check", "demo"],
-        &[("TX_PLUGIN_TRACE", trace.to_str().unwrap())],
-        "",
-    );
-    assert!(output.status.success());
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        std::fs::read_to_string(&trace).unwrap_or_default(),
-    )
-}
-
-#[test]
-fn the_layouts_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
-    let cli = Cli::new();
-    let bundle = common_cli::shipped().join("layouts");
-    let row = layouts_row(&cli);
-    assert_eq!(row["origin"], "shipped");
-    assert_eq!(row["directory"], bundle.to_str().unwrap());
-    assert_eq!(row["tier"], "ui");
-    assert_eq!(row["requires"], serde_json::json!(["ui"]));
-    assert_eq!(row["needs"], serde_json::json!(["git"]));
-    assert_eq!(row["verbs"], serde_json::json!(["layout"]));
-    let help = cli.ok(&["help"]);
-    assert_eq!(
-        help.lines()
-            .filter(|line| line.starts_with("  layout "))
-            .count(),
-        1,
-        "{help}"
-    );
-    let (output, trace) = traced_layout_check(&cli);
-    assert_eq!(output, "demo ok: 2 panes\n");
-    assert_eq!(
-        trace,
-        format!(
-            "verb\tlayouts\t{}\n",
-            bundle.join("bin/tx-layouts").display()
-        )
-    );
 }

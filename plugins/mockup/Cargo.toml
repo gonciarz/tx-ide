@@ -21,6 +21,7 @@ ratatui = "0.30"
 
 [dev-dependencies]
 tempfile.workspace = true
+tx-tests.workspace = true
 
 [lints]
 workspace = true

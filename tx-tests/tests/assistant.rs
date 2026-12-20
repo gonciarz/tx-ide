@@ -1,12 +1,10 @@
 //! The assistant plugin through the binary: `assistant warm`, and the plugin switch.
 
-mod common_cli;
-
-use common_cli::{Cli, cwd_of, state_of};
+use tx_tests::{Cli, cwd_of, state_of};
 
 #[test]
 fn warm_creates_once_and_reuses() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.fake_claude_path();
@@ -43,7 +41,7 @@ fn warm_creates_once_and_reuses() {
 
 #[test]
 fn warm_respawns_a_vanished_assistant_in_place() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.fake_claude_path();
@@ -79,7 +77,7 @@ fn warm_respawns_a_vanished_assistant_in_place() {
 
 #[test]
 fn two_concurrent_warms_make_one_assistant() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.fake_claude_path();
@@ -113,7 +111,7 @@ fn two_concurrent_warms_make_one_assistant() {
 
 #[test]
 fn a_failed_warm_leaves_its_reason_in_the_plugin_dir() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let path = cli.fake_claude_path();
     let env = [("PATH", path.as_str())];
@@ -138,7 +136,7 @@ fn a_failed_warm_leaves_its_reason_in_the_plugin_dir() {
 
 #[test]
 fn a_failed_ask_leaves_its_reason_like_warm() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let path = cli.fake_claude_path();
     let env = [("PATH", path.as_str())];
@@ -154,7 +152,7 @@ fn a_failed_ask_leaves_its_reason_like_warm() {
 
 #[test]
 fn ensure_home_seeds_claude_trust_on_every_warm() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     let path = cli.fake_claude_path();
@@ -183,7 +181,7 @@ fn ensure_home_seeds_claude_trust_on_every_warm() {
 
 #[test]
 fn warm_without_the_roles_installed_fails() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let cli = Cli::new();
     let path = cli.fake_claude_path();
     let output = cli.run(&["assistant", "warm"], &[("PATH", &path)], "");
@@ -266,7 +264,7 @@ fn the_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
         1,
         "{help}"
     );
-    let program = common_cli::shipped().join("assistant/bin/tx-assistant");
+    let program = tx_tests::shipped().join("assistant/bin/tx-assistant");
     assert_eq!(
         traced_usage(&cli),
         format!("verb\tassistant\t{}\n", program.display()),

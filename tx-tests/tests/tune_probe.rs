@@ -1,10 +1,8 @@
 //! `tx tune probe` through the binaries, against a stand-in `claude`: a script that sends the
 //! stand-in endpoint what Claude Code would, so no engine and no model is needed.
 
-mod common_cli;
-
-use common_cli::{Cli, lists_verb, python3_available, tmux_available};
 use serde_json::{Value, json};
+use tx_tests::{Cli, lists_verb, python3_available, tmux_available};
 
 /// A `claude` that posts one request with its task to `ANTHROPIC_BASE_URL`, a second one with
 /// the tool's result when it is answered with a tool call, and exits. Its system prompt says

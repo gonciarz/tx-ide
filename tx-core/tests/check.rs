@@ -19,31 +19,28 @@ impl Outcome {
     }
 }
 
-/// `tx <args>` in `cli`. Left out of what it printed: the `needs` warnings about the bundles of
-/// the shared root. What a shipped plugin needs on `PATH` depends on the machine, so it cannot
-/// be pinned; a warning about a plugin of the test's own stays.
+/// `tx <args>` in `cli`.
 fn check(cli: &Cli, args: &[&str]) -> Outcome {
     let output = cli.run(args, &[], "");
-    let shipped = format!("{}/", common_cli::shipped().display());
-    let out = String::from_utf8(output.stdout)
-        .unwrap()
-        .split_inclusive('\n')
-        .filter(|line| {
-            !(line.starts_with(&shipped) && line.contains("/plugin.yaml: warning: needs "))
-        })
-        .collect();
     Outcome {
         code: output.status.code().unwrap(),
-        out,
+        out: String::from_utf8(output.stdout).unwrap(),
         err: String::from_utf8(output.stderr).unwrap(),
     }
 }
 
-/// A sandbox whose shipped stamp is this tx's: nothing in it is wrong.
+/// A sandbox whose shipped stamp is this tx's, with `engine-fake` active and configured as the
+/// default engine: nothing in it is wrong.
 fn clean() -> Cli {
-    let cli = Cli::new();
+    let cli = Cli::with_fake_engine();
     write_stamp(&cli, env!("CARGO_PKG_VERSION"));
+    cli.write_yaml("agent:\n  engine: fake\n");
     cli
+}
+
+/// Writes `config.yaml` with `agent.engine: fake` plus `more`.
+fn write_config(cli: &Cli, more: &str) {
+    cli.write_yaml(&format!("agent:\n  engine: fake\n{more}"));
 }
 
 fn write_stamp(cli: &Cli, version: &str) {
@@ -148,22 +145,26 @@ fn a_directory_that_is_not_the_manifests_id_is_reported() {
 
 #[test]
 fn a_second_copy_of_an_id_names_the_first() {
-    let cli = clean();
-    let copy = cli.plugins_dir().join("mockup");
+    let mut cli = clean();
+    let first = cli.dir.path().join("first");
+    common_cli::write_plugin(
+        &first,
+        "alpha",
+        "api: 1\nid: alpha\ndescription: First alpha.\n",
+        &[],
+    );
+    cli.plugin_dirs = vec![first.clone(), cli.plugins_dir()];
+    let copy = cli.plugins_dir().join("alpha");
     std::fs::create_dir_all(&copy).unwrap();
-    std::fs::copy(
-        common_cli::shipped().join("mockup/plugin.yaml"),
-        copy.join("plugin.yaml"),
-    )
-    .unwrap();
+    std::fs::copy(first.join("alpha/plugin.yaml"), copy.join("plugin.yaml")).unwrap();
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 1);
     assert_eq!(
         outcome.out,
         format!(
-            "{}: plugin \"mockup\" is also installed in {}\n",
+            "{}: plugin \"alpha\" is also installed in {}\n",
             copy.display(),
-            common_cli::shipped().join("mockup").display()
+            first.join("alpha").display()
         )
     );
 }
@@ -171,15 +172,20 @@ fn a_second_copy_of_an_id_names_the_first() {
 #[test]
 fn a_verb_that_is_a_built_in_or_another_plugins_is_the_cores_own_wording() {
     let cli = clean();
+    cli.plugin(
+        "alpha",
+        "api: 1\nid: alpha\ndescription: Alpha.\nverbs:\n  - {name: alpha, usage: \"alpha\", bin: prog}\n",
+        &[("prog", "exit 0")],
+    );
     let verbs = "verbs:\n  - {name: create, usage: \"create\", bin: prog}\n  \
-                 - {name: mockup, usage: \"mockup\", bin: prog}\n";
+                 - {name: alpha, usage: \"alpha\", bin: prog}\n";
     let path = plugin_t(&cli, verbs, &[("prog", "exit 0")]);
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 1);
     assert_eq!(
         outcome.out,
         format!(
-            "{0}: verb \"create\" is a built-in\n{0}: verb \"mockup\" is already \"mockup\"'s\n",
+            "{0}: verb \"create\" is a built-in\n{0}: verb \"alpha\" is already \"alpha\"'s\n",
             path.display()
         )
     );
@@ -268,18 +274,19 @@ fn a_required_plugin_that_is_absent_disabled_or_broken_is_reported() {
             path.display()
         )
     );
-    plugin_t(&cli, "requires: [mockup]\n", &[]);
-    cli.write_yaml("plugins:\n  mockup: { enabled: false }\n");
+    cli.plugin("alpha", "api: 1\nid: alpha\ndescription: Alpha.\n", &[]);
+    plugin_t(&cli, "requires: [alpha]\n", &[]);
+    write_config(&cli, "plugins:\n  alpha: { enabled: false }\n");
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 1);
     assert_eq!(
         outcome.out,
         format!(
-            "{}: requires \"mockup\", which is disabled\n",
+            "{}: requires \"alpha\", which is disabled\n",
             path.display()
         )
     );
-    cli.write_yaml("");
+    write_config(&cli, "");
     let broken = cli
         .plugin(
             "broken",
@@ -310,7 +317,7 @@ fn an_engine_that_nothing_provides_is_reported_with_the_active_ones() {
     let config = cli.state().join("config.yaml");
     assert!(
         outcome.out.contains(&format!(
-            "{}: agent.engine \"kodex\" is not an active engine (active: antigravity, claude, codex, cursor)\n",
+            "{}: agent.engine \"kodex\" is not an active engine (active: fake)\n",
             config.display()
         )),
         "{}",
@@ -365,8 +372,13 @@ fn a_program_not_on_the_path_is_a_warning_and_the_run_is_clean() {
 #[test]
 fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
     let cli = clean();
-    // `ui` is installed: its entry names a plugin; `ide` is retired.
-    cli.write_yaml("plugins:\n  pikcer: {}\n  hooks: {}\n  ide: {}\n  ui: { enabled: true }\n");
+    cli.plugin("alpha", "api: 1\nid: alpha\ndescription: Alpha.\n", &[]);
+    cli.plugin("picker", "api: 1\nid: picker\ndescription: Picker.\n", &[]);
+    // `alpha` is installed: its entry names a plugin; `ide` is retired.
+    write_config(
+        &cli,
+        "plugins:\n  pikcer: {}\n  hooks: {}\n  ide: {}\n  alpha: { enabled: true }\n",
+    );
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 0, "{}", outcome.out);
     let config = cli.state().join("config.yaml");
@@ -406,7 +418,8 @@ fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
 fn a_key_that_a_bare_comment_character_emptied_is_a_warning() {
     let cli = clean();
     plugin_t(&cli, "settings: { keys: { open: t, close: c } }\n", &[]);
-    cli.write_yaml(
+    write_config(
+        &cli,
         "plugins:\n  t:\n    settings:\n      keys:\n        open: #\n        close: null\n",
     );
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
@@ -433,7 +446,8 @@ fn a_setting_the_plugins_defaults_do_not_name_is_a_warning() {
     let cli = clean();
     plugin_t(&cli, "settings: { greeting: hello, shout: false }\n", &[]);
     cli.plugin("free", "api: 1\nid: free\ndescription: test\n", &[]);
-    cli.write_yaml(
+    write_config(
+        &cli,
         "plugins:\n  t: { settings: { greting: hi, volume: 3, shout: true } }\n  free: { settings: { anything: 1 } }\n",
     );
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
@@ -499,8 +513,9 @@ fn a_resource_that_replaces_the_cores_is_a_warning() {
 #[test]
 fn named_plugins_are_the_only_ones_checked_and_an_unknown_id_fails() {
     let cli = clean();
+    cli.plugin("alpha", "api: 1\nid: alpha\ndescription: Alpha.\n", &[]);
     plugin_t(&cli, "colour: red\n", &[]);
-    let outcome = check(&cli, &["harness", "check", "--plugins", "mockup"]);
+    let outcome = check(&cli, &["harness", "check", "--plugins", "alpha"]);
     assert_eq!(
         (outcome.code, outcome.out),
         (0, "ok: 1 plugins\n".to_owned())
@@ -517,7 +532,7 @@ fn definitions_alone_say_nothing_about_plugins() {
     plugin_t(&cli, "colour: red\n", &[]);
     for args in [
         &["harness", "check", "developer"][..],
-        &["harness", "check", "--engine", "codex"][..],
+        &["harness", "check", "--engine", "fake"][..],
     ] {
         let outcome = check(&cli, args);
         assert!(
@@ -537,8 +552,8 @@ fn definitions_alone_say_nothing_about_plugins() {
 fn plugins_and_an_engine_do_not_go_together() {
     let cli = clean();
     for args in [
-        &["harness", "check", "--plugins", "--engine", "claude"][..],
-        &["harness", "check", "--engine", "claude", "--plugins"][..],
+        &["harness", "check", "--plugins", "--engine", "fake"][..],
+        &["harness", "check", "--engine", "fake", "--plugins"][..],
     ] {
         let outcome = check(&cli, args);
         assert_eq!(outcome.code, 2, "{args:?}");

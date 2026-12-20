@@ -1,0 +1,16 @@
+[package]
+name = "tx-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Shared CLI/tmux test harness for tx plugins and workspace-level cross-plugin integration suites."
+
+[dependencies]
+tx-core.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

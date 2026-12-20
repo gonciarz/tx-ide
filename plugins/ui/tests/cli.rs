@@ -351,3 +351,163 @@ fn attach_to_a_pane_number_attaches_directly_and_invalid_keys_stay() {
     assert_eq!(border(), "");
     cli.tmux(&["kill-server"]);
 }
+
+/// Issue #266: `_show-session` invoked with a nested client and inner pane (such as a remote proxy
+/// `<agent>@<host>` nested inside `home`) must resolve up to `home`'s hosting pane — never switch
+/// the outer terminal directly away from `home` or paint the picking border on the inner session.
+#[test]
+fn show_session_from_nested_remote_proxy_keeps_home_view_intact() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["ui"]);
+    cli.ok(&["update"]);
+    for args in [
+        &[
+            "new-session",
+            "-d",
+            "-s",
+            "home",
+            "-x",
+            "120",
+            "-y",
+            "40",
+            "sh",
+        ][..],
+        &["set-option", "-t", "=home:", "@tx-view", "1"],
+        &["set-option", "-t", "=home:", "@tx-view-kind", "home"],
+        &["split-window", "-d", "-t", "=home:", "sh"],
+        &["new-session", "-d", "-s", "worker@vps", "sleep", "60"],
+        &["set-option", "-t", "=worker@vps:", "@tx-view", "1"],
+        &["set-option", "-t", "=worker@vps:", "@tx-view-kind", "remote"],
+        &["new-session", "-d", "-s", "target@vps", "sleep", "60"],
+        &["set-option", "-t", "=target@vps:", "@tx-view", "1"],
+        &["set-option", "-t", "=target@vps:", "@tx-view-kind", "remote"],
+    ] {
+        assert!(tmux_with_conf(&cli, args).status.success(), "{args:?}");
+    }
+    assert!(
+        cli.wait_for(5, || cli
+            .tmux_out(&["list-keys", "-T", "tx-attach-to", "Enter"])
+            .contains("_attach-to-pane")),
+        "tx-attach-to never bound"
+    );
+    let panes: Vec<String> = cli
+        .tmux_out(&["list-panes", "-t", "=home:", "-F", "#{pane_id}"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(panes.len(), 2, "{panes:?}");
+    let hosting_pane = &panes[1];
+    let inner_pane = cli.tmux_out(&["list-panes", "-t", "=worker@vps:", "-F", "#{pane_id}"]);
+    let sock = cli.sock().display().to_string();
+    cli.in_outer_pane(&format!("TMUX= tmux -S {sock} attach -t =home"));
+    assert!(
+        cli.wait_for(10, || cli
+            .tmux_out(&["list-clients", "-F", "#{client_session}"])
+            .lines()
+            .any(|session| session == "home")),
+        "outer terminal never attached to home"
+    );
+    let outer_client = cli
+        .tmux_out(&["list-clients", "-t", "=home", "-F", "#{client_name}"])
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    cli.ok(&["_attach-to-pane", &outer_client, "worker@vps", hosting_pane]);
+    assert!(
+        cli.wait_for(10, || !cli
+            .tmux_out(&["list-clients", "-t", "=worker@vps", "-F", "#{client_name}"])
+            .is_empty()),
+        "worker@vps never attached inside home"
+    );
+    let nested_client = cli
+        .tmux_out(&["list-clients", "-t", "=worker@vps", "-F", "#{client_name}"])
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 1. attach-to with nested client + inner pane must highlight `home`, never `worker@vps`.
+    cli.ok(&[
+        "_show-session",
+        &nested_client,
+        "attach-to",
+        "target@vps",
+        &inner_pane,
+    ]);
+    let signal = cli.tmux_out(&["show-option", "-gv", "@tx-picking-style"]);
+    assert_eq!(
+        cli.tmux_out(&[
+            "show-options",
+            "-wv",
+            "-t",
+            "=home:",
+            "pane-active-border-style",
+        ]),
+        signal,
+        "home did not get the picking border"
+    );
+    assert_eq!(
+        cli.tmux_out(&[
+            "show-options",
+            "-wv",
+            "-t",
+            "=worker@vps:",
+            "pane-active-border-style",
+        ]),
+        "",
+        "inner remote proxy should not receive the picking border"
+    );
+    let sent = Command::new("tmux")
+        .arg("-S")
+        .arg(cli.outer_sock())
+        .args(["-f", "/dev/null", "send-keys", "-t", "=outer:", "Escape"])
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{sent:?}");
+    assert!(
+        cli.wait_for(5, || cli.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            &outer_client,
+            "#{client_key_table}",
+        ]) == "root"),
+        "Escape never left tx-attach-to"
+    );
+
+    // 2. focus (unattached target) with nested client + inner pane must nest into `hosting_pane`
+    //    and keep `outer_client` on `home`.
+    cli.ok(&[
+        "_show-session",
+        &nested_client,
+        "focus",
+        "target@vps",
+        &inner_pane,
+    ]);
+    assert!(
+        cli.wait_for(10, || !cli
+            .tmux_out(&["list-clients", "-t", "=target@vps", "-F", "#{client_name}"])
+            .is_empty()),
+        "target@vps never attached into hosting_pane"
+    );
+    assert_eq!(
+        cli.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            &outer_client,
+            "#{client_session}",
+        ]),
+        "home",
+        "outer client was switched away from home"
+    );
+    let hosting_tty = cli.tmux_out(&["display-message", "-p", "-t", hosting_pane, "#{pane_tty}"]);
+    let target_tty = cli.tmux_out(&["list-clients", "-t", "=target@vps", "-F", "#{client_tty}"]);
+    assert_eq!(
+        target_tty, hosting_tty,
+        "target@vps did not land in hosting_pane"
+    );
+    cli.tmux(&["kill-server"]);
+}

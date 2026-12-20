@@ -193,8 +193,8 @@ Tier `core`; its program is `tx-labels` (`plugins/labels/plugin.yaml`). The
 fragment asks `_label-program` once, when the server's configuration loads, and has tmux run that
 program for the border label directly, not through `tx`.
 
-**`kill`**: `kill <name>` stops an agent through core or closes a view by name. prefix+X does the
-same for the active pane after a confirmation, and refuses the `home` base.
+**`kill`**: `kill <name>` stops an agent through core, closes a program or closes a view by name.
+Prefix+X asks for confirmation before stopping the active process and protects views.
 Tier `core`; its program is `tx-kill`.
 
 **`nuke`**: `nuke` starts the IDE again from scratch: every running agent is stopped through
@@ -207,7 +207,7 @@ internal `_nuke-run` in its place. `--dry-run` prints what would be stopped and 
 `install --upgrade` offers it when `tx update` says running agents need a respawn.
 Tier `ui` (it requires `ui`); its program is `tx-nuke`.
 
-**`picker`**: `pick` is the fzf session picker on prefix+t: running agents and views in one list,
+**`picker`**: `pick` is the fzf process picker on prefix+t. It lists running agents and other programs,
 newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
 tag. A pick is shown as a timeline lane is: Enter focuses it (the pane already showing it, else
 nested into the launching view's pane, else the terminal switched to it), a picks a pane to attach
@@ -233,7 +233,7 @@ Tier `ui`; it runs as the program `tx-assistant` (`plugins/assistant/plugin.yaml
 starts the assistant through the Claude engine's program (`engine-claude`).
 
 **`mockup`**: `mockup start --project DIR | show | wait | stop`. An agent writes a JSON screen
-description; a ratatui viewer renders it in a per-agent `mockup-<agent>` view, and `show`
+description; a ratatui viewer renders it in a per-agent `mockup-<agent>` process, and `show`
 switches the operator there and back. Used while brainstorming, through the `tx-mockup` skill.
 Its verbs run as the program `tx-mockup` (`plugins/mockup/plugin.yaml`).
 No key.
@@ -247,23 +247,23 @@ Tier `extra`; it ships as a bundle (`plugins/tutor/plugin.yaml`) and runs as the
 
 **`artifacts`**: `artifact create | modify | ls | show | diff | open | path | archive | close | …`
 keeps durable, versioned deliverables under `<data>/plugins/artifacts/`. A `document` opens in an
-view using `plugins.artifacts.settings.editor`. A `diff` opens in Diffview, rebuilding
+editor process using `plugins.artifacts.settings.editor`. A `diff` opens in Diffview, rebuilding
 a temporary checkout if necessary. Without the nvim runtime or Diffview, or when using
 another editor, it opens the saved patch as text. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
 session's effort group. prefix+a lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
 over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then, as on a timeline
-lane, Enter focuses its view, a picks a pane to attach it into (attach-to, starting on that pane)
+lane, Enter focuses its editor, a picks a pane to attach it into (attach-to, starting on that pane)
 and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
-**`nvim`** supplies the Neovim runtime for editor views and harness previews. It has no
+**`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
 binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it.
 The runtime includes focus and return helpers for the operator’s own diffview.nvim
 installation. Turning off tour leaves these features available. Changes affect new editors.
 
 **`tour`**: `tour create <stops.lua> --title T` registers a code tour as an artifact of kind
-`tour`; `tour open <id>` starts a `tour` view, nvim in the worktree walking the stops as
+`tour`; `tour open <id>` starts a `tour` process, nvim in the worktree walking the stops as
 diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour. No key. Tier
 `extra`. Its verb runs as the program `tx-tour` (`plugins/tour/plugin.yaml`).
 It supplies `tx-tour.lua` and requires artifacts, ui and nvim. `tx harness check --plugins tour`

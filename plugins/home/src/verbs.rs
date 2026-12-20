@@ -63,7 +63,7 @@ impl Verb for HomeVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "home   the tx-ide home: projects, their agents and views, the assistant (prefix+m)"
+        "home   the tx-ide home: projects, their agents and other processes, the assistant (prefix+m)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

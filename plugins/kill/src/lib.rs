@@ -48,7 +48,7 @@ impl Verb for Kill {
     }
 
     fn usage(&self) -> &'static str {
-        "kill <name>   stop a session, or close a view (prefix+X)"
+        "kill <name>   stop a process or close a view (prefix+X only stops processes)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

@@ -528,7 +528,7 @@ fn update_fragment_loads() {
     assert!(bound("prefix", "a").contains("send-prefix"));
     let notes = cli.tmux_out(&["list-keys", "-N", "-T", "prefix"]);
     for note in [
-        "Find an agent or view",
+        "Find an agent or other process",
         "Agents waiting for you",
         "Show the shortcuts",
         "Artifacts of this session",

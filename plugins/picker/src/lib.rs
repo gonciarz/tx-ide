@@ -1,5 +1,5 @@
-//! tx-core plugin `picker`: the fzf session picker (prefix+t). It lists the running agents and
-//! the views but the home base in one flat list, newest activity first, without the roles the
+//! tx-core plugin `picker`: the fzf process picker (prefix+t). It lists the running agents and
+//! other managed programs in one flat list, newest activity first, without the roles the
 //! TAB panel hides. `_list` is its feed (fzf re-runs it to reload), `pick` is the interactive
 //! loop with its vim normal and search modes. Enter attaches the pick where the picker was opened
 //! ([`Ui::open_session`]); the other keys show it as other lists of agents do
@@ -253,7 +253,7 @@ pub fn fzf_args(
 }
 
 /// What the picker lists: reconciled with tmux and with the views whose agent is gone closed,
-/// the running agents and every view but the home base, less the hidden roles.
+/// the running agents and programs, less the hidden roles.
 struct Listing {
     agents: Vec<Agent>,
     views: Vec<View>,
@@ -377,7 +377,7 @@ impl Verb for Pick {
     }
 
     fn usage(&self) -> &'static str {
-        "pick [-f QUERY]   fzf session picker (prefix+t)"
+        "pick [-f QUERY]   fzf process picker (prefix+t)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

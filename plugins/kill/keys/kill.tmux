@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # keys: kill
-# tx key plugin `kill`: confirms, then ends the agent or view in the active pane through
+# tx key plugin `kill`: confirms, then ends the process in the active pane through
 # `tx kill`, so the record stays honest. Run by `run-shell` from the server's tmux.conf, which
 # `tx update` writes; @tx-data names the directory holding bin/tmux-kill-tx-session.
 #

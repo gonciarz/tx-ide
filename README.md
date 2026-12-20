@@ -28,7 +28,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 ### Home, views & saved layouts
 
-- **The home** (`tx ui attach`, `prefix+m`): projects, their agents and views, live; one key
+- **The home** (`tx ui attach`, `prefix+m`): projects, their agents and other processes, live; one key
   starts, enters, unfolds, stops or resumes an agent. Animated backdrops (`home-themes`) cycle
   with `b`.
 - **The assistant** (`prefix+/`): a resident agent (`tx-assistant`) that knows tx, asked one line
@@ -40,7 +40,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
   `prefix+s` to switch views. Save any arrangement as
   YAML (`tx layout save`), or press `w` then `n` in the home and let `layout-author` write one from
   a one-line description.
-- **Unified lists**: the session picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
+- **Unified lists**: the process picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
   and artifacts menu (`prefix+a`) share one set of keys — `Enter` focuses, `a` attaches into a pane
   you pick, `p` opens in a full-screen popup.
 
@@ -236,7 +236,7 @@ See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop
 | `prefix+\|` | split side by side in the current pane’s directory (`ui`) |
 | `prefix+-` | split top and bottom in the current pane’s directory (`ui`) |
 | `prefix+m` | the home in a popup (`home`) |
-| `prefix+t` | the session picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
+| `prefix+t` | the process picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
 | `prefix+n` | new-agent form (`spawn`) |
 | `prefix+f` | fork the agent in the active pane into a new worktree (`chat`) |
 | `prefix+e` | edit the session's name, tags and group (`edit`) |

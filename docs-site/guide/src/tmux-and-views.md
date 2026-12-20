@@ -102,7 +102,7 @@ restart.
 ## Views
 
 A **view** is a distinct tmux session that owns a layout of windows and panes. For
-example, `home-top` and `home-bottom` are two views. A **process session** runs an agent,
+example, `home-top` and `home-bottom` are two views. A **process** runs an agent,
 shell, editor or another program. Showing a process in a view leaves the view's identity
 intact. Use **prefix+s** to switch views and **prefix+t** to pick a process.
 
@@ -119,7 +119,8 @@ tx ui view close review
 
 `attach` also creates a missing view. Without a name it uses the IDE's default view.
 `tx ui attach` remains available. A saved layout opened by `tx layout open` is a view too.
-Attaching to it preserves its panes. Closing a view detaches the processes it was displaying.
+The tutor owns a four-pane layout. Attaching to either preserves its panes.
+Closing a view detaches the processes it was displaying.
 Commands running directly in the view's own panes end with those panes.
 
 ### Processes belong to core
@@ -145,11 +146,12 @@ to that agent. Listing processes cleans up orphaned programs. Programs can also 
 Replace `tx ui view open NAME --kind shell` and its editor or diff equivalents with
 `tx process open NAME --kind KIND`. Use `tx process close NAME` for those programs.
 Scripts that previously read the mixed `tx ui view ls` table should read `tx process ls`
-for programs and `tx ui view ls` for layouts. The latter prints only names.
+for programs and `tx ui view ls` for layouts. The latter prints only names. The older
+`tx ui view ls --attachable` still prints the six-column table for layouts.
 
 The existing tmux options keep older sessions readable. `@tx-id` identifies an agent.
 For other tx sessions, the historical `@tx-view` marker covers both views and processes.
-The `@tx-view-kind` field identifies layouts as `home` or `layout`. Session names and the
+The `@tx-view-kind` field identifies layouts as `home`, `layout` or `tutor`. Session names and the
 program currently running in a pane play no part in this distinction.
 
 ## Nested attaches
@@ -245,7 +247,7 @@ replace `l` for last-window only if you install them.
 | prefix+\| | split side by side, opening a pane on the right | `ui` · `split_right` |
 | prefix+- | split top and bottom, opening a pane below | `ui` · `split_below` |
 | prefix+m | the home screen in a popup | `home` · `open` |
-| prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
+| prefix+t | the process picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
 | prefix+n | new agent: the form, then the agent | `spawn` · `new_agent` |
 | prefix+e | edit the session's name, tags and group | `edit` · `edit` |
 | prefix+X | `tx kill` the process in the pane, after a confirmation | `kill` · `kill` |

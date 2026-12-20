@@ -1,6 +1,6 @@
 api: 1
 id: home
-description: "The tx-ide home (ratatui): projects, agents, views and history; the floor of the home pane and prefix+m."
+description: "The tx-ide home (ratatui): projects, processes and history; the floor of the home pane and prefix+m."
 tier: ui
 requires: [ui]
 needs: [git]
@@ -10,7 +10,7 @@ settings:
 
 verbs:
   - name: home
-    usage: "home   the tx-ide home: projects, their agents and views, the assistant (prefix+m)"
+    usage: "home   the tx-ide home: projects, their agents and other processes, the assistant (prefix+m)"
     bin: tx-home
     args: [home]
   - name: _home-open

@@ -1,6 +1,6 @@
 api: 1
 id: picker
-description: Prefix+t, the fzf session picker.
+description: Prefix+t, the fzf process picker.
 tier: ui
 requires: [ui]
 needs: [fzf]
@@ -14,7 +14,7 @@ verbs:
     bin: tx-picker
     args: [_list]
   - name: pick
-    usage: "pick [-f QUERY]   fzf session picker (prefix+t)"
+    usage: "pick [-f QUERY]   fzf process picker (prefix+t)"
     bin: tx-picker
     args: [pick]
   - name: _picker-key

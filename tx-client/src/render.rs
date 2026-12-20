@@ -155,6 +155,7 @@ pub fn role_of(entry: PickerEntry<'_>) -> &'static str {
             ViewKind::Shell => "shell",
             ViewKind::Remote => "llm",
             ViewKind::Home
+            | ViewKind::Layout
             | ViewKind::Timeline
             | ViewKind::Graph
             | ViewKind::Tutor
@@ -164,8 +165,7 @@ pub fn role_of(entry: PickerEntry<'_>) -> &'static str {
     }
 }
 
-/// Whether the picker lists `entry`: every agent and every view but the home base, which is
-/// where the picker is opened from.
+/// Whether the picker lists `entry`: every process, including agents.
 pub fn listed(entry: PickerEntry<'_>) -> bool {
     !matches!(entry, PickerEntry::View(view) if view.kind.is_attachable())
 }
@@ -563,6 +563,7 @@ mod tests {
         assert_eq!(idle_cell(PickerEntry::Agent(&parent), NOW), "30s");
         let roles = [
             (ViewKind::Home, "other"),
+            (ViewKind::Layout, "other"),
             (ViewKind::Editor, "nvim"),
             (ViewKind::Diff, "nvim"),
             (ViewKind::Tour, "nvim"),
@@ -584,14 +585,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_home_view_is_not_listed() {
+    fn the_session_picker_excludes_views() {
         let parent = agent("a", NOW);
         assert!(listed(PickerEntry::Agent(&parent)));
         for kind in ViewKind::ALL {
             let shown = view("v", kind, None, NOW);
             assert_eq!(
                 listed(PickerEntry::View(&shown)),
-                kind != ViewKind::Home,
+                !matches!(kind, ViewKind::Home | ViewKind::Layout | ViewKind::Tutor),
                 "{kind}"
             );
         }

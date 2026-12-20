@@ -106,7 +106,7 @@ impl Verb for EditSession {
         let target = ui
             .inner_for_pane(pane)
             .or_else(|| ui.display_message("#{session_name}", Some(pane)));
-        let Some(target) = target.filter(|target| !ui.is_view(target)) else {
+        let Some(target) = target.filter(|target| !ui.is_managed_session(target)) else {
             ui.display_status(client, &format!("{label}: {NO_SESSION}"));
             return Ok(1);
         };

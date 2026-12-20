@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # prefix+X: confirm, then `tx kill` the session in the active pane, tmux-native style.
 # Mirrors the stock prefix+x / prefix+& UX (a `confirm-before` status-line prompt). Agents and
-# views end the same way: `tx kill` kills the tmux session, and for an agent marks its record
+# other processes end the same way: `tx kill` kills the tmux session, and for an agent marks its record
 # ended first — never a raw `kill-session` that would leave the store stale (COMMON.md).
 #
 # Target: the session attached INSIDE the pane when it hosts a nested `tmux attach`
 # (the same pane→client join the border label uses), else the outer session itself
-# (a direct foreground attach). The home base is refused.
+# (a direct foreground attach). Views are protected.
 #
 # The prompt shows the store-owned DISPLAY name (a PROCESS is tmux-named by its id);
 # the kill targets the tmux name, which `tx kill` resolves either way.
@@ -27,12 +27,13 @@ inner=$(tmux list-clients -F '#{client_tty} #{client_session}' 2>/dev/null |
 
 target="${inner:-$outer}"
 
-if [[ "$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null)" == home ]]; then
-  tmux display-message ${client:+-c "$client"} "tx: '$target' is the home base, not a tx session — nothing to kill here"
+kind=$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null) || kind=""
+if [[ "$kind" == home || "$kind" == layout || "$kind" == tutor ]]; then
+  tmux display-message ${client:+-c "$client"} "tx: '$target' is a view. Use tx ui view close to close it."
   exit 0
 fi
 
-# Display name from the record (@tx-id → `_pane-info` line 1); the raw tmux name for a view,
+# Display name from the record (@tx-id → `_pane-info` line 1); the raw tmux name for a program,
 # or when `_pane-info` is unavailable (the `labels` plugin is off) or prints nothing.
 name="$target"
 tx_id=$(tmux show-options -vqt "$target" @tx-id 2>/dev/null) || tx_id=""

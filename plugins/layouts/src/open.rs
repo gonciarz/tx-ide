@@ -212,7 +212,7 @@ impl Build<'_> {
             self.ui,
             &ViewRequest {
                 name: &name,
-                kind: ViewKind::Shell,
+                kind: ViewKind::Layout,
                 program: &program,
                 arguments: &arguments,
                 working_directory: directory,

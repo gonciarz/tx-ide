@@ -39,8 +39,10 @@ tx-core            the library every plugin depends on, and the tx and txi binar
   `tx-client`, and a few reuse a sibling's library code: `home` and `timeline` use `tx-chat`'s
   transcript readers, `tour` uses `tx-artifacts`' store. `home-themes` has no program of its own:
   `tx-home` hosts it. `setup` is not built on the SDK: it is the installer's wizard.
-- **`tx-client`** is the code the key plugins share: the socket-bound tmux helper, the views
-  store, the row renderer, the modal editor, the fzf prompt and the colour palette. It is a
+- **`tx process`** belongs to core. `tx_core::host::sessions` shares session storage with the
+  client so both commands recognize the same running programs and layouts.
+- **`tx-client`** is the code the key plugins share: the socket-bound tmux helper, the pane
+  helpers, the row renderer, the modal editor, the fzf prompt and the colour palette. It is a
   library only and, of the workspace, depends on `tx-core` alone. The `ui` plugin, which owns
   `tx ui attach | view` and the updater that writes the IDE's server config on `tx update`, is
   `plugins/ui`, a plugin like the others.

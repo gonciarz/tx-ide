@@ -106,7 +106,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
         serde_json::json!({
             "id": "home", "status": "active", "detail": null, "origin": "shipped",
             "directory": bundle,
-            "description": "The tx-ide home (ratatui): projects, agents, views and history; the floor of the home pane and prefix+m.",
+            "description": "The tx-ide home (ratatui): projects, processes and history; the floor of the home pane and prefix+m.",
             "tier": "ui", "requires": ["ui"], "needs": ["git"],
             "verbs": ["home", "_home-open", "_home-tui", "_home-install", "_home-perform"],
             "engine": null,

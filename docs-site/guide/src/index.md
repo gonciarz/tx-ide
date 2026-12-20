@@ -31,7 +31,7 @@ one front end; every action an operator, a key binding or an agent takes goes th
   and turn the engine's hook events into agent states.
 - `tx-client`, the tmux layer: views. The composed `tmux.conf` and `tx ui attach` are the `ui`
   plugin, `plugins/ui`.
-- A set of plugins for the IDE itself: the home screen, the session picker, the new-agent form,
+- A set of plugins for the IDE itself: the home screen, the process picker, the new-agent form,
   the timeline, artifacts and code tours, the assistant, mockups and a tutor.
 - Two binaries: `tx`, the CLI people type, and `txi`, the internal entry point the engines' hooks
   run.

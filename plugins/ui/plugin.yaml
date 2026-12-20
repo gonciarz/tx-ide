@@ -1,10 +1,10 @@
 api: 1
 id: ui
-description: "The tmux IDE: the server config `tx update` composes, `ui attach` and `ui view`."
+description: "The tmux IDE: the server config `tx update` composes and terminal views."
 tier: ui
 needs: [tmux]
 settings:
-  default_view: home             # the view `tx ui attach` lands on without a name
+  default_view: home             # the view `tx view attach` lands on without a name
   keys:
     # After the prefix (C-a). Set an action to null to release its key.
     send_prefix: C-a             # send the active prefix to the program or nested tmux client
@@ -24,9 +24,13 @@ settings:
 
 verbs:
   - name: ui
-    usage: "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
+    usage: "ui view <attach|ls|open|close> | message <agent> | artifacts <agent>   manage views, messages and artifacts"
     bin: tx-ui
     args: [ui]
+  - name: view
+    usage: "view ls | open NAME | attach [NAME] | close NAME   manage terminal layouts (prefix+s)"
+    bin: tx-ui
+    args: [view]
   - name: _resource
     usage: "_resource NAME   print a plugin resource (internal)"
     bin: tx-ui

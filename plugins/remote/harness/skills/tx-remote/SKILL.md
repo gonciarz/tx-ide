@@ -64,5 +64,5 @@ tx remote stop <host>:<agent>                     # stops the agent on the remot
 tx remote disconnect <host>                       # drops SSH; open local proxies keep scrollback
 ```
 
-Closing a local proxy session (`q` while disconnected or `tx ui view close remote--<host>--<agent>`)
+Closing a local proxy session (`q` while disconnected or `tx process close remote--<host>--<agent>`)
 only closes the local proxy — it never stops the remote agent.

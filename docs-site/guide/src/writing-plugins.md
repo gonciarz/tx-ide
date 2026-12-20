@@ -149,7 +149,7 @@ settings: { editor: nvim }   # its default settings: the user's plugins.<id>.set
 
 verbs:
   - name: kill               # [a-z0-9_-]+; a leading _ marks it internal
-    usage: "kill <name>   stop a session, or close a view (prefix+X)"   # one line, shown by tx help
+    usage: "kill <name>   stop a process or close a view (prefix+X only stops processes)"   # one line, shown by tx help
     bin: tx-kill             # a file name under bin/
     args: [kill]             # optional: words put before the caller's arguments
 

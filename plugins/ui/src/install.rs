@@ -406,7 +406,7 @@ fn fail(io: &mut VerbIo<'_>, message: &str) -> Result<i32, VerbError> {
 fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     let _ = writeln!(
         io.stderr,
-        "usage: tx ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent> …"
+        "usage: tx ui view <attach|ls|open|close> | message <agent> | artifacts <agent> …"
     );
     Ok(2)
 }
@@ -444,6 +444,24 @@ impl Settings {
     }
 }
 
+pub struct ViewVerb {
+    pub default_view: String,
+}
+
+impl Verb for ViewVerb {
+    fn name(&self) -> &'static str {
+        "view"
+    }
+
+    fn usage(&self) -> &'static str {
+        "view ls | open NAME | attach [NAME] | close NAME   manage terminal layouts (prefix+s)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        view_verb::run(core, io, argv, &self.default_view)
+    }
+}
+
 pub struct UiVerb {
     pub settings: Settings,
 }
@@ -454,14 +472,16 @@ impl Verb for UiVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
+        "ui view <attach|ls|open|close> | message <agent> | artifacts <agent>   manage views, messages and artifacts"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         match argv {
             [sub] if sub == "attach" => attach(core, io, &self.settings.default_view),
             [sub, view] if sub == "attach" && !view.starts_with('-') => attach(core, io, view),
-            [sub, rest @ ..] if sub == "view" => view_verb::run(core, io, rest),
+            [sub, rest @ ..] if sub == "view" => {
+                view_verb::run(core, io, rest, &self.settings.default_view)
+            }
             [sub, client] if sub == "_switch-views" => {
                 crate::navigation::switcher::run(core, client)
             }
@@ -804,7 +824,7 @@ fn install(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
 /// pane keeps the home TUI, which starts the assistant itself. Its stderr is passed through; a
 /// failure is reported and never stops the attach. Without the plugin the home is a plain shell:
 /// a floor the plugin left before it was disabled is taken apart.
-fn install_floor(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, view: &str) {
+pub(crate) fn install_floor(core: &TxCore, ui: &Ui, io: &mut VerbIo<'_>, view: &str) {
     let Some(verb) = core.verb(HOME_INSTALL_VERB) else {
         if let Err(error) = remove_floor(ui, view) {
             let _ = writeln!(io.stderr, "tx ui attach: {view}: {error}");
@@ -856,13 +876,14 @@ fn remove_floor(ui: &Ui, view: &str) -> Result<(), UiError> {
 /// Creates the home view `view` on the core's server unless it is already there: a shell in a
 /// window named after it, with the status bar and the pane-border labels on. An agent's session
 /// or another kind of view of that name is refused; a plain session is an older install's home.
-fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
+pub(crate) fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
     validate_name(view)?;
     if ui.has_session(view) {
         if ui.session_option(view, views::CORE_ID_OPTION).is_some()
-            || (ui.is_view(view) && !ui.is_home(view))
+            || (ui.is_managed_session(view)
+                && !ui.view_kind(view).is_some_and(ViewKind::is_attachable))
         {
-            return Err(VerbError::Failed(format!("'{view}' is not a home view")));
+            return Err(VerbError::Failed(format!("'{view}' is not a view")));
         }
         return Ok(());
     }
@@ -903,11 +924,13 @@ fn ensure_home(ui: &Ui, view: &str) -> Result<(), VerbError> {
 /// leaving tmux (`detach-on-destroy on` detaches every other client).
 const TERMINAL_FLAG: &str = "no-detach-on-destroy";
 
-fn attach(core: &TxCore, io: &mut VerbIo<'_>, view: &str) -> Result<i32, VerbError> {
+pub(crate) fn attach(core: &TxCore, io: &mut VerbIo<'_>, view: &str) -> Result<i32, VerbError> {
     let ui = Ui::from_core(core);
     ensure_home(&ui, view)?;
-    // Every attach: a home from an older install, or one whose floor was lost, gets it back.
-    install_floor(core, &ui, io, view);
+    // Saved layouts and the tutor already own their panes. A missing kind is a legacy home.
+    if matches!(ui.view_kind(view), Some(ViewKind::Home) | None) {
+        install_floor(core, &ui, io, view);
+    }
     let env = std::env::var("TMUX").ok();
     match tmux_env_socket(env.as_deref()) {
         Some(socket) if Path::new(socket) == core.socket_path() => {

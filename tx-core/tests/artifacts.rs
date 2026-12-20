@@ -479,7 +479,7 @@ fn artifact_open_starts_a_bound_view() {
     assert_eq!(
         out,
         format!(
-            "Opened artifact {id} in nvim view 'plan-md' ({})\n",
+            "Opened artifact {id} in nvim process 'plan-md' ({})\n",
             current.display()
         )
     );
@@ -504,7 +504,7 @@ fn artifact_open_starts_a_bound_view() {
         ]),
         format!("{editor} {}", current.display())
     );
-    assert!(cli.ok(&["ui", "view", "ls"]).contains("plan-md"));
+    assert!(cli.ok(&["process", "ls"]).contains("plan-md"));
     // A view takes its artifact's group; it has no override of its own.
     cli.ok(&["group", "worker", "effort"]);
     assert_eq!(
@@ -514,7 +514,7 @@ fn artifact_open_starts_a_bound_view() {
     let output = cli.run(&["group", "plan-md", "other"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("'plan-md' is a view"),
+        String::from_utf8_lossy(&output.stderr).contains("'plan-md' is a process"),
         "{output:?}"
     );
     cli.fails(&["group", "nosuch"], 1);
@@ -522,23 +522,36 @@ fn artifact_open_starts_a_bound_view() {
     let out = cli.ok(&["artifact", "open", &id, "--tag", "x,y"]);
     assert_eq!(
         out,
-        format!("Artifact {id} is already open in nvim view 'plan-md'\n")
+        format!("Artifact {id} is already open in nvim process 'plan-md'\n")
     );
-    let views = cli.ok(&["ui", "view", "ls"]);
-    assert_eq!(views.lines().count(), 1, "{views}");
+    let views = cli.ok(&["process", "ls"]);
+    assert_eq!(
+        views
+            .lines()
+            .filter(|row| row.contains("\teditor\t"))
+            .count(),
+        1,
+        "{views}"
+    );
     let log = std::fs::read_to_string(data_dir(&cli).join(".log.jsonl")).unwrap();
     assert_eq!(log.matches("\"artifact-open\"").count(), 1, "{log}");
     // Another artifact with the same title finds the name taken in tmux: the id suffix.
     let other = create(&cli, &worker, "plan.md", "y");
     let out = cli.ok(&["artifact", "open", &other]);
     assert!(
-        out.contains(&format!("nvim view 'plan-md-{}'", &other[..8])),
+        out.contains(&format!("nvim process 'plan-md-{}'", &other[..8])),
         "{out}"
     );
-    assert_eq!(cli.ok(&["ui", "view", "ls"]).lines().count(), 2);
+    assert_eq!(
+        cli.ok(&["process", "ls"])
+            .lines()
+            .filter(|row| row.contains("\teditor\t"))
+            .count(),
+        2
+    );
 }
 
-/// Cold start: with no tmux server running, `ui view ls` lists nothing and `artifact open`
+/// Cold start: with no tmux server running, `process ls` lists nothing and `artifact open`
 /// starts the server (with core's conf) through the view's `new-session`.
 #[test]
 fn artifact_open_starts_the_server_when_none_runs() {
@@ -550,12 +563,12 @@ fn artifact_open_starts_the_server_when_none_runs() {
         !cli.tmux(&["list-sessions"]).status.success(),
         "no server yet"
     );
-    assert_eq!(cli.ok(&["ui", "view", "ls"]), "");
+    assert_eq!(cli.ok(&["process", "ls"]), "");
     let out = cli.ok(&["artifact", "open", &id]);
-    assert!(out.contains("nvim view 'plan-md'"), "{out}");
+    assert!(out.contains("nvim process 'plan-md'"), "{out}");
     assert_eq!(view_option(&cli, "plan-md", "@tx-view-kind"), "editor");
     assert_eq!(view_option(&cli, "plan-md", "@tx-view-bound"), id);
-    assert!(cli.ok(&["ui", "view", "ls"]).contains("plan-md"));
+    assert!(cli.ok(&["process", "ls"]).contains("plan-md"));
 }
 
 // ----- tours: a kind opened by the plugin whose verb is named after it --------------------
@@ -603,12 +616,12 @@ fn open_tour(cli: &Cli, id: &str, path: &str) -> String {
     let (output, trace) = traced(cli, &["artifact", "open", id], &[("PATH", path)]);
     let out = String::from_utf8_lossy(&output.stdout);
     let view = out
-        .strip_prefix(&format!("Opened tour {id} in view '"))
+        .strip_prefix(&format!("Opened tour {id} in process '"))
         .and_then(|rest| rest.split('\'').next())
         .unwrap_or_else(|| panic!("{output:?}"));
     assert_eq!(view_option(cli, view, "@tx-view-kind"), "tour");
     assert_eq!(view_option(cli, view, "@tx-view-bound"), id);
-    assert!(cli.ok(&["ui", "view", "ls"]).contains(view));
+    assert!(cli.ok(&["process", "ls"]).contains(view));
     trace
 }
 
@@ -817,7 +830,7 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
         "{:?}",
         client_sessions(&cli)
     );
-    let views = cli.ok(&["ui", "view", "ls"]);
+    let views = cli.ok(&["process", "ls"]);
     assert_eq!(views.matches("plan-md").count(), 1, "{views}");
 }
 

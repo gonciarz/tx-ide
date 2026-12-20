@@ -339,7 +339,7 @@ impl Home {
             input: None,
             popup: false,
             loose_views: Project {
-                name: "views".into(),
+                name: "processes".into(),
                 path: PathBuf::new(),
             },
             themed: false,
@@ -1137,7 +1137,7 @@ pub(crate) mod tests {
                 "agent docs-site",
                 "project tx-system",
                 "agent tx-assistant",
-                "project views",
+                "project processes",
                 "views scratch",
             ]
         );
@@ -1535,7 +1535,7 @@ pub(crate) mod tests {
                 "agent docs-site",
                 "project tx-system",
                 "agent tx-assistant",
-                "project views",
+                "project processes",
                 "views scratch",
             ],
             "filter `s` still applied (fixer gone), the unfold kept"

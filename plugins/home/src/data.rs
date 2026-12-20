@@ -171,7 +171,7 @@ pub fn context(
         .unwrap_or_default()
         .into_iter()
         .filter(|view| {
-            view.kind != ViewKind::Home
+            !view.kind.is_attachable()
                 && !(view.kind == ViewKind::Remote
                     && view
                         .bound

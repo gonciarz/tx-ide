@@ -14,8 +14,7 @@ use crate::plugin::external::PLUGIN_GIVEN_ENV;
 
 /// The session option that links a tmux session to its record.
 pub const TX_ID_OPTION: &str = "@tx-id";
-/// `1` on every view: a session tx-client owns, never one of an agent. `tmux.conf` and the key
-/// plugins test for it.
+/// Legacy marker shared by views and non-agent processes. The kind distinguishes them.
 pub const VIEW_OPTION: &str = "@tx-view";
 
 #[derive(Debug, thiserror::Error)]
@@ -230,7 +229,7 @@ impl Tmux {
     }
 
     /// A call that must succeed.
-    fn run(&self, args: &[OsString]) -> Result<String, TmuxError> {
+    pub(crate) fn run(&self, args: &[OsString]) -> Result<String, TmuxError> {
         let output = self.output(args)?;
         if !output.status.success() {
             return Err(TmuxError::Failed {

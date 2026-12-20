@@ -494,8 +494,15 @@ impl Verb for Pick {
                 query = returned_query.to_owned();
                 start_in_search = searching || !query.is_empty();
                 focus_target = Some(name.to_owned());
-                match core.resolve(name) {
-                    Ok(agent_id) => {
+                let artifact_target = match core.resolve(name) {
+                    Ok(agent_id) => Some(agent_id.to_string()),
+                    Err(_) if tx_client::remote::split_target(name).is_some() => {
+                        Some(name.to_owned())
+                    }
+                    Err(_) => None,
+                };
+                match artifact_target {
+                    Some(target) => {
                         if !ui.inside() {
                             status_banner = Some(format!(
                                 "{}{BOLD} {}  not inside tmux{RESET}",
@@ -504,7 +511,7 @@ impl Verb for Pick {
                             ));
                             continue;
                         }
-                        match run_artifacts_overlay(core, &ui, agent_id.as_str()) {
+                        match run_artifacts_overlay(core, &ui, &target) {
                             Ok(true) => {
                                 drop(arm_file);
                                 return Ok(0);
@@ -520,7 +527,7 @@ impl Verb for Pick {
                             }
                         }
                     }
-                    Err(_) => {
+                    None => {
                         status_banner = Some(format!(
                             "{}{BOLD} {}  {name} is not an agent{RESET}",
                             active().ansi_fg(Role::Signal),

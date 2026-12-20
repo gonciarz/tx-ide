@@ -1,8 +1,8 @@
 api: 1
 id: home
 description: "The tx-ide home (ratatui): projects, agents, views and history; the floor of the home pane and prefix+m."
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [git]
 settings:
   keys:

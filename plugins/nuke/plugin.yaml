@@ -1,8 +1,8 @@
 api: 1
 id: nuke
 description: "`tx nuke`: the IDE started again from scratch: every agent stopped, every view gone, a new tx-assistant (prefix+Q)."
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [tmux]
 settings:
   keys:

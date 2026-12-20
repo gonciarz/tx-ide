@@ -1,8 +1,8 @@
 api: 1
 id: edit
 description: Prefix+e, edit the name, tags and group of the session in the active pane.
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [fzf]
 settings:
   keys:

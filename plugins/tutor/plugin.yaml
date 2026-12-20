@@ -2,7 +2,7 @@ api: 1
 id: tutor
 description: "The vimtutor-style walkthrough, `tx tutor`."
 tier: extra
-requires: [ide]
+requires: [ui]
 needs: [nvim, git, python3]
 
 verbs:

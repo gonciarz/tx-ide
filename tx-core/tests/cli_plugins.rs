@@ -183,7 +183,7 @@ fn without_a_yaml_every_plugin_is_active() {
     for row in [
         "engine-claude\tactive",
         "engine-codex\tactive",
-        "ide\tactive",
+        "ui\tactive",
         "labels\tactive",
         "kill\tactive",
         "picker\tactive",
@@ -359,11 +359,11 @@ fn help_lists_plugin_verbs() {
 #[test]
 fn disabled_ide_hides_verbs() {
     let cli = Cli::new();
-    cli.write_yaml("plugins:\n  ide: { enabled: false }\n");
+    cli.write_yaml("plugins:\n  ui: { enabled: false }\n");
     cli.fails(&["ui", "attach"], 2);
     let listing = cli.ok(&["plugins"]);
     let rows = rows(&listing);
-    position(&rows, "ide\tdisabled");
+    position(&rows, "ui\tdisabled");
     position(&rows, "kill\tactive");
 }
 

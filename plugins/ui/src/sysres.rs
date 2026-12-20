@@ -24,7 +24,7 @@ fn state_file_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let uid = unsafe { libc::geteuid() };
-    runtime.join(format!("tx-ide-system-resources-{uid}"))
+    runtime.join(format!("tx-ui-system-resources-{uid}"))
 }
 
 fn cpu_percentage_from_ticks(total_ticks: u64, idle_ticks: u64) -> u64 {

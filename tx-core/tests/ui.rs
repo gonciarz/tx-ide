@@ -1,4 +1,4 @@
-//! The ide plugin through the binary: its updater (`tx update`) and `ui attach`.
+//! The ui plugin through the binary: its updater (`tx update`) and `ui attach`.
 
 mod common_cli;
 
@@ -29,21 +29,21 @@ fn exe() -> PathBuf {
     std::fs::canonicalize(env!("CARGO_BIN_EXE_tx")).unwrap()
 }
 
-/// Every default key, as the updater hands them to the fragments: fragment order (`ide` first,
+/// Every default key, as the updater hands them to the fragments: fragment order (`ui` first,
 /// then by name), then each plugin's settings order.
-const DEFAULT_KEYS: &str = "set -g @tx-key-ide-send_prefix 'C-a'\n\
-     set -g @tx-key-ide-split_right '|'\n\
-     set -g @tx-key-ide-split_below '-'\n\
-     set -g @tx-key-ide-views 's'\n\
-     set -g @tx-key-ide-pane_left 'C-h'\n\
-     set -g @tx-key-ide-pane_down 'C-j'\n\
-     set -g @tx-key-ide-pane_up 'C-k'\n\
-     set -g @tx-key-ide-pane_right 'C-l'\n\
-     set -g @tx-key-ide-scroll_up 'C-u'\n\
-     set -g @tx-key-ide-scroll_down 'C-d'\n\
-     set -g @tx-key-ide-window_next 'C-Tab'\n\
-     set -g @tx-key-ide-window_previous 'C-S-Tab'\n\
-     set -g @tx-key-ide-select_pane 'M-'\n\
+const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
+     set -g @tx-key-ui-split_right '|'\n\
+     set -g @tx-key-ui-split_below '-'\n\
+     set -g @tx-key-ui-views 's'\n\
+     set -g @tx-key-ui-pane_left 'C-h'\n\
+     set -g @tx-key-ui-pane_down 'C-j'\n\
+     set -g @tx-key-ui-pane_up 'C-k'\n\
+     set -g @tx-key-ui-pane_right 'C-l'\n\
+     set -g @tx-key-ui-scroll_up 'C-u'\n\
+     set -g @tx-key-ui-scroll_down 'C-d'\n\
+     set -g @tx-key-ui-window_next 'C-Tab'\n\
+     set -g @tx-key-ui-window_previous 'C-S-Tab'\n\
+     set -g @tx-key-ui-select_pane 'M-'\n\
      set -g @tx-key-artifacts-menu 'a'\n\
      set -g @tx-key-assistant-ask '/'\n\
      set -g @tx-key-attention-next 'Space'\n\
@@ -80,7 +80,7 @@ fn expected_conf(cli: &Cli) -> String {
          {DEFAULT_KEYS}\
          source-file \"{state}/conf/tmux.conf\"\n\
          source-file \"{state}/conf/theme.tmux\"\n\
-         run-shell \"/usr/bin/env bash {state}/keys/ide.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/ui.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/artifacts.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/assistant.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/attention.tmux\"\n\
@@ -152,15 +152,15 @@ fn start_server(cli: &Cli) {
     );
 }
 
-/// What `tx update` prints when no update step is pending and only `ide` prints: the ide
+/// What `tx update` prints when no update step is pending and only `ui` prints: the ui
 /// updater's lines, each prefixed with the plugin id.
-fn updated(ide_lines: &[&str]) -> String {
+fn updated(ui_lines: &[&str]) -> String {
     let mut out = format!(
         "update steps are at {}: nothing pending\n",
         tx_core::updates::latest()
     );
-    for line in ide_lines {
-        out.push_str(&format!("ide: {line}\n"));
+    for line in ui_lines {
+        out.push_str(&format!("ui: {line}\n"));
     }
     out
 }
@@ -169,14 +169,14 @@ fn config_disabling(id: &str) -> String {
     format!("plugins:\n  {id}: {{ enabled: false }}\n")
 }
 
-/// The one row of `ide` in `tx plugins --json`.
-fn ide_row(cli: &Cli) -> serde_json::Value {
+/// The one row of `ui` in `tx plugins --json`.
+fn ui_row(cli: &Cli) -> serde_json::Value {
     let rows: serde_json::Value = serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();
     let found: Vec<&serde_json::Value> = rows
         .as_array()
         .unwrap()
         .iter()
-        .filter(|row| row["id"] == "ide")
+        .filter(|row| row["id"] == "ui")
         .collect();
     assert_eq!(found.len(), 1, "{rows}");
     found[0].clone()
@@ -215,14 +215,14 @@ fn traced(cli: &Cli, args: &[&str]) -> (String, String) {
 }
 
 #[test]
-fn the_ide_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program() {
+fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program() {
     let cli = Cli::new();
-    let bundle = common_cli::shipped().join("ide");
-    let program = bundle.join("bin/tx-ide");
-    let row = ide_row(&cli);
+    let bundle = common_cli::shipped().join("ui");
+    let program = bundle.join("bin/tx-ui");
+    let row = ui_row(&cli);
     assert_eq!(row["origin"], "shipped");
     assert_eq!(row["directory"], bundle.to_str().unwrap());
-    assert_eq!(row["tier"], "ide");
+    assert_eq!(row["tier"], "ui");
     assert_eq!(row["requires"], serde_json::json!([]));
     assert_eq!(row["needs"], serde_json::json!(["tmux"]));
     assert_eq!(
@@ -244,10 +244,10 @@ fn the_ide_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_progra
     // A verb is the program, once; so is the updater.
     let (listed, trace) = traced(&cli, &["ui", "view", "ls"]);
     assert_eq!(listed, "");
-    assert_eq!(trace, format!("verb\tide\t{}\n", program.display()));
+    assert_eq!(trace, format!("verb\tui\t{}\n", program.display()));
     let (out, trace) = traced(&cli, &["update"]);
     assert_eq!(out, updated(&[&cli.conf().display().to_string()]));
-    assert_eq!(trace, format!("update\tide\t{}\n", program.display()));
+    assert_eq!(trace, format!("update\tui\t{}\n", program.display()));
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
         expected_conf(&cli),
@@ -274,7 +274,7 @@ fn update_materialises_resources() {
         assert!(is_executable(&path), "{path:?}");
     }
     for id in [
-        "ide",
+        "ui",
         "picker",
         "edit",
         "kill",
@@ -332,7 +332,7 @@ fn update_materialises_resources() {
             "{id}: {installed:?}"
         );
     }
-    assert!(installed.lines().any(|line| line.starts_with("ide\t")));
+    assert!(installed.lines().any(|line| line.starts_with("ui\t")));
     // Every key a plugin's table binds is declared by its fragment, so a reload can unbind it.
     for line in DEFAULT_KEYS.lines() {
         let (option, key) = line
@@ -533,16 +533,16 @@ fn update_fragment_loads() {
     ] {
         assert!(notes.contains(note), "{note}: {notes}");
     }
-    let ide = installed(&cli)
+    let ui = installed(&cli)
         .lines()
-        .find(|line| line.starts_with("ide\t"))
+        .find(|line| line.starts_with("ui\t"))
         .unwrap()
         .to_owned();
     assert!(
-        ide.starts_with(
-            "ide\tkeys=C-a | - s C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
+        ui.starts_with(
+            "ui\tkeys=C-a | - s C-h C-j C-k C-l\troot=C-h C-j C-k C-l C-u C-d C-Tab C-S-Tab M-1 "
         ),
-        "{ide:?}"
+        "{ui:?}"
     );
     cli.tmux(&["kill-server"]);
 }
@@ -569,7 +569,7 @@ fn fragments_do_nothing_outside_an_installed_server() {
             .success()
     );
     for id in [
-        "ide",
+        "ui",
         "labels",
         "kill",
         "picker",
@@ -699,7 +699,7 @@ fn disabling_labels_unsets_border_format_on_reload() {
     assert!(!hook.contains("@tx-view"), "{hook:?}");
     let relabel = cli.tmux_out(&["list-keys", "-T", "prefix", "S"]);
     assert!(!relabel.contains("_relabel"), "{relabel:?}");
-    // The border look stays: it belongs to ide.
+    // The border look stays: it belongs to ui.
     assert_eq!(
         cli.tmux_out(&["show-option", "-gv", "pane-border-lines"]),
         "single"
@@ -735,21 +735,21 @@ fn unbinding_the_labels_key_keeps_the_border_labels() {
 const RESET: &str = "tmux.conf reset to the core default";
 const RESTART_HINT: &str = "restart the server to drop the rest of the IDE's look";
 
-/// Disabling `ide` retires it: its `update` program is told to take the config back.
+/// Disabling `ui` retires it: its `update` program is told to take the config back.
 #[test]
-fn disabling_ide_gives_the_config_back_to_core() {
+fn disabling_ui_gives_the_config_back_to_core() {
     let cli = Cli::new();
     cli.ok(&["update"]);
     assert!(cli.state().join("keys/.installed").is_file());
 
-    cli.write_yaml(&config_disabling("ide"));
+    cli.write_yaml(&config_disabling("ui"));
     let (out, trace) = traced(&cli, &["update"]);
     assert_eq!(out, updated(&[RESET]), "no server runs: nothing to restart");
     assert_eq!(
         trace,
         format!(
-            "update\tide\t{}\n",
-            common_cli::shipped().join("ide/bin/tx-ide").display()
+            "update\tui\t{}\n",
+            common_cli::shipped().join("ui/bin/tx-ui").display()
         ),
         "the retire is the plugin's update program"
     );
@@ -758,9 +758,9 @@ fn disabling_ide_gives_the_config_back_to_core() {
         tx_core::core::DEFAULT_TMUX_CONF
     );
     assert!(!cli.state().join("keys/.installed").exists());
-    // The ide's own resources went with the publish; the other plugins' are still there.
+    // The ui's own resources went with the publish; the other plugins' are still there.
     assert!(!cli.state().join("conf/tmux.conf").exists());
-    assert!(!cli.state().join("keys/ide.tmux").exists());
+    assert!(!cli.state().join("keys/ui.tmux").exists());
     assert!(cli.state().join("keys/kill.tmux").is_file());
 
     // Safe to repeat: nothing is left to take back, and a config edited since stays. (It keeps
@@ -787,14 +787,14 @@ fn disabling_ide_gives_the_config_back_to_core() {
 /// the record lists, whichever plugin's fragment declared it: no config runs the fragments any
 /// more.
 #[test]
-fn disabling_ide_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_them_back() {
+fn disabling_ui_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_them_back() {
     require_tmux!();
     let cli = Cli::new();
     cli.ok(&["update"]);
     start_server(&cli);
     let bound = |key: &str| cli.tmux_out(&["list-keys", "-T", "prefix", key]);
 
-    cli.write_yaml(&config_disabling("ide"));
+    cli.write_yaml(&config_disabling("ui"));
     assert_eq!(cli.ok(&["update"]), updated(&[RESET, RESTART_HINT]));
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
@@ -826,7 +826,7 @@ fn disabling_ide_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_t
         "@tx-data",
         "@tx-arguments",
         "@tx-key-picker-open",
-        "@tx-key-ide-select_pane",
+        "@tx-key-ui-select_pane",
     ] {
         assert_eq!(
             cli.tmux_out(&["show-option", "-gqv", option]),
@@ -899,9 +899,9 @@ fn shipped_tx(cli: &Cli, args: &[&str]) -> Output {
     command.output().unwrap()
 }
 
-/// A shipped `ide` that leaves the selection is retired before its directory is removed.
+/// A shipped `ui` that leaves the selection is retired before its directory is removed.
 #[test]
-fn an_ide_that_left_the_selection_is_retired_before_it_is_removed() {
+fn a_ui_that_left_the_selection_is_retired_before_it_is_removed() {
     let cli = Cli::new();
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let bundles = workspace.join("plugins");
@@ -926,9 +926,9 @@ fn an_ide_that_left_the_selection_is_retired_before_it_is_removed() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
     let out = update();
-    assert!(out.contains("shipped: ide\n"), "{out}");
+    assert!(out.contains("shipped: ui\n"), "{out}");
     let shipped = cli.state().join("shipped");
-    assert!(shipped.join("ide/plugin.yaml").exists());
+    assert!(shipped.join("ui/plugin.yaml").exists());
     assert!(cli.state().join("keys/.installed").is_file());
 
     let others: Vec<String> = std::fs::read_dir(&bundles)
@@ -936,7 +936,7 @@ fn an_ide_that_left_the_selection_is_retired_before_it_is_removed() {
         .map(|entry| entry.unwrap())
         .filter(|entry| entry.path().join("plugin.yaml").is_file())
         .map(|entry| entry.file_name().into_string().unwrap())
-        .filter(|id| id != "ide")
+        .filter(|id| id != "ui")
         .collect();
     std::fs::write(
         shipped.join(".selection"),
@@ -945,13 +945,13 @@ fn an_ide_that_left_the_selection_is_retired_before_it_is_removed() {
     .unwrap();
     let out = update();
     assert!(
-        out.starts_with(&format!("ide: {RESET}\nshipped: ide removed\n")),
+        out.starts_with(&format!("ui: {RESET}\nshipped: ui removed\n")),
         "{out}"
     );
-    assert!(!shipped.join("ide").exists());
-    // No `ide` is left to compose the config again: the core default stays.
+    assert!(!shipped.join("ui").exists());
+    // No `ui` is left to compose the config again: the core default stays.
     assert_eq!(
-        out.lines().filter(|line| line.starts_with("ide: ")).count(),
+        out.lines().filter(|line| line.starts_with("ui: ")).count(),
         1,
         "{out}"
     );
@@ -963,7 +963,7 @@ fn an_ide_that_left_the_selection_is_retired_before_it_is_removed() {
     let listed = shipped_tx(&cli, &["plugins"]);
     let listed = String::from_utf8_lossy(&listed.stdout);
     assert!(
-        !listed.lines().any(|row| row.starts_with("ide\t")),
+        !listed.lines().any(|row| row.starts_with("ui\t")),
         "{listed}"
     );
 }
@@ -1069,7 +1069,7 @@ fn resource_verb_prints_the_published_file_and_fails_on_unknown() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         output.stdout,
-        include_bytes!("../../plugins/ide/conf/tmux.conf")
+        include_bytes!("../../plugins/ui/conf/tmux.conf")
     );
     let output = cli.run(&["_resource", "bin/tmux-nav"], &[], "");
     assert!(output.stdout.starts_with(b"#!/usr/bin/env bash"));
@@ -1116,7 +1116,7 @@ fn update_refuses_unsafe_paths() {
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
-            "tx: update: ide: path contains unsafe characters: {}\ntx: update: ide: exit 1\n",
+            "tx: update: ui: path contains unsafe characters: {}\ntx: update: ui: exit 1\n",
             state.display()
         )
     );
@@ -1172,7 +1172,7 @@ fn ui_attach_lands_in_a_view_home() {
 
 /// The home pane's screen: the floor's TUI, or whatever runs there.
 /// A tmux server keeps the environment of the call that starts it, and every pane inherits it.
-/// `tx ui attach` is that call, and as a bundle it is the program `tx-ide`, which holds
+/// `tx ui attach` is that call, and as a bundle it is the program `tx-ui`, which holds
 /// everything `tx` gave it: the core's coordinates, the roots the harness names for this one
 /// command (`TX_PROFILE_PATH`, `TX_PLUGIN_PATH`), its own `TX_PLUGIN_*`. None of that becomes
 /// the server's: it holds what the caller of `tx` held, and the `TX_BIN` the composed config
@@ -1692,7 +1692,7 @@ fn a_moved_key_is_unbound_and_a_null_key_binds_nothing_on_reload() {
     cli.write_yaml(
         "plugins:\n  picker: { settings: { keys: { open: p } } }\n  \
          kill: { settings: { keys: { kill: null } } }\n  \
-         ide: { settings: { keys: { pane_left: M-h, select_pane: C-M-, \
+         ui: { settings: { keys: { pane_left: M-h, select_pane: C-M-, \
          split_below: null, split_right: v } } }\n",
     );
     let out = cli.ok(&["update"]);
@@ -1736,7 +1736,7 @@ fn a_quote_or_a_backslash_is_a_key_that_binds_and_unbinds() {
          kill: { settings: { keys: { kill: '\"' } } }\n  \
          edit: { settings: { keys: { edit: \\ } } }\n  \
          timeline: { settings: { keys: { open: \"M-'\" } } }\n  \
-         ide: { settings: { keys: { pane_left: \"C-'\", scroll_up: 'C-\\' } } }\n",
+         ui: { settings: { keys: { pane_left: \"C-'\", scroll_up: 'C-\\' } } }\n",
     );
     cli.ok(&["update"]);
     assert!(
@@ -1802,8 +1802,8 @@ fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
             "keys.opne",
         ),
         (
-            "plugins:\n  ide: { settings: { keys: { select_pane: M-1 } } }\n",
-            "ide",
+            "plugins:\n  ui: { settings: { keys: { select_pane: M-1 } } }\n",
+            "ui",
             "keys.select_pane",
         ),
     ] {
@@ -1829,35 +1829,35 @@ fn a_key_setting_tx_cannot_bind_puts_that_plugin_in_error_naming_the_key() {
     }
 }
 
-/// Settings the ide plugin cannot take put it in error, and an update publishes only what the
-/// active plugins list: it would prune the ide's files from under a running server. So the update
+/// Settings the ui plugin cannot take put it in error, and an update publishes only what the
+/// active plugins list: it would prune the ui's files from under a running server. So the update
 /// stops first, naming the plugin, the file and the setting, and what is installed stays.
 #[test]
 fn update_stops_on_refused_settings_and_leaves_what_is_installed() {
     let cli = Cli::new();
     cli.ok(&["update"]);
     let installed_files = [
-        "keys/ide.tmux",
+        "keys/ui.tmux",
         "bin/tmux-nav",
         "conf/tmux.conf",
         "nvim/plugin/tx.lua",
     ];
     let conf = std::fs::read_to_string(cli.conf()).unwrap();
     let record = installed(&cli);
-    cli.write_yaml("plugins:\n  ide: { settings: { keys: { pane_lft: M-h } } }\n");
+    cli.write_yaml("plugins:\n  ui: { settings: { keys: { pane_lft: M-h } } }\n");
     let output = cli.run(&["update"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(&format!(
-            "tx: update: {}: plugins.ide.settings.keys.pane_lft: no such action",
+            "tx: update: {}: plugins.ui.settings.keys.pane_lft: no such action",
             cli.state().join("config.yaml").display()
         )),
         "{stderr}"
     );
     assert!(stderr.contains("run tx update again"), "{stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(!stdout.contains("ide: "), "no updater ran: {stdout}");
+    assert!(!stdout.contains("ui: "), "no updater ran: {stdout}");
     for file in installed_files {
         assert!(cli.state().join(file).is_file(), "{file} is gone");
     }
@@ -1866,10 +1866,10 @@ fn update_stops_on_refused_settings_and_leaves_what_is_installed() {
     // Only the update stops: every other verb runs with the one plugin in error.
     cli.ok(&["ls"]);
     // With the file fixed the update goes through.
-    cli.write_yaml("plugins:\n  ide: { settings: { keys: { pane_left: M-h } } }\n");
+    cli.write_yaml("plugins:\n  ui: { settings: { keys: { pane_left: M-h } } }\n");
     let out = cli.ok(&["update"]);
     assert!(
-        out.contains(&format!("ide: {}", cli.conf().display())),
+        out.contains(&format!("ui: {}", cli.conf().display())),
         "{out}"
     );
 }
@@ -1956,11 +1956,11 @@ fn one_key_for_two_actions_is_refused_naming_both_settings() {
     let stderr = cli.fails(&["update"], 1);
     assert!(stderr.contains("prefix+C-a is set for both"), "{stderr}");
     assert!(
-        stderr.contains("plugins.ide.settings.keys.send_prefix"),
+        stderr.contains("plugins.ui.settings.keys.send_prefix"),
         "{stderr}"
     );
     // The root table and the prefix table are separate: only the same table collides.
-    cli.write_yaml("plugins:\n  ide: { settings: { keys: { scroll_up: C-d } } }\n");
+    cli.write_yaml("plugins:\n  ui: { settings: { keys: { scroll_up: C-d } } }\n");
     let stderr = cli.fails(&["update"], 1);
     assert!(stderr.contains("C-d is set for both"), "{stderr}");
     assert!(!stderr.contains("prefix+C-d"), "{stderr}");
@@ -1973,24 +1973,24 @@ fn a_key_ending_in_a_dash_is_recorded_and_collides_as_one_key() {
     let cli = Cli::new();
     cli.write_yaml(
         "plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n  \
-         ide: { settings: { keys: { scroll_up: C--, split_below: null } } }\n",
+         ui: { settings: { keys: { scroll_up: C--, split_below: null } } }\n",
     );
     cli.ok(&["update"]);
     let installed = installed(&cli);
     assert!(installed.contains("picker\tkeys=-\t"), "{installed:?}");
-    let ide = installed
+    let ui = installed
         .lines()
-        .find(|line| line.starts_with("ide\t"))
+        .find(|line| line.starts_with("ui\t"))
         .unwrap();
     assert!(
-        ide.contains(" C-- ") && !ide.contains("C--1") && ide.contains("M-1 "),
-        "{ide:?}"
+        ui.contains(" C-- ") && !ui.contains("C--1") && ui.contains("M-1 "),
+        "{ui:?}"
     );
     cli.write_yaml("plugins:\n  picker: { settings: { keys: { open: \"-\" } } }\n");
     let stderr = cli.fails(&["update"], 1);
     assert!(stderr.contains("prefix+- is set for both"), "{stderr}");
     assert!(
-        stderr.contains("plugins.ide.settings.keys.split_below"),
+        stderr.contains("plugins.ui.settings.keys.split_below"),
         "{stderr}"
     );
 }
@@ -2143,7 +2143,7 @@ fn retiring_the_ide_gives_the_prefix_table_back_to_tmux() {
         .output()
         .unwrap();
     assert!(stock.status.success());
-    cli.write_yaml(&config_disabling("ide"));
+    cli.write_yaml(&config_disabling("ui"));
     cli.ok(&["update"]);
     assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-b");
     assert_eq!(

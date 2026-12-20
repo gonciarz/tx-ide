@@ -2,7 +2,7 @@ api: 1
 id: tour
 description: Code tours, artifacts of kind `tour` opened as nvim views of their stops.
 tier: extra
-requires: [artifacts, ide, nvim]
+requires: [artifacts, ui, nvim]
 needs: [nvim]
 
 verbs:

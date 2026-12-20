@@ -18,7 +18,7 @@ struct Run {
 }
 
 impl Sandbox {
-    /// Two `core` bundles, two `ide` (one with settings), one `extra` that requires an `ide`
+    /// Two `core` bundles, two `ui` (one with settings), one `extra` that requires a `ui`
     /// one and a plugin that has no bundle.
     fn new() -> Self {
         let sandbox = Self {
@@ -26,10 +26,10 @@ impl Sandbox {
         };
         sandbox.bundle("engine", "tier: core\n");
         sandbox.bundle("labels", "tier: core\n");
-        sandbox.bundle("ide", "tier: ide\n");
+        sandbox.bundle("ui", "tier: ui\n");
         sandbox.bundle(
             "home",
-            "tier: ide\nrequires: [ide]\nsettings: { theme: koi }\n",
+            "tier: ui\nrequires: [ui]\nsettings: { theme: koi }\n",
         );
         sandbox.bundle("themes", "requires: [home, gone]\n");
         sandbox
@@ -125,7 +125,7 @@ fn selected(preset: Option<&str>, plugins: &[&str]) -> Option<Selection> {
     })
 }
 
-const ALL: [&str; 5] = ["engine", "home", "ide", "labels", "themes"];
+const ALL: [&str; 5] = ["engine", "home", "labels", "themes", "ui"];
 
 #[test]
 fn the_probe_exits_0_at_once() {
@@ -165,8 +165,8 @@ fn list_prints_every_preset_shipped_first_and_writes_nothing() {
     assert_eq!(
         run.stdout,
         "headless\tengine labels\n\
-         ide\tengine home ide labels\n\
-         full\tengine home ide labels themes\n\
+         ui\tengine home labels ui\n\
+         full\tengine home labels themes ui\n\
          mine\tlabels themes\n"
     );
     assert_eq!(run.stderr, "");
@@ -179,11 +179,11 @@ fn list_prints_every_preset_shipped_first_and_writes_nothing() {
 #[test]
 fn a_preset_is_recorded_printed_and_writes_no_config() {
     let sandbox = Sandbox::new();
-    let run = sandbox.ok(&["--preset", "ide"]);
-    let ids = ["engine", "home", "ide", "labels"];
+    let run = sandbox.ok(&["--preset", "ui"]);
+    let ids = ["engine", "home", "labels", "ui"];
     assert_eq!(run.stdout, plugin_lines(&ids));
     assert_eq!(run.stderr, "");
-    assert_eq!(sandbox.selection(), selected(Some("ide"), &ids));
+    assert_eq!(sandbox.selection(), selected(Some("ui"), &ids));
     assert!(!sandbox.config_file().exists());
 
     // A file that is there is left exactly as it is.
@@ -203,25 +203,25 @@ fn a_list_of_plugins_brings_what_they_require_and_records_no_preset() {
     let run = sandbox.ok(&["--plugins", "themes,engine"]);
     assert_eq!(
         run.stdout,
-        plugin_lines(&["engine", "home", "ide", "themes"])
+        plugin_lines(&["engine", "home", "themes", "ui"])
     );
     assert_eq!(
         run.stderr,
         format!(
             "tx setup: themes requires home: added\n\
              tx setup: themes requires gone, which has no bundle in {}\n\
-             tx setup: home requires ide: added\n",
+             tx setup: home requires ui: added\n",
             sandbox.bundles().display()
         )
     );
     assert_eq!(
         sandbox.selection(),
-        selected(None, &["engine", "home", "ide", "themes"])
+        selected(None, &["engine", "home", "themes", "ui"])
     );
     // A requirement that was named is not "added".
-    let run = sandbox.ok(&["--plugins", "home,ide"]);
+    let run = sandbox.ok(&["--plugins", "home,ui"]);
     assert_eq!(run.stderr, "");
-    assert_eq!(sandbox.selection(), selected(None, &["home", "ide"]));
+    assert_eq!(sandbox.selection(), selected(None, &["home", "ui"]));
 }
 
 #[test]
@@ -234,10 +234,10 @@ fn an_unknown_preset_or_plugin_fails_and_writes_nothing() {
     );
     assert_eq!(
         sandbox.fails(&["--preset", "nope"], 1),
-        "tx setup: no preset \"nope\" (known: full, headless, ide, mine)\n"
+        "tx setup: no preset \"nope\" (known: full, headless, mine, ui)\n"
     );
     assert_eq!(sandbox.fails(&["--preset", "mine"], 1), no_plugin);
-    assert_eq!(sandbox.fails(&["--plugins", "ide,nope"], 1), no_plugin);
+    assert_eq!(sandbox.fails(&["--plugins", "ui,nope"], 1), no_plugin);
     assert_eq!(sandbox.fails(&["--list"], 1), no_plugin);
     assert!(!sandbox.path("data").exists());
     assert!(!sandbox.config_file().exists());
@@ -280,8 +280,8 @@ fn a_full_file_that_does_not_read_never_becomes_the_shipped_full() {
     assert_eq!(
         run.stdout,
         "headless\tengine labels\n\
-         ide\tengine home ide labels\n\
-         full\tengine home ide labels themes\n"
+         ui\tengine home labels ui\n\
+         full\tengine home labels themes ui\n"
     );
     assert!(run.stderr.starts_with(&named), "{}", run.stderr);
     assert!(run.stderr.ends_with(": skipped\n"), "{}", run.stderr);
@@ -410,7 +410,7 @@ fn an_upgrade_resolves_the_recorded_preset_again_and_writes_no_config() {
     sandbox.record(Some("full"), &["engine"]);
     sandbox.bundle("extra1", "");
     let run = sandbox.ok(&["--upgrade"]);
-    let ids = ["engine", "extra1", "home", "ide", "labels", "themes"];
+    let ids = ["engine", "extra1", "home", "labels", "themes", "ui"];
     assert_eq!(run.stdout, plugin_lines(&ids));
     assert_eq!(sandbox.selection(), selected(Some("full"), &ids));
     assert!(!sandbox.config_file().exists());
@@ -457,4 +457,30 @@ fn an_upgrade_keeps_the_plugins_of_a_preset_that_no_longer_exists() {
         )
     );
     assert_eq!(sandbox.selection(), selected(None, &["labels", "themes"]));
+}
+
+#[test]
+fn an_upgrade_migrates_renamed_ide_preset_and_plugin_id_to_ui() {
+    let sandbox = Sandbox::new();
+    sandbox.record(Some("ide"), &["engine", "ide", "labels"]);
+    let run = sandbox.ok(&["--upgrade"]);
+    let ids = ["engine", "home", "labels", "ui"];
+    assert_eq!(run.stdout, plugin_lines(&ids));
+    assert_eq!(run.stderr, "tx setup: preset \"ide\" was renamed to \"ui\"\n");
+    assert_eq!(sandbox.selection(), selected(Some("ui"), &ids));
+
+    // A custom plugin list containing `ide` maps it to `ui` rather than dropping it.
+    sandbox.record(None, &["home", "ide"]);
+    let run = sandbox.ok(&["--upgrade"]);
+    assert_eq!(run.stdout, plugin_lines(&["home", "ui"]));
+    assert_eq!(run.stderr, "tx setup: ide was renamed to ui\n");
+    assert_eq!(sandbox.selection(), selected(None, &["home", "ui"]));
+
+    // A user-owned `<config>/presets/ide.yaml` takes precedence over the rename.
+    sandbox.preset("ide", "plugins: [labels]\n");
+    sandbox.record(Some("ide"), &["ide"]);
+    let run = sandbox.ok(&["--upgrade"]);
+    assert_eq!(run.stdout, plugin_lines(&["labels"]));
+    assert_eq!(run.stderr, "");
+    assert_eq!(sandbox.selection(), selected(Some("ide"), &["labels"]));
 }

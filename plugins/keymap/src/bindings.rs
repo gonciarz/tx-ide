@@ -163,12 +163,12 @@ mod tests {
     #[test]
     fn installed_keys_map_each_key_to_its_plugin() {
         let owners = installed_keys(
-            "ide\tkeys=C-h c-j\troot=C-k\tunset=\tunhook=\nedit\tkeys=e\tunset=\tunhook=\n",
+            "ui\tkeys=C-h c-j\troot=C-k\tunset=\tunhook=\nedit\tkeys=e\tunset=\tunhook=\n",
         );
         let owner = |key| owners.get(&keys::canonical(key)).map(String::as_str);
         assert_eq!(
             owner("C-j"),
-            Some("ide"),
+            Some("ui"),
             "another spelling of the same key"
         );
         assert_eq!(owner("e"), Some("edit"));

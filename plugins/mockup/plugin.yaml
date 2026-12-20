@@ -2,7 +2,7 @@ api: 1
 id: mockup
 description: Ratatui mockups for brainstorming, shown in a per-agent view.
 tier: extra
-requires: [ide]
+requires: [ui]
 
 verbs:
   - name: mockup

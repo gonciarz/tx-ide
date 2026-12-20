@@ -2038,20 +2038,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tx-ide"
-version = "0.3.1"
-dependencies = [
- "libc",
- "ratatui",
- "serde",
- "serde_json",
- "tempfile",
- "tx-client",
- "tx-core",
- "wait-timeout",
-]
-
-[[package]]
 name = "tx-keymap"
 version = "0.3.1"
 dependencies = [
@@ -2218,6 +2204,20 @@ dependencies = [
  "toml",
  "tx-client",
  "tx-core",
+]
+
+[[package]]
+name = "tx-ui"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tx-client",
+ "tx-core",
+ "wait-timeout",
 ]
 
 [[package]]

@@ -61,7 +61,7 @@ fn tmux(socket: &str, arguments: &[&str]) -> Option<String> {
 }
 
 const TX_FILTER: &str = "#{&&:#{@tx-bin},#{&&:#{@tx-data},#{@tx-arguments}}}";
-const FORMAT: &str = "#{pid}\t#{@tx-key-ide-views}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{session_name}";
+const FORMAT: &str = "#{pid}\t#{?@tx-key-ui-views,#{@tx-key-ui-views},#{@tx-key-ide-views}}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{session_name}";
 
 impl Instance {
     pub fn read(socket: &str) -> Option<Self> {

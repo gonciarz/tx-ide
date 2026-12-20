@@ -107,7 +107,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
             "id": "home", "status": "active", "detail": null, "origin": "shipped",
             "directory": bundle,
             "description": "The tx-ide home (ratatui): projects, agents, views and history; the floor of the home pane and prefix+m.",
-            "tier": "ide", "requires": ["ide"], "needs": ["git"],
+            "tier": "ui", "requires": ["ui"], "needs": ["git"],
             "verbs": ["home", "_home-open", "_home-tui", "_home-install", "_home-perform"],
             "engine": null,
         })
@@ -119,7 +119,7 @@ fn the_bundles_are_the_shipped_plugins_and_the_home_is_one_program() {
             "id": "home-themes", "status": "active", "detail": null, "origin": "shipped",
             "directory": common_cli::shipped().join("home-themes"),
             "description": "Animated themes for the tx-ide home backdrop, chosen by settings.theme.",
-            "tier": "ide", "requires": ["home"], "needs": [],
+            "tier": "ui", "requires": ["home"], "needs": [],
             "verbs": [], "engine": null,
         })
     );

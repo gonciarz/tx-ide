@@ -1,4 +1,4 @@
-//! tx-core plugin `ide`: the nested-tmux workspace layer. Its updater (run by `tx update`)
+//! tx-core plugin `ui`: the nested-tmux workspace layer. Its updater (run by `tx update`)
 //! composes the server's config from the key fragments every active plugin publishes; `ui attach`
 //! enters the IDE's server and `ui view` manages its views. It publishes the IDE's own resources:
 //! theme, navigation keys and helper scripts. The tmux and views library is tx-client.
@@ -15,12 +15,12 @@ use std::sync::Arc;
 
 use tx_core::{Plugin, PluginError, Registry};
 
-pub const PLUGIN_ID: &str = "ide";
+pub const PLUGIN_ID: &str = "ui";
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct IdePlugin;
+pub struct UiPlugin;
 
-impl Plugin for IdePlugin {
+impl Plugin for UiPlugin {
     fn id(&self) -> &'static str {
         PLUGIN_ID
     }
@@ -28,7 +28,7 @@ impl Plugin for IdePlugin {
     fn register(&self, r: &mut Registry) -> Result<(), PluginError> {
         let settings = install::Settings::from_value(r.settings())?;
         r.verb(Arc::new(install::UiVerb { settings }));
-        r.updater(Arc::new(install::IdeUpdater));
+        r.updater(Arc::new(install::UiUpdater));
         r.verb(Arc::new(install::ResourceVerb));
         r.verb(Arc::new(install::ThemeApplyVerb));
         navigation::register(r);

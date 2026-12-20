@@ -1,4 +1,4 @@
-//! The `ide` plugin's updater, `ui attach` and `ui view`: compose the core's server config from
+//! The `ui` plugin's updater, `ui attach` and `ui view`: compose the core's server config from
 //! the key fragments `tx update` published (on `tx update`) and give the core's own back when
 //! the plugin is retired, enter the IDE's server, and open, list or close views from a shell.
 
@@ -20,9 +20,9 @@ use tx_core::{PluginError, TxCore, Updater, Verb, VerbError, VerbIo, keys, valid
 
 use crate::{PLUGIN_ID, artifacts_verb, message_verb, popup_verb, view_verb};
 
-/// The view `ui attach` lands on unless `plugins.ide.settings.default_view` names another.
+/// The view `ui attach` lands on unless `plugins.ui.settings.default_view` names another.
 const HOME_SESSION: &str = "home";
-const IDE_FRAGMENT: &str = "ide";
+const UI_FRAGMENT: &str = "ui";
 /// Under the data directory: the key fragments `tx update` published, `<id>.tmux` each.
 const KEYS_DIR: &str = "keys";
 const FRAGMENT_EXTENSION: &str = "tmux";
@@ -411,7 +411,7 @@ fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     Ok(2)
 }
 
-/// `plugins.ide.settings`: `default_view`, the home view `ui attach` lands on without a name.
+/// `plugins.ui.settings`: `default_view`, the home view `ui attach` lands on without a name.
 #[derive(Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -529,7 +529,7 @@ fn io_failed(path: &Path) -> impl FnOnce(io::Error) -> VerbError {
 }
 
 /// The key fragments `tx update` published under `<data>/keys`, as `(id, text)` pairs in the
-/// order the server config runs them: `ide` first, the others by name.
+/// order the server config runs them: `ui` first, the others by name.
 fn published_fragments(data: &Path) -> Result<Vec<(String, String)>, VerbError> {
     let directory = data.join(KEYS_DIR);
     let entries = match std::fs::read_dir(&directory) {
@@ -553,7 +553,7 @@ fn published_fragments(data: &Path) -> Result<Vec<(String, String)>, VerbError> 
         }
     }
     fragments.sort_by(|(one, _), (other, _)| {
-        (one != IDE_FRAGMENT, one).cmp(&(other != IDE_FRAGMENT, other))
+        (one != UI_FRAGMENT, one).cmp(&(other != UI_FRAGMENT, other))
     });
     Ok(fragments)
 }
@@ -620,12 +620,12 @@ impl Verb for ThemeApplyVerb {
     }
 }
 
-/// The `ide` plugin's part of `tx update`: composes the server config from the key fragments
+/// The `ui` plugin's part of `tx update`: composes the server config from the key fragments
 /// `tx update` published, and reloads a running server. Retired, it gives the config back to
 /// core.
-pub struct IdeUpdater;
+pub struct UiUpdater;
 
-impl Updater for IdeUpdater {
+impl Updater for UiUpdater {
     fn update(&self, core: &TxCore, io: &mut VerbIo<'_>) -> Result<Outcome, VerbError> {
         install(core, io)?;
         Ok(Outcome::default())
@@ -958,7 +958,7 @@ mod tests {
                     (key_option("labels", "sessions"), String::new()),
                 ],
                 &[
-                    ("ide", "#!/usr/bin/env bash\n# keys: none\n"),
+                    ("ui", "#!/usr/bin/env bash\n# keys: none\n"),
                     ("kill", "#!/bin/sh\n"),
                     ("labels", "# no interpreter line\n"),
                 ],
@@ -976,7 +976,7 @@ mod tests {
              set -g @tx-key-labels-sessions ''\n\
              source-file \"/s/data/conf/tmux.conf\"\n\
              source-file \"/s/data/conf/theme.tmux\"\n\
-             run-shell \"/usr/bin/env bash /s/data/keys/ide.tmux\"\n\
+             run-shell \"/usr/bin/env bash /s/data/keys/ui.tmux\"\n\
              run-shell \"/bin/sh /s/data/keys/kill.tmux\"\n\
              run-shell \"/s/data/keys/labels.tmux\"\n\
              source-file -q \"/s/config/tmux.conf\"\n"
@@ -1012,17 +1012,17 @@ mod tests {
     }
 
     #[test]
-    fn the_fragments_are_the_published_files_ide_first_then_by_name() {
+    fn the_fragments_are_the_published_files_ui_first_then_by_name() {
         let data = tempfile::tempdir().unwrap();
         assert!(published_fragments(data.path()).unwrap().is_empty());
         let keys = data.path().join(KEYS_DIR);
         std::fs::create_dir_all(&keys).unwrap();
         for (name, text) in [
             ("kill.tmux", "# keys: X\n"),
-            ("ide.tmux", "#!/usr/bin/env bash\n"),
+            ("ui.tmux", "#!/usr/bin/env bash\n"),
             ("artifacts.tmux", "# keys: a\n"),
             // Not fragments: the updater's own record, a file left half written, a stray one.
-            (".installed", "ide\tkeys=\tunset=\tunhook=\n"),
+            (".installed", "ui\tkeys=\tunset=\tunhook=\n"),
             (".kill.tmux.123.tmp", "half\n"),
             ("notes.txt", "x\n"),
         ] {
@@ -1031,7 +1031,7 @@ mod tests {
         assert_eq!(
             published_fragments(data.path()).unwrap(),
             [
-                ("ide".to_owned(), "#!/usr/bin/env bash\n".to_owned()),
+                ("ui".to_owned(), "#!/usr/bin/env bash\n".to_owned()),
                 ("artifacts".to_owned(), "# keys: a\n".to_owned()),
                 ("kill".to_owned(), "# keys: X\n".to_owned()),
             ]
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn installed_file_round_trips() {
         let entries = vec![
-            ("ide".to_owned(), Declared::default()),
+            ("ui".to_owned(), Declared::default()),
             (
                 "labels".to_owned(),
                 Declared {
@@ -1122,7 +1122,7 @@ mod tests {
         let text = render_installed(&entries);
         assert_eq!(
             text,
-            "ide\tkeys=\troot=\tunset=\tunhook=\n\
+            "ui\tkeys=\troot=\tunset=\tunhook=\n\
              labels\tkeys=s\troot=\tunset=pane-border-format\tunhook=after-new-window\n\
              kill\tkeys=X C-x\troot=C-k\tunset=\tunhook=\n"
         );
@@ -1215,7 +1215,7 @@ mod tests {
     /// What the updater's `retire` printed.
     fn retired(core: &TxCore) -> String {
         let mut stdout = Vec::new();
-        IdeUpdater
+        UiUpdater
             .retire(
                 core,
                 &mut VerbIo {
@@ -1235,7 +1235,7 @@ mod tests {
         let installed = core.config().directories.data.join(KEYS_INSTALLED);
         std::fs::write(&conf, "set -g @tx-bin \"/opt/tx\"\n").unwrap();
         std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
-        std::fs::write(&installed, "ide\tkeys=C-h\tunset=\tunhook=\n").unwrap();
+        std::fs::write(&installed, "ui\tkeys=C-h\tunset=\tunhook=\n").unwrap();
         // No server runs: nothing to unbind, and nothing to restart.
         assert_eq!(retired(&core), format!("{RESET}\n"));
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), DEFAULT_TMUX_CONF);
@@ -1259,8 +1259,8 @@ mod tests {
         let data = Path::new("/s/data");
         let published = |name| published_path(data, name);
         assert_eq!(
-            published("keys/ide.tmux"),
-            Some(PathBuf::from("/s/data/keys/ide.tmux"))
+            published("keys/ui.tmux"),
+            Some(PathBuf::from("/s/data/keys/ui.tmux"))
         );
         assert_eq!(
             published("nvim/lua/tx-ask.lua"),

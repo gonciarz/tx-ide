@@ -1,7 +1,7 @@
 api: 1
 id: graph
 description: The agent graph (lineage and messages) in the terminal (ratatui).
-tier: ide
+tier: ui
 settings:
   keys:
     open: g                      # prefix+g: the agent graph in a popup

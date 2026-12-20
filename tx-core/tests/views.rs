@@ -378,8 +378,8 @@ fn the_layouts_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
     let row = layouts_row(&cli);
     assert_eq!(row["origin"], "shipped");
     assert_eq!(row["directory"], bundle.to_str().unwrap());
-    assert_eq!(row["tier"], "ide");
-    assert_eq!(row["requires"], serde_json::json!(["ide"]));
+    assert_eq!(row["tier"], "ui");
+    assert_eq!(row["requires"], serde_json::json!(["ui"]));
     assert_eq!(row["needs"], serde_json::json!(["git"]));
     assert_eq!(row["verbs"], serde_json::json!(["layout"]));
     let help = cli.ok(&["help"]);

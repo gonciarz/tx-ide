@@ -8,7 +8,7 @@ description: Identify an existing tx Neovim process and its RPC socket, or start
 Use `tx process ls` to match the operator's process name, working directory and tags. A
 `<from-user session="…">` message names the process where the question was written. Use the
 attached file and line context to answer it. The operator can queue questions with
-`<leader>aQ` and review and send them with `<leader>aq`.
+`<leader>aQ` (or `q` in the shipped config) and review and send them with `<leader>aq` (or `<M-q>`).
 
 For an operation the operator requested in an existing process, read its recorded socket.
 Replace PROCESS with the exact process name.

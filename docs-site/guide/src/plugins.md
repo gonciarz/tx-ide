@@ -258,7 +258,7 @@ lane, Enter focuses its editor, a picks a pane to attach it into (attach-to, sta
 and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
 **`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
-binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it.
+binary. Use `<leader>aQ` to queue a question and `<leader>aq` to review and send it (the shipped Neovim config also binds `q` and `<M-q>`).
 The runtime includes focus and return helpers for the operator’s own diffview.nvim
 installation. Turning off tour leaves these features available. Changes affect new editors.
 

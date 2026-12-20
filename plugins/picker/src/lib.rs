@@ -360,13 +360,28 @@ impl Verb for List {
     }
 }
 
-/// `None` is a usage error; else the query.
-fn parse_pick(argv: &[String]) -> Option<String> {
-    match argv {
-        [] => Some(String::new()),
-        [flag, query] if flag == "-f" || flag == "--filter" => Some(query.clone()),
-        _ => None,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PickOptions {
+    query: String,
+    client: Option<String>,
+    pane: Option<String>,
+}
+
+/// `None` is a usage error; else the parsed query and optional firing client/pane.
+fn parse_pick(argv: &[String]) -> Option<PickOptions> {
+    let mut options = PickOptions::default();
+    let mut index = 0;
+    while index < argv.len() {
+        let value = argv.get(index + 1)?;
+        match argv[index].as_str() {
+            "-f" | "--filter" => options.query = value.clone(),
+            "--client" => options.client = Some(value.clone()),
+            "--pane" => options.pane = Some(value.clone()),
+            _ => return None,
+        }
+        index += 2;
     }
+    Some(options)
 }
 
 pub struct Pick;
@@ -381,7 +396,7 @@ impl Verb for Pick {
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let Some(query) = parse_pick(argv) else {
+        let Some(options) = parse_pick(argv) else {
             let _ = write!(io.stderr, "{PICK_USAGE}");
             return Ok(2);
         };
@@ -407,10 +422,16 @@ impl Verb for Pick {
         let own = own_command(core)?;
         let tx = tx_command(core);
         let binds = Binds::of(core);
-        let client = ui
-            .display_message("#{client_name}", None)
+        let client = options
+            .client
+            .filter(|value| !value.is_empty())
+            .or_else(|| ui.display_message("#{client_name}", None))
             .unwrap_or_default();
-        let mut query = query;
+        let pane = options
+            .pane
+            .filter(|value| !value.is_empty())
+            .or_else(|| ui.current_pane_id());
+        let mut query = options.query;
         let mut start_in_search = !query.is_empty();
         let mut focus_target: Option<String> = None;
         let mut status_banner: Option<String> = None;
@@ -511,7 +532,7 @@ impl Verb for Pick {
                             ));
                             continue;
                         }
-                        match run_artifacts_overlay(core, &ui, &target) {
+                        match run_artifacts_overlay(core, &client, pane.as_deref(), &target) {
                             Ok(true) => {
                                 drop(arm_file);
                                 return Ok(0);
@@ -560,7 +581,7 @@ impl Verb for Pick {
                 name.to_owned()
             };
             drop(arm_file);
-            return show_pick(&ui, choice, &session_name);
+            return show_pick(&ui, &client, pane.as_deref(), choice, &session_name);
         }
     }
 }
@@ -619,18 +640,20 @@ fn split_choice(output: &str) -> (Choice, &str) {
 
 /// Shows the pick on the terminal this picker runs on, from the pane it was opened in; outside
 /// tmux this terminal attaches it.
-fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
+fn show_pick(
+    ui: &Ui,
+    client: &str,
+    pane: Option<&str>,
+    choice: Choice,
+    name: &str,
+) -> Result<i32, VerbError> {
     if !ui.inside() {
         let _ = std::io::stdout().flush();
         return Err(ui_failed(ui.attach_exec(&format!("={name}"))));
     }
-    let client = ui
-        .display_message("#{client_name}", None)
-        .unwrap_or_default();
-    let pane = ui.current_pane_id();
     let shown = match choice {
-        Choice::Attach => ui.open_session(&client, name, pane.as_deref()),
-        Choice::Show(show) => ui.show_session(&client, show, name, pane.as_deref()),
+        Choice::Attach => ui.open_session(client, name, pane),
+        Choice::Show(show) => ui.show_session(client, show, name, pane),
         Choice::Message { .. } | Choice::Artifacts { .. } => {
             unreachable!("message and artifacts choices are handled in Pick")
         }
@@ -638,7 +661,7 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
     match shown {
         Ok(()) => Ok(0),
         Err(reason) => {
-            ui.display_status(&client, &format!("prefix+t: {name}: {reason}"));
+            ui.display_status(client, &format!("prefix+t: {name}: {reason}"));
             Ok(1)
         }
     }
@@ -647,11 +670,15 @@ fn show_pick(ui: &Ui, choice: Choice, name: &str) -> Result<i32, VerbError> {
 /// Runs `tx ui artifacts --overlay --after-popup` centered over the picker.
 /// Returns `Ok(true)` when the operator picked an entry (closing the picker), `Ok(false)` when
 /// cancelled with Esc/q (returning to the picker), or `Err` with the reason on failure.
-fn run_artifacts_overlay(core: &TxCore, ui: &Ui, agent_id: &str) -> Result<bool, String> {
-    let client = ui
-        .display_message("#{client_name}", None)
-        .ok_or_else(|| "not inside tmux".to_owned())?;
-    let pane = ui.current_pane_id();
+fn run_artifacts_overlay(
+    core: &TxCore,
+    client: &str,
+    pane: Option<&str>,
+    agent_id: &str,
+) -> Result<bool, String> {
+    if client.is_empty() {
+        return Err("not inside tmux".to_owned());
+    }
     let mut command = Command::new(tx_core::sdk::tx_bin());
     command
         .args(core.config().cli_arguments())
@@ -662,12 +689,12 @@ fn run_artifacts_overlay(core: &TxCore, ui: &Ui, agent_id: &str) -> Result<bool,
             "--overlay",
             "--after-popup",
             "--client",
-            &client,
+            client,
         ])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
-    if let Some(pane) = pane.as_deref() {
+    if let Some(pane) = pane {
         command.args(["--pane", pane]);
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;
@@ -942,6 +969,29 @@ mod tests {
         assert_eq!(namew_from(Some("")), 18);
         assert_eq!(namew_from(Some("7a")), 18);
         assert_eq!(namew_from(None), 18);
+    }
+
+    #[test]
+    fn parse_pick_accepts_query_client_and_pane() {
+        let words = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_pick(&words(&[])), Some(PickOptions::default()));
+        assert_eq!(
+            parse_pick(&words(&[
+                "--client",
+                "/dev/ttys1",
+                "--pane",
+                "%4",
+                "-f",
+                "remote",
+            ])),
+            Some(PickOptions {
+                query: "remote".to_owned(),
+                client: Some("/dev/ttys1".to_owned()),
+                pane: Some("%4".to_owned()),
+            })
+        );
+        assert_eq!(parse_pick(&words(&["--client"])), None);
+        assert_eq!(parse_pick(&words(&["--bogus", "x"])), None);
     }
 
     #[test]

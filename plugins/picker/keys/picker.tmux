@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # keys: open
-# tx key plugin `picker`: opens the tx process picker in a popup. `tx pick` finds its client and
-# the pane it was opened from by asking tmux directly (`display-message -p`), so only the popup launcher
-# needs the firing client. Run by `run-shell` from the server's tmux.conf, which `tx update` writes.
+# tx key plugin `picker`: opens the tx process picker in a popup, passing the firing client and
+# pane to `tx pick` so actions land in the terminal/pane that opened prefix+t rather than
+# tmux's most-recently-active client (which can be a nested client or another screen). Run by
+# `run-shell` from the server's tmux.conf, which `tx update` writes.
 # The picker's TAB roles panel runs in this popup's own terminal (fzf hands it over), since a
 # tmux popup cannot open inside another; its normal mode needs no tmux keys of its own.
 #
@@ -29,7 +30,7 @@ CONF=$(mktemp -t tx-picker-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Find an agent or other process" '$KEY' run-shell -b "$TX ui _popup '#{client_name}' 118 30 1 pick pick >/dev/null 2>&1 || true"
+bind -N "Find an agent or other process" '$KEY' run-shell -b "$TX ui _popup '#{client_name}' 118 30 1 pick pick --client '#{client_name}' --pane '#{pane_id}' >/dev/null 2>&1 || true"
 EOF2
 
 tmux source-file "$CONF"

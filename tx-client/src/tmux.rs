@@ -66,6 +66,15 @@ pub struct Location {
     pub pane_index: String,
 }
 
+/// The outer terminal client and view session that a (possibly nested) client ultimately renders
+/// into, plus the pane in that view hosting the nested chain when the starting client was nested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OuterClient {
+    pub client: String,
+    pub session: String,
+    pub hosting_pane: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Ui {
     socket: PathBuf,
@@ -356,7 +365,7 @@ impl Ui {
         ok && output.trim().parse::<u64>().unwrap_or(0) > 0
     }
 
-    fn attachment_join(&self) -> Vec<(String, Location)> {
+    pub(crate) fn attachment_join(&self) -> Vec<(String, Location)> {
         let (_, sections) = self.quiet_batch(&[
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
             &[
@@ -485,15 +494,44 @@ impl Ui {
 
     /// The real-terminal client that ultimately shows `client`, with its session.
     pub fn outer_client(&self, client: &str) -> Option<(String, String)> {
+        self.resolve_outer_client(client)
+            .map(|outer| (outer.client, outer.session))
+    }
+
+    /// The real-terminal client and view session that ultimately show `client`, together with the
+    /// hosting pane inside that view when `client` was nested.
+    pub fn resolve_outer_client(&self, client: &str) -> Option<OuterClient> {
         let (_, sections) = self.quiet_batch(&[
             &[
                 "list-clients",
                 "-F",
                 "#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity}",
             ],
-            &["list-panes", "-a", "-F", "#{pane_tty}\t#{session_name}"],
+            &[
+                "list-panes",
+                "-a",
+                "-F",
+                "#{pane_tty}\t#{session_name}\t#{pane_id}",
+            ],
         ]);
-        walk_to_outer_client(&sections[0], &sections[1], client)
+        walk_to_outer_client_with_pane(&sections[0], &sections[1], client)
+    }
+
+    /// The most recently active client attached to `pane`'s session.
+    pub fn client_for_pane(&self, pane: &str) -> Option<String> {
+        let session = self.display_message("#S", Some(pane))?;
+        let (_, clients) = self.quiet(&[
+            "list-clients",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{client_activity}\t#{client_name}",
+        ]);
+        clients
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .max_by_key(|(activity, _)| activity.trim().parse::<i64>().unwrap_or(0))
+            .map(|(_, client)| client.to_owned())
     }
 
     /// `detach-client` of the client viewing `session` that was active last: the one whose key
@@ -627,13 +665,20 @@ impl Ui {
     }
 
     /// Re-host `pane` on a nested attach of session `name`; what ran there ends. Never an
-    /// agent's own pane (its session carries `@tx-id`): that would end the agent behind core's
-    /// back. The home's floor pane gets the attach alone, so its TUI comes back when the attach
-    /// ends; any other pane falls back to a shell. `Err` is the reason, for the user.
+    /// agent's own pane (its session carries `@tx-id`), never a remote proxy's own pane
+    /// (`ViewKind::Remote`), and never a session nested into itself. The home's floor pane gets
+    /// the attach alone, so its TUI comes back when the attach ends; any other pane falls back to
+    /// a shell. `Err` is the reason, for the user.
     pub fn attach_into(&self, pane: &str, name: &str) -> Result<(), String> {
+        let session = self.display_message("#S", Some(pane)).unwrap_or_default();
         if self.display_message("#{@tx-id}", Some(pane)).is_some() {
-            let session = self.display_message("#S", Some(pane)).unwrap_or_default();
             return Err(format!("{session} is an agent's own pane"));
+        }
+        if !session.is_empty() && self.view_kind(&session) == Some(ViewKind::Remote) {
+            return Err(format!("{session} is a remote agent's own pane"));
+        }
+        if !session.is_empty() && session == name {
+            return Err(format!("cannot attach {name} into its own pane"));
         }
         let target = format!("={name}");
         let command = if self.pane_option(pane, HOME_FLOOR_OPTION).is_some() {
@@ -875,6 +920,17 @@ fn group_attachments(join: Vec<(String, Location)>) -> Vec<(String, Vec<Location
 /// recently active client of that pane's session until the tty belongs to no pane. `None` when
 /// the chain ends without a terminal client (a view nested in itself loops until the cap).
 pub fn walk_to_outer_client(clients: &str, panes: &str, client: &str) -> Option<(String, String)> {
+    walk_to_outer_client_with_pane(clients, panes, client)
+        .map(|outer| (outer.client, outer.session))
+}
+
+/// Like [`walk_to_outer_client`], also returning the hosting pane id in the outer view session
+/// when `panes` includes a third `pane_id` column (`#{pane_tty}\t#{session_name}\t#{pane_id}`).
+pub fn walk_to_outer_client_with_pane(
+    clients: &str,
+    panes: &str,
+    client: &str,
+) -> Option<OuterClient> {
     let clients: Vec<(&str, &str, &str, i64)> = clients
         .lines()
         .filter_map(|line| {
@@ -885,16 +941,32 @@ pub fn walk_to_outer_client(clients: &str, panes: &str, client: &str) -> Option<
             Some((*name, *tty, *session, activity.trim().parse().unwrap_or(0)))
         })
         .collect();
-    let pane_sessions: Vec<(&str, &str)> = panes
+    let pane_rows: Vec<(&str, &str, Option<&str>)> = panes
         .lines()
-        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.as_slice() {
+                [tty, session] => Some((*tty, *session, None)),
+                [tty, session, pane_id] => {
+                    Some((*tty, *session, (!pane_id.is_empty()).then_some(*pane_id)))
+                }
+                _ => None,
+            }
+        })
         .collect();
     let mut current = clients.iter().find(|(name, ..)| *name == client)?;
+    let mut hosting_pane: Option<&str> = None;
     for _ in 0..16 {
-        let Some((_, hosting_session)) = pane_sessions.iter().find(|(tty, _)| *tty == current.1)
+        let Some((_, hosting_session, pane_id)) =
+            pane_rows.iter().find(|(tty, ..)| *tty == current.1)
         else {
-            return Some((current.0.to_owned(), current.2.to_owned()));
+            return Some(OuterClient {
+                client: current.0.to_owned(),
+                session: current.2.to_owned(),
+                hosting_pane: hosting_pane.map(str::to_owned),
+            });
         };
+        hosting_pane = *pane_id;
         current = clients
             .iter()
             .filter(|(.., session, _)| session == hosting_session)
@@ -951,6 +1023,83 @@ mod tests {
             walk_to_outer_client(self_hosted, looped, "/dev/ttys005"),
             None
         );
+    }
+
+    #[test]
+    fn outer_client_with_pane_tracks_outer_hosting_pane() {
+        let clients = "/dev/ttys001\t/dev/ttys001\tViews\t100\n\
+                       /dev/ttys002\t/dev/ttys002\tinner\t200\n\
+                       /dev/ttys003\t/dev/ttys003\tworker@vps\t300\n";
+        let panes = "/dev/ttys002\tViews\t%1\n\
+                     /dev/ttys003\tinner\t%5\n\
+                     /dev/ttys009\tworker@vps\t%9\n";
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys001"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: None,
+            })
+        );
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys002"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: Some("%1".to_owned()),
+            })
+        );
+        assert_eq!(
+            walk_to_outer_client_with_pane(clients, panes, "/dev/ttys003"),
+            Some(OuterClient {
+                client: "/dev/ttys001".to_owned(),
+                session: "Views".to_owned(),
+                hosting_pane: Some("%1".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn attach_into_protects_remote_proxy_and_self_nesting() {
+        let directory = tempfile::Builder::new()
+            .prefix("txai")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let conf = directory.path().join("tmux.conf");
+        std::fs::write(&conf, "").unwrap();
+        let ui = Ui::new(
+            directory.path().join("tmux.sock"),
+            conf,
+            directory.path().join("nvim"),
+            directory.path().join("config/nvim/tx.lua"),
+        );
+        if ui
+            .run(&["new-session", "-d", "-s", "worker@vps", "sleep", "60"])
+            .is_err()
+        {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        ui.set_session_option("worker@vps", VIEW_OPTION, "1")
+            .unwrap();
+        ui.set_session_option("worker@vps", KIND_OPTION, ViewKind::Remote.as_str())
+            .unwrap();
+        ui.run(&["new-session", "-d", "-s", "home", "sleep", "60"])
+            .unwrap();
+        let remote_pane = ui
+            .display_message("#{pane_id}", Some("=worker@vps:"))
+            .unwrap();
+        let home_pane = ui.display_message("#{pane_id}", Some("=home:")).unwrap();
+
+        let remote_error = ui.attach_into(&remote_pane, "home").unwrap_err();
+        let self_error = ui.attach_into(&home_pane, "home").unwrap_err();
+        ui.quiet(&["kill-server"]);
+
+        assert!(
+            remote_error.contains("remote agent's own pane"),
+            "{remote_error}"
+        );
+        assert!(self_error.contains("its own pane"), "{self_error}");
     }
 
     #[test]

@@ -68,7 +68,7 @@ impl CachedRemoteAgent {
         agent
     }
 
-    /// The local tmux proxy session name (`remote--<host>--<agent>`).
+    /// The local tmux proxy session name (`<agent>@<host>`).
     pub fn proxy_session(&self) -> String {
         proxy_session_name(&self.host, &self.agent.name)
     }
@@ -184,9 +184,9 @@ pub fn split_target(token: &str) -> Option<(&str, &str)> {
     parse_target(token).ok()
 }
 
-/// tmux-safe local proxy session name for `<host>:<agent>` (tmux forbids `:` in session names).
+/// tmux-safe local proxy session name for `<host>:<agent>` (`<agent>@<host>`, since tmux forbids `:` in session names).
 pub fn proxy_session_name(host: &str, agent: &str) -> String {
-    format!("remote--{host}--{agent}")
+    format!("{agent}@{host}")
 }
 
 /// Host-scoped [`AgentId`] guaranteed `<= 64` ASCII `[A-Za-z0-9_-]` bytes.
@@ -312,8 +312,7 @@ pub fn remove_host_cache(directory: &Path, host: &str) {
 
 /// Whether the `remote` plugin is active and at least one remote host is enabled in `config.yaml`.
 pub fn available(core: &TxCore) -> bool {
-    core.verb(REMOTE_VERB).is_some()
-        && core.config().remotes.values().any(|host| host.enabled)
+    core.verb(REMOTE_VERB).is_some() && core.config().remotes.values().any(|host| host.enabled)
 }
 
 /// Reads cached remote agents for all currently enabled hosts. Pure local disk reads — never
@@ -363,11 +362,7 @@ pub fn cached_timelines(core: &TxCore) -> Vec<(String, String, serde_json::Value
         let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
             continue;
         };
-        timelines.push((
-            host_name.clone(),
-            host.effective_tag(host_name),
-            payload,
-        ));
+        timelines.push((host_name.clone(), host.effective_tag(host_name), payload));
     }
     timelines
 }
@@ -482,7 +477,7 @@ pub fn fetch_artifact(
 }
 
 /// Ensures the local tmux proxy session for `<host>:<agent>` exists, returning its local tmux
-/// session name (`remote--<host>--<agent>`). Zero subprocesses when the proxy is already open.
+/// session name (`<agent>@<host>`). Zero subprocesses when the proxy is already open.
 pub fn ensure_proxy(core: &TxCore, ui: &Ui, target: &str) -> Result<String, String> {
     let (host, agent) = parse_target(target)?;
     let session = proxy_session_name(host, agent);
@@ -601,13 +596,17 @@ mod tests {
             host: "studio".to_owned(),
             target: "studio:tx-assistant".to_owned(),
             remote_tag: "remote:studio".to_owned(),
-            agent: sample_agent("3f6d79d9-c63a-496f-a722-74bf42b48120", "tx-assistant", &["tx-system"]),
+            agent: sample_agent(
+                "3f6d79d9-c63a-496f-a722-74bf42b48120",
+                "tx-assistant",
+                &["tx-system"],
+            ),
         };
         let display = entry.to_display_agent();
         assert_eq!(display.name, "studio:tx-assistant");
         assert_eq!(display.tags, vec!["remote:studio", "tx-system"]);
         assert_ne!(display.id, entry.agent.id);
-        assert_eq!(entry.proxy_session(), "remote--studio--tx-assistant");
+        assert_eq!(entry.proxy_session(), "tx-assistant@studio");
     }
 
     #[test]

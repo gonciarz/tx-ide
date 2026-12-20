@@ -7,8 +7,8 @@ use std::process::Command;
 
 use common_cli::{Cli, pane_id_of, state_of};
 
-fn view_option(cli: &Cli, view: &str, option: &str) -> String {
-    cli.tmux_out(&["show-options", "-vqt", &format!("={view}:"), option])
+fn session_option(cli: &Cli, session: &str, option: &str) -> String {
+    cli.tmux_out(&["show-options", "-vqt", &format!("={session}:"), option])
 }
 
 fn has_session(cli: &Cli, name: &str) -> bool {
@@ -47,12 +47,12 @@ fn process_open_ls_and_close() {
         ]),
         "qa-shell\n"
     );
-    assert_eq!(view_option(&cli, "qa-shell", "@tx-view"), "1");
-    assert_eq!(view_option(&cli, "qa-shell", "@tx-view-kind"), "shell");
-    assert_eq!(view_option(&cli, "qa-shell", "@tx-view-parent"), id);
-    assert_eq!(view_option(&cli, "qa-shell", "@tx-view-bound"), "b1");
-    assert_eq!(view_option(&cli, "qa-shell", "@tx-view-tags"), "qa,x");
-    assert!(!view_option(&cli, "qa-shell", "@tx-view-created").is_empty());
+    assert_eq!(session_option(&cli, "qa-shell", "@tx-view"), "1");
+    assert_eq!(session_option(&cli, "qa-shell", "@tx-view-kind"), "shell");
+    assert_eq!(session_option(&cli, "qa-shell", "@tx-view-parent"), id);
+    assert_eq!(session_option(&cli, "qa-shell", "@tx-view-bound"), "b1");
+    assert_eq!(session_option(&cli, "qa-shell", "@tx-view-tags"), "qa,x");
+    assert!(!session_option(&cli, "qa-shell", "@tx-view-created").is_empty());
     assert_eq!(
         cli.tmux_out(&[
             "display-message",
@@ -90,9 +90,12 @@ fn process_open_ls_and_close() {
 }
 
 #[test]
-fn process_open_runs_the_default_shell_in_the_current_directory_when_given_no_command() {
+fn process_open_uses_the_default_shell_and_current_directory_without_ui() {
     require_tmux!();
     let cli = Cli::new();
+    cli.write_yaml("plugins:\n  ui: { enabled: false }\n");
+    cli.fails(&["view", "ls"], 2);
+    cli.fails(&["ui", "view", "ls"], 2);
     let cwd = cli.dir.path().join("here");
     std::fs::create_dir_all(&cwd).unwrap();
     let output = cli
@@ -119,6 +122,8 @@ fn process_open_runs_the_default_shell_in_the_current_directory_when_given_no_co
         cwd.canonicalize().unwrap().to_str().unwrap()
     );
     assert_eq!(cli.ok(&["process", "ls"]).split('\t').nth(2), Some(""));
+    cli.ok(&["process", "close", "plain"]);
+    assert!(!has_session(&cli, "plain"));
 }
 
 #[test]
@@ -144,6 +149,10 @@ fn process_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
     let usage = cli.fails(&["process", "open", "t"], 2);
     assert!(usage.contains("tx process —"), "{usage}");
     cli.fails(&["ui", "view", "nope"], 2);
+    cli.fails(&["ui", "process", "ls"], 2);
+    for kind in ["home", "layout", "tutor"] {
+        cli.fails(&["process", "open", "t", "--kind", kind], 2);
+    }
     let parent = cli.run(
         &[
             "process", "open", "t", "--kind", "shell", "--parent", "ghost",
@@ -171,23 +180,23 @@ fn view_close_refuses_an_agent_session() {
     assert!(cli.ok(&["ui", "view", "ls"]).is_empty());
 }
 
-/// A view whose parent was stopped is an orphan; `ls` closes it and says so.
+/// Listing processes cleans up programs whose parent agent stopped.
 #[test]
 fn process_ls_closes_the_processes_of_a_stopped_agent() {
     require_tmux!();
     let cli = Cli::new();
     cli.create("a");
     cli.create("b");
-    for (view, parent) in [("va", "a"), ("vb", "b")] {
+    for (process, parent) in [("va", "a"), ("vb", "b")] {
         cli.ok(&[
-            "process", "open", view, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
+            "process", "open", process, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
         ]);
     }
     cli.ok(&[
         "process", "open", "free", "--kind", "shell", "--", "sleep", "600",
     ]);
     cli.ok(&["kill", "a"]);
-    // A stopped agent still resolves, so a late view can name it; the listing closes it too.
+    // A stopped agent still resolves, so a later process can name it; the listing closes it too.
     cli.ok(&[
         "process", "open", "va2", "--kind", "shell", "--parent", "a", "--", "sleep", "600",
     ]);
@@ -215,9 +224,9 @@ fn process_ls_closes_the_processes_of_a_stopped_agent() {
     assert!(has_session(&cli, "free"));
 }
 
-/// `tx kill <view>` keeps closing a view by name, and refuses anything core owns.
+/// The general kill command also accepts a managed program by name.
 #[test]
-fn kill_closes_a_view_by_name() {
+fn kill_closes_a_process_by_name() {
     require_tmux!();
     let cli = Cli::new();
     cli.create("a");
@@ -295,7 +304,47 @@ fn attach_outer_client(cli: &Cli, view: &str) {
 }
 
 #[test]
-fn prefix_x_closes_a_shell_view_after_confirming() {
+fn closing_a_view_keeps_the_process_it_was_showing_alive() {
+    require_tmux!();
+    let cli = Cli::new();
+    cli.write_yaml("plugins:\n  assistant: { enabled: false }\n");
+    cli.ok(&["update"]);
+    cli.ok(&["ui", "view", "open", "review"]);
+    cli.ok(&[
+        "process", "open", "build", "--kind", "shell", "--", "sleep", "600",
+    ]);
+    let process_pane = pane_id_of(&cli, "build");
+    attach_outer_client(&cli, "review");
+    let client = |name| {
+        cli.tmux_out(&[
+            "list-clients",
+            "-t",
+            &format!("={name}"),
+            "-F",
+            "#{client_name}",
+        ])
+    };
+    cli.ok(&[
+        "_attach-into",
+        &client("review"),
+        "build",
+        &pane_id_of(&cli, "review"),
+    ]);
+    assert!(cli.wait_for(5, || !client("build").is_empty()));
+    assert_eq!(cli.ok(&["ui", "view", "ls"]), "review\n");
+    let processes = cli.ok(&["process", "ls"]);
+    assert_eq!(processes.lines().count(), 1);
+    assert!(processes.starts_with("build\tshell\t"), "{processes}");
+    cli.fails(&["ui", "view", "attach", "build"], 1);
+    cli.fails(&["process", "close", "review"], 1);
+    cli.ok(&["ui", "view", "close", "review"]);
+    assert!(!has_session(&cli, "review"));
+    assert_eq!(cli.ok(&["process", "ls"]), processes);
+    assert_eq!(pane_id_of(&cli, "build"), process_pane);
+}
+
+#[test]
+fn prefix_x_closes_a_shell_process_after_confirming() {
     require_tmux!();
     let cli = Cli::new();
     installed_server(&cli);

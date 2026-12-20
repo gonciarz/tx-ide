@@ -113,8 +113,13 @@ fn not_ours_exits_zero_and_writes_nothing() {
 fn hooks_are_internal_to_txi() {
     let cli = Cli::new();
     let help = cli.ok(&["help"]);
+    let body: String = help
+        .lines()
+        .filter(|line| !line.starts_with("Config file here:"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        !help.contains("hook EVENT") && !help.contains("txi"),
+        !body.contains("hook EVENT") && !body.contains("txi"),
         "{help}"
     );
     let usage = cli.txi(&[], &[], "");

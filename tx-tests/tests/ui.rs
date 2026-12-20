@@ -259,7 +259,7 @@ fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program
     assert_eq!(trace, format!("update\tui\t{}\n", program.display()));
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
-        expected_cli.conf(),
+        expected_conf(&cli),
         "the program names the tx binary, not itself"
     );
 }
@@ -314,7 +314,7 @@ fn update_materialises_resources() {
     }
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
-        expected_cli.conf()
+        expected_conf(&cli)
     );
     let installed = installed(&cli);
     for (id, keys) in [
@@ -704,7 +704,7 @@ fn disabling_ui_gives_the_config_back_to_core() {
     );
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
-        expected_cli.conf()
+        expected_conf(&cli)
     );
     assert!(cli.state().join("keys/.installed").is_file());
 }
@@ -786,7 +786,7 @@ fn disabling_ui_takes_the_keys_out_of_a_running_server_and_enabling_it_brings_th
     );
     assert_eq!(
         std::fs::read_to_string(cli.conf()).unwrap(),
-        expected_cli.conf()
+        expected_conf(&cli)
     );
     assert!(
         cli.wait_for(5, || {
@@ -831,7 +831,7 @@ fn a_ui_that_left_the_selection_is_retired_before_it_is_removed() {
     let cli = Cli::new();
     let workspace = tx_tests::workspace_root();
     let bundles = workspace.join("plugins");
-    let binaries = Path::new(tx_tests::tx_bin()).parent().unwrap();
+    let binaries = tx_tests::binaries_dir();
     let update = || {
         let output = shipped_tx(
             &cli,

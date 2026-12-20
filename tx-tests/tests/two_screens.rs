@@ -196,7 +196,7 @@ keys! {
 /// has no switcher, like an older test build, so detaching should return to the source.
 #[test]
 fn switch_to_a_view_on_another_instance_and_back() {
-    require_tmux!();
+    tx_tests::require_tmux!();
     let source = Cli::new();
     let target = Cli::new();
     target.write_yaml(
@@ -231,7 +231,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
     source.in_outer_pane(&format!(
         "env SHELL=/bin/dash PATH={}/shim:$PATH {} {} ui attach original",
         source.dir.path().display(),
-        env!("CARGO_BIN_EXE_tx"),
+        tx_tests::tx_bin().display(),
         source.arguments()
     ));
     assert!(source.wait_for(10, || !client_on(&source, "original").is_empty()));

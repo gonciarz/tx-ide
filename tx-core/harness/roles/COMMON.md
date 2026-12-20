@@ -27,14 +27,14 @@ setup at a glance:
 Keep it to a few lines, then continue with whatever was asked (or wait for instructions if nothing
 was).
 
-## Agents and views go through tx, never raw tmux
+## Agents, processes and views go through tx, never raw tmux
 
-Anything that creates, ends, or changes an agent or a view goes through `tx` — raw `tmux` leaves
+Anything that creates, ends, or changes an agent, process or view goes through `tx` — raw `tmux` leaves
 the agent record stale. Raw tmux is read-only: inspection, moving between panes and windows,
 scrolling, copy-mode. The agents run on tx's own tmux server, so raw tmux needs its socket:
 `tx where <agent>` prints the socket, the session target and the pane target.
 
-Before starting anything — a worker agent, an nvim view, a shell view — follow the `tx-sessions`
+Before starting anything — a worker agent, an editor process, a shell process — follow the `tx-sessions`
 skill (shipped at `$TX_DATA_DIR/harness/skills/tx-sessions/SKILL.md`); flag syntax is in `tx help`.
 
 ## Inter-agent communication

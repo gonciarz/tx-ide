@@ -106,23 +106,51 @@ example, `home-top` and `home-bottom` are two views. A **process session** runs 
 shell, editor or another program. Showing a process in a view leaves the view's identity
 intact. Use **prefix+s** to switch views and **prefix+t** to pick a process.
 
-The current CLI uses the word `view` more broadly. `tx ui view ls --attachable` lists the
-views that `tx ui attach` accepts and **prefix+s** shows. They have kind `home`, regardless
-of their names or the programs running in their panes. Plain `tx ui view ls` also lists
-non-agent process sessions and first closes entries whose parent agent is gone.
+### Views belong to the IDE
 
-The client stores this information in tmux session options. The server discards it on exit.
+Run `tx ui view` for help. `tx view` is a short form of the same plugin command.
 
-- `@tx-view` is `1` for both views and client-managed process sessions. `@tx-view-kind`
-  identifies a view as `home` or a process as `editor`, `diff`, `tour`, `shell`, `timeline`,
-  `graph`, `tutor`, `mockup`, `board` or `remote`.
-- `@tx-view-parent` stores the parent agent ID and `@tx-view-bound` the artifact ID.
-  `@tx-view-tags` and `@tx-view-created` store tags and creation time.
+```sh
+tx ui view open review       # create a view in the background
+tx ui view ls                # one layout name per line
+tx ui view attach review     # use that layout in this terminal
+tx ui view close review
+```
 
-Use `tx ui view open <name> --kind <kind> [--parent <agent>] [--cwd <dir>] [-- program …]`
-and `tx ui view close <name>` to manage these sessions. Agents have a core record and
-carry `@tx-id`. Only core can close or rename them. Use `tx create` to start an agent and
-`tx ls` to list agents.
+`attach` also creates a missing view. Without a name it uses the IDE's default view.
+`tx ui attach` remains available. A saved layout opened by `tx layout open` is a view too.
+Attaching to it preserves its panes. Closing a view detaches the processes it was displaying.
+Commands running directly in the view's own panes end with those panes.
+
+### Processes belong to core
+
+The built-in `tx process` command works with the IDE disabled. Use `tx process ls` to see
+running local agents and managed programs. Each line contains six tab-separated fields
+in order — name, kind, parent agent, working directory, comma-separated tags and binding.
+A running agent has kind `llm`. `tx ls` still lists just agents.
+
+```sh
+tx process open build --kind shell --cwd /path/to/project -- npm run watch
+tx process open notes --kind editor -- nvim notes.md
+tx process ls
+tx process close build
+```
+
+Use `tx create` and `tx stop` for agents. Give a program `--parent AGENT` to tie its lifetime
+to that agent. Listing processes cleans up orphaned programs. Programs can also take
+`--tag TAG` more than once and `--bound VALUE` for a related resource.
+
+### Updating scripts
+
+Replace `tx ui view open NAME --kind shell` and its editor or diff equivalents with
+`tx process open NAME --kind KIND`. Use `tx process close NAME` for those programs.
+Scripts that previously read the mixed `tx ui view ls` table should read `tx process ls`
+for programs and `tx ui view ls` for layouts. The latter prints only names.
+
+The existing tmux options keep older sessions readable. `@tx-id` identifies an agent.
+For other tx sessions, the historical `@tx-view` marker covers both views and processes.
+The `@tx-view-kind` field identifies layouts as `home` or `layout`. Session names and the
+program currently running in a pane play no part in this distinction.
 
 ## Nested attaches
 
@@ -220,7 +248,7 @@ replace `l` for last-window only if you install them.
 | prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
 | prefix+n | new agent: the form, then the agent | `spawn` · `new_agent` |
 | prefix+e | edit the session's name, tags and group | `edit` · `edit` |
-| prefix+X | `tx kill` the agent or view in the pane, after a confirmation | `kill` · `kill` |
+| prefix+X | `tx kill` the process in the pane, after a confirmation | `kill` · `kill` |
 | prefix+f | fork the agent in the pane into a new worktree | `chat` · `fork` |
 | prefix+s | switch views and local tx instances | `ui` · `views` |
 | prefix+S | refresh labels, then tmux's session tree | `labels` · `sessions` |

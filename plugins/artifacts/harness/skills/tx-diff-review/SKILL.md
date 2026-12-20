@@ -27,4 +27,4 @@ tx artifact open <id>                                                     # a bo
   `tx artifact close <id>` removes that temporary worktree once the view is done.
 
 For an ad-hoc, non-durable look that leaves no artifact behind, open a view yourself:
-`tx ui view open <name> --kind diff --parent "$(tx whoami)" --tag <tag> --cwd <worktree> -- nvim -c "DiffviewOpen <base>"`.
+`tx process open <name> --kind diff --parent "$(tx whoami)" --tag <tag> --cwd <worktree> -- nvim -c "DiffviewOpen <base>"`.

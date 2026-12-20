@@ -1,36 +1,33 @@
 ---
 name: tx-sessions
-description: Use when about to start or delegate to a tx agent — a worker agent, an nvim view, an ad-hoc shell view, or a saved layout (`tx layout`). Conventions for tags, naming, and the worker recipe; flag syntax is in `tx help`.
+description: Use when about to start or delegate to a tx agent — a worker agent, an editor process, a shell process, or a saved layout (`tx layout`). Conventions for tags, naming, and the worker recipe; flag syntax is in `tx help`.
 ---
 
-# tx agent and view conventions
+# tx agents, processes and views
 
-Syntax is the CLI's job — `tx help` (and `tx ui view` for views) is authoritative. This file
-carries only what the flags cannot express.
+Run `tx help`, `tx process` or `tx ui view` for command syntax.
 
-There are two things you can start:
-- an **agent**: an LLM engine (Claude, Codex) with an agent record, its own worktree, roles and
-  state — `tx create`;
-- a **view**: anything else the operator looks at — an nvim editor, a shell, a diffview — with no
-  agent record of its own — `tx ui view open`.
+An **agent** is an LLM process with a durable record, roles and a worktree. Start it
+with `tx create` and stop it through `tx stop`. A **process** can also be a shell, editor,
+diff or another managed program. Start those with `tx process open` and close them with
+`tx process close NAME`. Use `tx process ls` to find both agents and programs.
+
+A **view** owns a layout of windows and panes. `tx ui view ls` prints the available names.
+`tx ui view open NAME` prepares a view in the background. `tx ui view attach NAME` enters
+the view. Leave focus alone when the operator wants to open it later.
 
 ## Tags
 
-Tags are how the operator finds related agents and views later. Give each one tag naming the work
-it belongs to:
+Give each agent and program a tag naming its work. A program takes the same tag as its
+parent. Pass `--parent` to tie its lifetime to the agent.
 
 ```bash
-tx ui view open build-watch --kind shell --tag wrangler-p1 --cwd <worktree> -- npm run watch
-tx ui view open wrangler-p1-nvim --kind editor --parent "$(tx whoami)" --tag wrangler-p1 --cwd <worktree> -- nvim
+tx process open build-watch --kind shell --tag wrangler-p1 --cwd <worktree> -- npm run watch
+tx process open wrangler-p1-nvim --kind editor --parent "$(tx whoami)" --tag wrangler-p1 --cwd <worktree> -- nvim
 ```
 
-A view takes the same tag as the agent it belongs to, and `--parent <agent>` ties it to that
-agent — that is what makes the pair surface together when the operator filters by scope. `tx ui
-view ls` lists the open views; `tx ui view close <name>` closes one. Retag an agent with
-`tx tag <agent> <tag>…` (it replaces the list) and rename it with `tx rename <agent> <name>`.
-
-Never tag with the kind (`llm` / `nvim` / `shell`); an agent is an agent and a view has its own
-`--kind`.
+Retag an agent with `tx tag <agent> <tag>…` and rename it with `tx rename <agent> <name>`.
+The tag list replaces the old one. Keep kinds such as `llm`, `nvim` and `shell` out of tags.
 
 ## Naming and lineage
 
@@ -77,7 +74,7 @@ one yourself.
 
 A layout is a saved arrangement of panes — agents, commands, shells — opened as one view by a
 single command. When the operator asks for one ("open my pair layout here"), run exactly one
-`tx layout open`; don't rebuild it from `tx create` and `tx ui view open` calls:
+`tx layout open`; don't rebuild it from `tx create` and `tx process open` calls:
 
 ```bash
 tx layout ls                                   # the operator's layouts
@@ -87,8 +84,8 @@ tx layout open pair --cwd <project> --agent <agent> --tag <scope>   # around an 
 
 - `--cwd` is the project the operator means — "here" is the cwd of the pane they are looking at
   (the focus envelope's `pane-path`), not yours.
-- Always pass a non-empty `--tag`. With no scope named, take the tags of the agent or view in
-  focus (`tx show <agent>`; for a view, `tx ui view ls` prints name, kind, parent, cwd, tags,
+- Always pass a non-empty `--tag`. With no scope named, take the tags of the agent or process in
+  focus (`tx show <agent>`; for a process, `tx process ls` prints name, kind, parent, cwd, tags,
   binding, tab-separated, and an empty field stays a field); if that is empty or only `agent`,
   use the project directory's name.
 - `--agent` puts an existing agent in the layout's first `agent:` pane instead of a new one (a

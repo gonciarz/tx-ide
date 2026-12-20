@@ -1,26 +1,26 @@
 ---
 name: tx-nvim
-description: Identify an existing tx Neovim view and its RPC socket, or start a requested editor view. Interpret questions from the editor.
+description: Identify an existing tx Neovim process and its RPC socket, or start a requested editor process. Interpret questions from the editor.
 ---
 
-# Neovim views
+# Neovim processes
 
-Use `tx ui view ls` to match the operator's view name, working directory and tags. A
-`<from-user session="…">` message names the view where the question was written. Use the
+Use `tx process ls` to match the operator's process name, working directory and tags. A
+`<from-user session="…">` message names the process where the question was written. Use the
 attached file and line context to answer it. The operator can queue questions with
 `<leader>aQ` and review and send them with `<leader>aq`.
 
-For an operation the operator requested in an existing view, read its recorded socket.
-Replace VIEW with the exact view name.
+For an operation the operator requested in an existing process, read its recorded socket.
+Replace PROCESS with the exact process name.
 
 ```bash
-socket=$(tmux -S "$TX_RUN_DIR/tmux.sock" show-options -qv -t '=VIEW:' @tx-nvim-socket)
+socket=$(tmux -S "$TX_RUN_DIR/tmux.sock" show-options -qv -t '=PROCESS:' @tx-nvim-socket)
 test -S "$socket" && nvim --server "$socket" --remote-expr 'expand("%:p")'
 ```
 
-Only query a confirmed, nonempty socket. A view started with its own `--listen` may manage
+Only query a confirmed, nonempty socket. A process started with its own `--listen` may manage
 its own socket. Avoid changing buffers, focus or files for a question about the code.
 
 When the operator asks for a new editor, follow `tx-sessions` for naming, tags and parent.
-Use `tx ui view open` with `--kind editor` and `-- nvim` followed by the file to edit.
+Use `tx process open` with `--kind editor` and `-- nvim` followed by the file to edit.
 For a stored artifact, use its own opening command to preserve its binding and history.

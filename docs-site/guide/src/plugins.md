@@ -166,7 +166,7 @@ timeline and the home use. Tier `core`; its verbs run as the program `tx-chat`
 (`plugins/chat/plugin.yaml`).
 
 **`ui`** (`plugins/ui`, package `tx-ui`): its updater (run by `tx update`), `ui attach` and
-`ui view open | ls | close`. Tier `ui` (it needs `tmux`). Its program is `tx-ui`
+`ui view attach | ls | open | close` (also `tx view`). Core provides `tx process` independently. Tier `ui` (it needs `tmux`). Its program is `tx-ui`
 (`plugins/ui/plugin.yaml`): its verbs run as that program and `tx update` runs its updater as
 `tx-ui --tx-update`.
 The updater composes the server config, `<data>/tmux.conf`: it runs the key fragments

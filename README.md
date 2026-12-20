@@ -34,8 +34,10 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 - **The assistant** (`prefix+/`): a resident agent (`tx-assistant`) that knows tx, asked one line
   from any pane and told which pane you are in — start agents, write layouts, change defaults or
   ask about a key.
-- **Views & layouts** (`tx ui view`, `tx layout`): nvim editors, shells and diffviews beside your
-  agents on tx's server, navigated seamlessly with `C-h`/`C-j`/`C-k`/`C-l`. Save any arrangement as
+- **Processes** run agents, shells, editors and other programs. Core lists them with
+  `tx process ls`. Run `tx process` for options.
+- **Views** own layouts of windows and panes. Run `tx ui view` for the IDE commands or
+  `prefix+s` to switch views. Save any arrangement as
   YAML (`tx layout save`), or press `w` then `n` in the home and let `layout-author` write one from
   a one-line description.
 - **Unified lists**: the session picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)

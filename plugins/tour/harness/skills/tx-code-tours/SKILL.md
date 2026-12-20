@@ -45,10 +45,10 @@ and run `tx artifact modify <id>`; there is no `tour modify`.
 ## Or apply it into a running nvim
 
 When the operator already has an nvim view open, apply the tour there over RPC instead. If none
-exists, read the `tx-sessions` skill and open one through `tx ui view open`. Never create or
+exists, read the `tx-sessions` skill and open one through `tx process open`. Never create or
 mutate views with raw tmux.
 
-Find the view with `tx ui view ls`. Read the socket that tx recorded for that editor,
+Find the view with `tx process ls`. Read the socket that tx recorded for that editor,
 replacing VIEW with the exact view name.
 
 ```bash

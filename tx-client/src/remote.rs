@@ -19,9 +19,12 @@ use crate::views;
 
 pub const REMOTE_VERB: &str = "remote";
 pub const REMOTE_SYNC_VERB: &str = "_remote-sync";
+pub const REMOTE_ARTIFACT_FETCH_VERB: &str = "_remote-artifact-fetch";
+pub const REMOTE_ARTIFACT_BOUND_PREFIX: &str = "remote-artifact:";
 const REMOTES_CACHE_DIR: &str = "remotes";
 const REFRESH_STAMP_FILE: &str = ".refresh";
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const ARTIFACTS_MENU_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Tracks the last background `tx _remote-sync` child spawned by this process so long-lived
 /// resident views (`tx-home`, `tx-graph`, `tx-timeline`) always reap finished children instead of
@@ -78,6 +81,83 @@ pub struct HostCache {
     pub ssh: String,
     pub fetched_at: f64,
     pub agents: Vec<CachedRemoteAgent>,
+}
+
+/// Summary of one artifact living on a remote host, returned by
+/// `tx remote artifacts <host>:<agent> --json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteArtifactSummary {
+    pub id: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub filename: String,
+    pub updated_at: f64,
+    pub archived: bool,
+    pub authors: Vec<String>,
+}
+
+impl RemoteArtifactSummary {
+    /// The title, or the filename when there is none.
+    pub fn display_name(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&self.filename)
+    }
+}
+
+/// Payload returned by `tx remote artifacts <host>:<agent> --json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteAgentArtifacts {
+    pub host: String,
+    pub remote_tag: String,
+    pub agent: Agent,
+    pub artifacts: Vec<RemoteArtifactSummary>,
+    pub live_agents: Vec<Agent>,
+}
+
+/// Result returned by `tx _remote-artifact-fetch <host> <artifact_id> [--if-changed]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchedRemoteArtifact {
+    pub host: String,
+    pub id: String,
+    pub kind: String,
+    pub title: Option<String>,
+    pub filename: String,
+    pub local_path: PathBuf,
+    pub changed: bool,
+}
+
+impl FetchedRemoteArtifact {
+    /// The title, or the filename when there is none.
+    pub fn display_name(&self) -> &str {
+        self.title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&self.filename)
+    }
+}
+
+/// Whether `artifact_id` is a safe remote artifact id fragment (`[A-Za-z0-9_-]{1,128}`).
+pub fn is_valid_artifact_id(artifact_id: &str) -> bool {
+    !artifact_id.is_empty()
+        && artifact_id.len() <= 128
+        && artifact_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// `@tx-view-bound` value for a local view showing `<artifact_id>` from `<host>`.
+pub fn remote_artifact_bound(host: &str, artifact_id: &str) -> String {
+    format!("{REMOTE_ARTIFACT_BOUND_PREFIX}{host}:{artifact_id}")
+}
+
+/// Parses `@tx-view-bound` of a remote artifact view into `(host, artifact_id)`.
+pub fn parse_remote_artifact_bound(bound: &str) -> Option<(&str, &str)> {
+    let rest = bound.strip_prefix(REMOTE_ARTIFACT_BOUND_PREFIX)?;
+    let (host, artifact_id) = rest.split_once(':')?;
+    validate_remote_name(host).ok()?;
+    is_valid_artifact_id(artifact_id).then_some((host, artifact_id))
 }
 
 /// Parses a `<host>:<agent>` remote target token.
@@ -142,6 +222,59 @@ pub fn host_cache_path(directory: &Path, host: &str) -> PathBuf {
 
 pub fn host_timeline_cache_path(directory: &Path, host: &str) -> PathBuf {
     directory.join(format!("{host}-timeline.json"))
+}
+
+/// Directory holding cached artifact files fetched from `host` (`<cache>/remotes/<host>/artifacts`).
+pub fn remote_artifacts_cache_directory(core: &TxCore, host: &str) -> PathBuf {
+    cache_directory(core).join(host).join("artifacts")
+}
+
+/// Short-lived cache file for `tx remote artifacts <host>:<agent> --json` so opening the popup
+/// and rendering `_artifact-pick` share one SSH round trip.
+pub fn remote_agent_artifacts_cache_path(
+    core: &TxCore,
+    host: &str,
+    agent: &str,
+) -> PathBuf {
+    let safe_agent = views::sanitize(agent);
+    cache_directory(core)
+        .join(host)
+        .join(format!("artifacts-menu-{safe_agent}.json"))
+}
+
+/// Atomically writes the short-lived remote agent artifacts listing cache.
+pub fn write_remote_agent_artifacts_cache(
+    core: &TxCore,
+    host: &str,
+    agent: &str,
+    payload: &RemoteAgentArtifacts,
+) -> io::Result<()> {
+    let destination = remote_agent_artifacts_cache_path(core, host, agent);
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = destination.with_extension(format!("{}.tmp", std::process::id()));
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    std::fs::write(&temporary, encoded)?;
+    std::fs::rename(&temporary, &destination)
+}
+
+/// Reads the cached remote agent artifacts listing when it was written within
+/// [`ARTIFACTS_MENU_CACHE_TTL`].
+pub fn read_fresh_remote_agent_artifacts_cache(
+    core: &TxCore,
+    host: &str,
+    agent: &str,
+) -> Option<RemoteAgentArtifacts> {
+    let path = remote_agent_artifacts_cache_path(core, host, agent);
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let elapsed = SystemTime::now().duration_since(modified).ok()?;
+    if elapsed > ARTIFACTS_MENU_CACHE_TTL {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Atomically writes `<directory>/<host>.json`.
@@ -278,6 +411,74 @@ pub fn trigger_refresh(core: &TxCore) {
     {
         *active_refresh = Some(child);
     }
+}
+
+/// Resolves either `<host>:<agent>` or a host-scoped cached remote [`AgentId`] (such as
+/// `<host>__<uuid>` from `home` or `graph`) into `(host, agent_name)`.
+pub fn resolve_target(core: &TxCore, token: &str) -> Option<(String, String)> {
+    if let Some((host, agent)) = split_target(token) {
+        return Some((host.to_owned(), agent.to_owned()));
+    }
+    for entry in cached_agents(core) {
+        if scoped_agent_id(&entry.host, &entry.agent.id).as_str() == token {
+            return Some((entry.host, entry.agent.name));
+        }
+    }
+    None
+}
+
+/// Fetches the remote agent's artifacts and live host peers via `tx remote artifacts <target> --json`.
+pub fn list_agent_artifacts(
+    core: &TxCore,
+    target: &str,
+) -> Result<RemoteAgentArtifacts, String> {
+    let (host, agent) = parse_target(target)?;
+    if core.verb(REMOTE_VERB).is_none() {
+        return Err("remote plugin is not active".to_owned());
+    }
+    let stdout = run_remote_verb(core, &["artifacts", target, "--json"])?;
+    let payload: RemoteAgentArtifacts = serde_json::from_str(&stdout)
+        .map_err(|error| format!("tx remote artifacts: invalid json: {error}"))?;
+    let _ = write_remote_agent_artifacts_cache(core, host, agent, &payload);
+    Ok(payload)
+}
+
+/// Fetches a remote artifact's working copy into the local cache via `tx _remote-artifact-fetch`.
+pub fn fetch_artifact(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+    if_changed: bool,
+) -> Result<FetchedRemoteArtifact, String> {
+    validate_remote_name(host)?;
+    if !is_valid_artifact_id(artifact_id) {
+        return Err(format!("invalid remote artifact id {artifact_id:?}"));
+    }
+    if core.verb(REMOTE_ARTIFACT_FETCH_VERB).is_none() {
+        return Err("remote plugin is not active".to_owned());
+    }
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .arg(REMOTE_ARTIFACT_FETCH_VERB)
+        .arg(host)
+        .arg(artifact_id);
+    if if_changed {
+        command.arg("--if-changed");
+    }
+    let output = command
+        .env_remove("TX_SESSION_ID")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("tx {REMOTE_ARTIFACT_FETCH_VERB}: {error}"))?;
+    if !output.status.success() {
+        return Err(stderr_summary(
+            &output.stderr,
+            "tx _remote-artifact-fetch failed",
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("tx {REMOTE_ARTIFACT_FETCH_VERB}: invalid json: {error}"))
 }
 
 /// Ensures the local tmux proxy session for `<host>:<agent>` exists, returning its local tmux
@@ -429,5 +630,24 @@ mod tests {
         assert_eq!(restored, cache);
         remove_host_cache(temporary.path(), "studio");
         assert!(!host_cache_path(temporary.path(), "studio").exists());
+    }
+
+    #[test]
+    fn remote_artifact_bound_round_trips_and_validates() {
+        let bound = remote_artifact_bound("vps-wiktor", "b41aa300-e43c-4070-894b-ccb02af41f4c");
+        assert_eq!(
+            bound,
+            "remote-artifact:vps-wiktor:b41aa300-e43c-4070-894b-ccb02af41f4c"
+        );
+        assert_eq!(
+            parse_remote_artifact_bound(&bound),
+            Some(("vps-wiktor", "b41aa300-e43c-4070-894b-ccb02af41f4c"))
+        );
+        assert_eq!(parse_remote_artifact_bound("vps-wiktor:agent"), None);
+        assert_eq!(parse_remote_artifact_bound("remote-artifact:vps-wiktor:"), None);
+        assert_eq!(
+            parse_remote_artifact_bound("remote-artifact:vps-wiktor:../etc/passwd"),
+            None
+        );
     }
 }

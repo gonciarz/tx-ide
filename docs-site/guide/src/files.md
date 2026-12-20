@@ -93,7 +93,7 @@ writes).
 **`nvim/tx.lua`** is plain Lua, run last in every nvim that a tx view starts (an editor view
 whose program is `nvim`, a diff, a tour): after your own nvim config and after tx's runtime.
 This override also runs when the nvim plugin is disabled. With the plugin enabled, the
-file can replace or delete the `<leader>aq` and `<leader>aQ` question mappings. Plugins that your own config loads lazily still load after it, and a
+file can replace or delete the `<leader>aq` and `<leader>aQ` question mappings (or bind custom keys to `require("tx-ask").queue` and `.review`, as the shipped Neovim config does with `q` and `<M-q>`). Plugins that your own config loads lazily still load after it, and a
 tour sets its own keys (`]n`, `[n`, `<leader>cn`, `<leader>cN`, `<leader>cl`) when it opens,
 which is after the file too. An example:
 

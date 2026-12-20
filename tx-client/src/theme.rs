@@ -74,16 +74,16 @@ impl Polarity {
             Self::Unknown => return Ok(()),
         };
         let path = data_dir.join(POLARITY_FILE);
-        std::fs::create_dir_all(path.parent().expect("the file is under plugins/ide"))?;
+        std::fs::create_dir_all(path.parent().expect("the file is under plugins/ui"))?;
         std::fs::write(path, name)
     }
 }
 
 /// Where the terminal's last reported background is kept, relative to the data directory. tmux
 /// knows it only once a client has attached and its terminal has answered; a screen that starts
-/// before that, or outside tmux, reads it from here. It is the `ide` plugin's own data: `tx update`
+/// before that, or outside tmux, reads it from here. It is the `ui` plugin's own data: `tx update`
 /// prunes `<data>/conf`, where the generated theme files are.
-pub const POLARITY_FILE: &str = "plugins/ide/terminal-background";
+pub const POLARITY_FILE: &str = "plugins/ui/terminal-background";
 
 /// Colour depth available to a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

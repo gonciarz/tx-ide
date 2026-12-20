@@ -84,7 +84,7 @@ pub struct Manifest {
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Core,
-    Ide,
+    Ui,
     #[default]
     Extra,
 }
@@ -93,7 +93,7 @@ impl Tier {
     pub fn as_str(self) -> &'static str {
         match self {
             Tier::Core => "core",
-            Tier::Ide => "ide",
+            Tier::Ui => "ui",
             Tier::Extra => "extra",
         }
     }
@@ -543,7 +543,7 @@ api: 1
 id: kill
 description: Stop the agent or close the view in the active pane, after a y/n prompt.
 tier: core
-requires: [ide]
+requires: [ui]
 needs: [fzf]
 settings: { editor: nvim }
 verbs:
@@ -569,7 +569,7 @@ on-event:
   bin: notify
   timeout: 7
 update:
-  bin: tx-ide
+  bin: tx-ui
   args: [--tx-update]
 resources:
   - keys/kill.tmux
@@ -597,7 +597,7 @@ resources:
     fn every_section_is_read() {
         let manifest = read("kill", FULL).unwrap();
         assert_eq!(manifest.tier, Tier::Core);
-        assert_eq!(manifest.requires, ["ide"]);
+        assert_eq!(manifest.requires, ["ui"]);
         assert_eq!(manifest.needs, ["fzf"]);
         assert_eq!(manifest.settings, serde_json::json!({"editor": "nvim"}));
         assert_eq!(
@@ -651,14 +651,14 @@ resources:
         assert_eq!(
             manifest.update,
             Some(ManifestProgram {
-                bin: "tx-ide".into(),
+                bin: "tx-ui".into(),
                 args: vec!["--tx-update".into()],
             })
         );
         assert_eq!(manifest.resources.len(), 3);
         assert_eq!(
             manifest.bins(),
-            ["tx-kill", "tx-engine-claude", "notify", "tx-ide"]
+            ["tx-kill", "tx-engine-claude", "notify", "tx-ui"]
         );
     }
 

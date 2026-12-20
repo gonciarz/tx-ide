@@ -244,7 +244,7 @@ fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
             "id": "mockup", "status": "active", "detail": null, "origin": "shipped",
             "directory": bundle(),
             "description": "Ratatui mockups for brainstorming, shown in a per-agent view.",
-            "tier": "extra", "requires": ["ide"], "needs": [],
+            "tier": "extra", "requires": ["ui"], "needs": [],
             "verbs": ["mockup", "_mockup-view"], "engine": null,
         })
     );

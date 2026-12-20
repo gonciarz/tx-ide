@@ -201,7 +201,7 @@ fn switch_to_a_view_on_another_instance_and_back() {
     require_tmux!();
     let source = Cli::new();
     let target = Cli::new();
-    target.write_yaml("plugins:\n  ide: { settings: { keys: { views: null } } }\n");
+    target.write_yaml("plugins:\n  ui: { settings: { keys: { views: null } } }\n");
     target.ok(&["update"]);
     target.create("hidden-agent");
     for (name, kind) in [

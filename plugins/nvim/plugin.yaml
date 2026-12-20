@@ -1,7 +1,7 @@
 api: 1
 id: nvim
 description: Neovim integration for tx views, agent questions and Diffview.
-tier: ide
+tier: ui
 needs: [nvim]
 
 resources:

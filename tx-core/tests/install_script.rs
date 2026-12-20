@@ -261,7 +261,7 @@ fn a_dry_run_names_full_and_every_bundle_and_changes_nothing() {
     }
     assert_eq!(
         built(&output),
-        buildable_of_tiers(&["core", "ide", "extra"])
+        buildable_of_tiers(&["core", "ui", "extra"])
     );
     assert!(
         output.contains("would run: cargo build --release")
@@ -303,8 +303,8 @@ fn a_shipped_preset_is_named_from_the_tiers() {
     let home = home();
     for (preset, tiers) in [
         ("headless", &["core"][..]),
-        ("ide", &["core", "ide"]),
-        ("full", &["core", "ide", "extra"]),
+        ("ui", &["core", "ui"]),
+        ("full", &["core", "ui", "extra"]),
     ] {
         let output = dry_run(home.path(), &["--preset", preset]);
         assert!(reported(&output, "preset", preset), "{output}");
@@ -446,7 +446,7 @@ fn a_dry_upgrade_follows_the_recorded_selection() {
     assert!(reported(&output, "preset", "full"), "{output}");
     assert_eq!(
         built(&output),
-        buildable_of_tiers(&["core", "ide", "extra"])
+        buildable_of_tiers(&["core", "ui", "extra"])
     );
     assert!(
         output.contains("tx-setup --bundles ") && output.contains(" --upgrade"),

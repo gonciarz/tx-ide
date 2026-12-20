@@ -19,8 +19,8 @@ pub const FULL: &str = "full";
 /// them.
 pub const SHIPPED: [(&str, &[Tier]); 3] = [
     ("headless", &[Tier::Core]),
-    ("ide", &[Tier::Core, Tier::Ide]),
-    (FULL, &[Tier::Core, Tier::Ide, Tier::Extra]),
+    ("ui", &[Tier::Core, Tier::Ui]),
+    (FULL, &[Tier::Core, Tier::Ui, Tier::Extra]),
 ];
 
 /// The plugins that can be installed: the `<id>/plugin.yaml` of one directory that read.
@@ -252,7 +252,7 @@ pub mod testing {
         std::fs::write(bundle.join(MANIFEST_FILE), text).unwrap();
     }
 
-    /// A source like the shipped one, in small: two `core`, two `ide`, one `extra`.
+    /// A source like the shipped one, in small: two `core`, two `ui`, one `extra`.
     pub fn source() -> (tempfile::TempDir, Bundles) {
         let directory = tempfile::tempdir().unwrap();
         bundle(directory.path(), "engine", "core", &[], "");
@@ -263,8 +263,8 @@ pub mod testing {
             &[],
             "needs: [tx-setup-no-such-program]\n",
         );
-        bundle(directory.path(), "ide", "ide", &[], "");
-        bundle(directory.path(), "home", "ide", &["ide"], "");
+        bundle(directory.path(), "ui", "ui", &[], "");
+        bundle(directory.path(), "home", "ui", &["ui"], "");
         bundle(directory.path(), "themes", "extra", &["home", "gone"], "");
         let (bundles, skipped) = Bundles::read(directory.path()).unwrap();
         assert_eq!(skipped, [] as [String; 0]);
@@ -300,7 +300,7 @@ mod tests {
         let presets = Presets::read(Path::new("/nonexistent/presets")).unwrap();
         let resolve = |name: &str| presets.resolve(name, &bundles).unwrap();
         assert_eq!(resolve("headless"), set(&["engine", "labels"]));
-        assert_eq!(resolve("ide"), set(&["engine", "home", "ide", "labels"]));
+        assert_eq!(resolve("ui"), set(&["engine", "home", "labels", "ui"]));
         assert_eq!(resolve("full"), all(&bundles));
     }
 
@@ -329,7 +329,7 @@ mod tests {
         ]);
         assert_eq!(presets.skipped(), [] as [String; 0]);
         let names: Vec<&str> = presets.0.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["headless", "ide", "full", "empty", "mine"]);
+        assert_eq!(names, ["headless", "ui", "full", "empty", "mine"]);
         // `themes` requires `home`: a preset is exact, the requirement is not added.
         assert_eq!(
             presets.resolve("mine", &bundles).unwrap(),
@@ -341,10 +341,10 @@ mod tests {
     #[test]
     fn a_preset_of_a_shipped_name_replaces_it_in_its_place() {
         let (_directory, bundles) = source();
-        let presets = presets(&[("ide.yaml", "plugins: [ide]\n")]);
+        let presets = presets(&[("ui.yaml", "plugins: [ui]\n")]);
         let names: Vec<&str> = presets.0.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["headless", "ide", "full"]);
-        assert_eq!(presets.resolve("ide", &bundles).unwrap(), set(&["ide"]));
+        assert_eq!(names, ["headless", "ui", "full"]);
+        assert_eq!(presets.resolve("ui", &bundles).unwrap(), set(&["ui"]));
     }
 
     #[test]
@@ -366,14 +366,14 @@ mod tests {
         let (_directory, bundles) = source();
         let presets = presets(&[("full.yaml", "colour: red\n")]);
         let names: Vec<&str> = presets.0.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["headless", "ide", "full"], "still listed, shipped");
+        assert_eq!(names, ["headless", "ui", "full"], "still listed, shipped");
         let error = presets.resolve("full", &bundles).unwrap_err();
         assert!(error.contains("full.yaml: "), "{error}");
         assert!(error.contains("colour"), "{error}");
         assert!(!error.contains("skipped"), "{error}");
         assert_eq!(
-            presets.resolve("ide", &bundles).unwrap(),
-            set(&["engine", "home", "ide", "labels"])
+            presets.resolve("ui", &bundles).unwrap(),
+            set(&["engine", "home", "labels", "ui"])
         );
     }
 
@@ -383,13 +383,13 @@ mod tests {
         let presets = presets(&[("mine.yaml", "plugins: [nope]\n")]);
         assert_eq!(
             presets.resolve("x", &bundles).unwrap_err(),
-            "no preset \"x\" (known: full, headless, ide, mine)"
+            "no preset \"x\" (known: full, headless, mine, ui)"
         );
         let no_plugin = format!("no plugin \"nope\" in {}", directory.path().display());
         assert_eq!(presets.resolve("mine", &bundles).unwrap_err(), no_plugin);
         assert_eq!(
             bundles
-                .named(&["ide".to_owned(), "nope".to_owned()])
+                .named(&["ui".to_owned(), "nope".to_owned()])
                 .unwrap_err(),
             no_plugin
         );
@@ -400,7 +400,7 @@ mod tests {
         let (directory, bundles) = source();
         let mut selected = set(&["themes"]);
         let notes = bundles.require("themes", &mut selected);
-        assert_eq!(selected, set(&["home", "ide", "themes"]));
+        assert_eq!(selected, set(&["home", "themes", "ui"]));
         assert_eq!(
             notes,
             [
@@ -409,7 +409,7 @@ mod tests {
                     "themes requires gone, which has no bundle in {}",
                     directory.path().display()
                 ),
-                "home requires ide: added".to_owned(),
+                "home requires ui: added".to_owned(),
             ]
         );
         // Already selected: nothing is added, so nothing is said.
@@ -420,11 +420,11 @@ mod tests {
     fn dependants_are_found_transitively_among_the_selected() {
         let (_directory, bundles) = source();
         assert_eq!(
-            bundles.dependants("ide", &all(&bundles)),
+            bundles.dependants("ui", &all(&bundles)),
             set(&["home", "themes"])
         );
         assert_eq!(
-            bundles.dependants("ide", &set(&["ide", "themes"])),
+            bundles.dependants("ui", &set(&["ui", "themes"])),
             set(&[])
         );
         assert_eq!(bundles.dependants("themes", &all(&bundles)), set(&[]));

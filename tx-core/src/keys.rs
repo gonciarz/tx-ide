@@ -258,7 +258,7 @@ mod tests {
     }
 
     /// What a fragment splices between single quotes reads as the key: tmux's own parser is
-    /// asked in `tests/ide.rs`.
+    /// asked in `tests/ui.rs`.
     #[test]
     fn a_key_option_is_written_as_a_word_of_tmux_config() {
         assert_eq!(option_word("t"), "'t'");

@@ -5,7 +5,7 @@
 #   install [--dry-run] [--preset NAME | --plugins a,b,c] [--upgrade] [--link-dotfiles] [--yes]
 #
 #   --preset NAME     the shipped plugins to install: headless (what an agent needs without the
-#                     IDE), ide, full (the default), or a preset of your own in <config>/presets/
+#                     IDE), ui, full (the default), or a preset of your own in <config>/presets/
 #   --plugins a,b,c   exactly these plugins, and what they require
 #   --upgrade         after a `git pull`: the selection recorded by the last install, resolved
 #                     again and rebuilt. It asks nothing and never links a dotfile (so it takes
@@ -217,7 +217,7 @@ of_tiers() {
 preset_plugins() {
   case "$1" in
     headless) of_tiers core ;;
-    ide) of_tiers core ide ;;
+    ui) of_tiers core ui ;;
     full) bundle_ids ;;
     *) return 1 ;;
   esac
@@ -305,12 +305,17 @@ if ((DRY_RUN)); then
       fail "$SELECTION_FILE" "not valid JSON"
       exit 1
     elif [[ -n "$recorded" ]]; then
-      dry_preset "$recorded"
+      if [[ "$recorded" == ide && ! -f "$TX_CONFIG/presets/ide.yaml" ]]; then
+        info 'preset "ide" was renamed to "ui"'
+        dry_preset ui
+      else
+        dry_preset "$recorded"
+      fi
     else
       ok "recorded" "a list of plugins"
       SELECTED=$(jq -r '.plugins[]' "$SELECTION_FILE")
       old_runtime="$TX_DATA/shipped/ide/nvim/plugin/tx.lua"
-      if selected ide && ! selected nvim && [[ -f "$old_runtime" || -L "$old_runtime" ]]; then
+      if (selected ide || selected ui) && ! selected nvim && [[ -f "$old_runtime" || -L "$old_runtime" ]]; then
         SELECTED+=$'\n'nvim
       fi
     fi
@@ -326,6 +331,10 @@ if ((DRY_RUN)); then
   named=""
   for id in $SELECTED; do
     if [[ -f "$BUNDLES/$id/plugin.yaml" ]]; then
+      ok "$id" "$(tier_of "$id")"
+    elif ((UPGRADE)) && [[ "$id" == ide && -f "$BUNDLES/ui/plugin.yaml" ]]; then
+      info "ide was renamed to ui"
+      id=ui
       ok "$id" "$(tier_of "$id")"
     elif ((UPGRADE)); then
       warn "$id" "no bundle in $BUNDLES: tx setup will drop it"
@@ -664,7 +673,7 @@ ${B}Later:${X}
   ${D}git pull && $REPO/install --upgrade${X}
                            the same selection, resolved again and rebuilt; it asks nothing and
                            leaves the dotfiles alone
-  ${D}$REPO/install --preset NAME${X}   (or --plugins a,b,c) another selection: headless, ide, full
+  ${D}$REPO/install --preset NAME${X}   (or --plugins a,b,c) another selection: headless, ui, full
 EOF
 if ((OLD_INSTALL)); then
   cat <<EOF

@@ -5,11 +5,11 @@
 # root-keys: window_next window_previous select_pane
 # unset: @tx-attach-to-session @tx-screens @tx-screen-title-mark prefix
 # unhook: client-dark-theme client-light-theme client-attached client-detached
-# tx key plugin `ide`: prefix passthrough, pane splits and navigation. Run by `run-shell` from the
+# tx key plugin `ui`: prefix passthrough, pane splits and navigation. Run by `run-shell` from the
 # server's tmux.conf, which `tx update` writes (first, before the other plugins' fragments).
 #
 # Which key runs what is the plugin's `keys` setting (`tx config`); `tx update` writes each into
-# the option @tx-key-ide-<action> before this runs, and an empty option binds nothing. Defaults:
+# the option @tx-key-ui-<action> before this runs, and an empty option binds nothing. Defaults:
 #   prefix C-a      send the active prefix to the pane
 #   prefix | / -    split right / below in the pane's working directory
 #   C-h/j/k/l       seamless nav: nvim splits <-> panes <-> nested sessions (bin/tmux-nav)
@@ -37,7 +37,7 @@ DIR="$DATA/bin"
 # Navigator for the nav-keys edge path.
 NAV="$DIR/tmux-nav"
 
-CONF=$(mktemp -t tx-ide-bindings.XXXXXX)
+CONF=$(mktemp -t tx-ui-bindings.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 # --- Workspace appearance ---
@@ -55,7 +55,7 @@ fi
 
 # A cross-server switch detaches this client while the popup is still open. As with
 # the picker, keep run-shell from leaving its exit status in the old pane's view mode.
-key=$(tmux show-option -gqv @tx-key-ide-views)
+key=$(tmux show-option -gqv @tx-key-ui-views)
 if [ -n "$key" ] && [ -n "$TX_BIN" ] && [ -n "$ARGUMENTS" ]; then
   cat >>"$CONF" <<EOF2
 bind -N "Switch view or tx instance" '$key' run-shell -b "$TX_BIN $ARGUMENTS ui _popup '#{client_name}' 100% 100% 1 views ui _switch-views '#{client_name}' >/dev/null 2>&1 || true"
@@ -64,7 +64,7 @@ fi
 
 # --- Prefix passthrough and pane splits ---
 while IFS=':' read -r action note command; do
-  key=$(tmux show-option -gqv "@tx-key-ide-$action")
+  key=$(tmux show-option -gqv "@tx-key-ui-$action")
   [ -n "$key" ] || continue
   printf "bind -N '%s' '%s' %s\n" "$note" "$key" "$command" >>"$CONF"
 done <<'PREFIX'
@@ -82,7 +82,7 @@ PREFIX
 # enforced by review across the boundary.
 agent_pane='#{||:#{==:#{pane_current_command},claude},#{||:#{==:#{pane_current_command},codex},#{m:[0-9]*.[0-9]*.[0-9]*,#{pane_current_command}}}}'
 while read -r action page; do
-  key=$(tmux show-option -gqv "@tx-key-ide-$action")
+  key=$(tmux show-option -gqv "@tx-key-ui-$action")
   [ -n "$key" ] || continue
   cat >>"$CONF" <<EOF2
 bind -n '$key' if -F '$agent_pane' {
@@ -110,7 +110,7 @@ SCROLLSPEC
 nav_pass='#{||:#{==:#{pane_current_command},nvim},#{==:#{pane_current_command},tmux}}'
 nav_nested='#{==:#{pane_current_command},tmux}'
 while read -r action direction edge; do
-  key=$(tmux show-option -gqv "@tx-key-ide-$action")
+  key=$(tmux show-option -gqv "@tx-key-ui-$action")
   [ -n "$key" ] || continue
   cat >>"$CONF" <<EOF2
 bind -n '$key' if -F '$nav_pass' {
@@ -139,7 +139,7 @@ NAVSPEC
 # --- Window cycling (C-Tab / C-S-Tab) ---
 # The terminal has to send these keys; conf/tmux.conf turns on extended-keys and says how.
 while read -r action command; do
-  key=$(tmux show-option -gqv "@tx-key-ide-$action")
+  key=$(tmux show-option -gqv "@tx-key-ui-$action")
   [ -n "$key" ] || continue
   printf "bind -n '%s' %s\n" "$key" "$command" >>"$CONF"
 done <<'WINDOWSPEC'
@@ -150,7 +150,7 @@ WINDOWSPEC
 # --- Pane keys (M-1..9 → select-pane) ---
 # select_pane holds modifiers; the digit is added. The terminal must produce them (for M-N,
 # see setup/iterm.sh).
-modifiers=$(tmux show-option -gqv @tx-key-ide-select_pane)
+modifiers=$(tmux show-option -gqv @tx-key-ui-select_pane)
 if [ -n "$modifiers" ]; then
   for n in 1 2 3 4 5 6 7 8 9; do
     printf "bind -n '%s%s' select-pane -t %s\n" "$modifiers" "$n" "$n" >>"$CONF"
@@ -168,7 +168,7 @@ for n in 1 2 3 4 5 6 7 8 9; do
 done
 
 # --- Screen title marker (invisible zero-width tty digits for `tx _focus-adjacent-screen` window matching) ---
-# Kept in lockstep with `plugins/ide/src/navigation/screens/mod.rs` (DIGIT_CODES and SENTINEL).
+# Kept in lockstep with `plugins/ui/src/navigation/screens/mod.rs` (DIGIT_CODES and SENTINEL).
 zw_b=$(printf '\342\200\213') # U+200B ZERO WIDTH SPACE
 zw_c=$(printf '\342\200\214') # U+200C ZERO WIDTH NON-JOINER
 zw_d=$(printf '\342\200\215') # U+200D ZERO WIDTH JOINER

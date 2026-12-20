@@ -144,7 +144,7 @@ resources:
 ```
 
 A verb may not take the name of a built-in (`create`, `send`, `stop`, …): `tx harness check` reports it
-and the built-in stays. `tier` decides which presets install the plugin (`core`, `ide`, `extra`);
+and the built-in stays. `tier` decides which presets install the plugin (`core`, `ui`, `extra`);
 `./install` builds the program of every selected plugin and `tx update` lays the bundle out.
 
 A plugin that keeps files of its own up to date (generated config, its own one-shot steps)
@@ -183,7 +183,7 @@ own tests stay in-process (`core.plug(vec![Box::new(NotesPlugin)], …)`). Add a
 `tx-core/tests/<id>.rs` that drives the real binaries through the `tests/common_cli` harness:
 one temporary directory for all five directories, a private server, and `shim_path` for stand-in
 executables such as a `claude` that only sleeps. A plugin that publishes resources must also be
-listed in `tests/ide.rs::update_materialises_resources`; a new key means extending
+listed in `tests/ui.rs::update_materialises_resources`; a new key means extending
 `expected_conf`, `start_server`, `update_fragment_loads` and
 `fragments_do_nothing_outside_an_installed_server` in the same file.
 

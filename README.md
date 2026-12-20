@@ -121,7 +121,7 @@ plugin needs that is missing from `PATH`:
 
 | program | needed by |
 |---|---|
-| `nvim` | `ide`, `spawn` (`prefix+n`), `artifacts`, `tour`, `tutor` |
+| `nvim` | `ui`, `spawn` (`prefix+n`), `artifacts`, `tour`, `tutor` |
 | `fzf` | `picker` (`prefix+t`), `chat` (`prefix+f`), `edit` (`prefix+e`) |
 | `gh` (signed in) | `board` (`prefix+b`) |
 | `python3` | `tutor` |
@@ -146,13 +146,13 @@ Three presets ship:
 
 - **`headless`** (`core` tier): what an agent needs without the IDE — the four engines,
   `artifacts`, `chat`, `kill`, `labels` and `setup`.
-- **`ide`** (`core` + `ide` tiers): `headless` plus the tmux IDE, home, picker, spawn, edit,
+- **`ui`** (`core` + `ui` tiers): `headless` plus the tmux IDE, home, picker, spawn, edit,
   assistant, attention, graph, timeline, board, layouts, switch, keymap, nuke and home-themes.
-- **`full`** (all three tiers, the default): `ide` plus `mockup`, `tour` and `tutor`.
+- **`full`** (all three tiers, the default): `ui` plus `mockup`, `tour` and `tutor`.
 
 ```sh
 ./install                          # interactive checklist: 1/2/3 pick a preset, space toggles a row
-./install --preset ide             # headless, ide, full, or a custom preset in ~/.config/tx-ide/presets/
+./install --preset ui              # headless, ui, full, or a custom preset in ~/.config/tx-ide/presets/
 ./install --plugins mockup,tour    # exactly these plugins and what they require
 ./install --yes                    # non-interactive: full
 ./install --link-dotfiles          # also link ~/.config/nvim, ~/.tmux.conf and the IDE keys to config/
@@ -231,8 +231,8 @@ See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop
 
 | keys | does |
 |---|---|
-| `prefix+\|` | split side by side in the current pane’s directory (`ide`) |
-| `prefix+-` | split top and bottom in the current pane’s directory (`ide`) |
+| `prefix+\|` | split side by side in the current pane’s directory (`ui`) |
+| `prefix+-` | split top and bottom in the current pane’s directory (`ui`) |
 | `prefix+m` | the home in a popup (`home`) |
 | `prefix+t` | the session picker: `Enter` attach here, `f` focus, `a` attach to pane, `p` popup (`picker`) |
 | `prefix+n` | new-agent form (`spawn`) |
@@ -249,11 +249,11 @@ See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop
 | `prefix+Space` | jump to the next agent that needs you (`attention`) |
 | `prefix+P` | switch plugins on and off (`switch`) |
 | `prefix+?` | interactive keyboard of every prefix binding (`keymap`) |
-| `prefix+s` | switch views or local tx instances in a tree (`ide`) |
+| `prefix+s` | switch views or local tx instances in a tree (`ui`) |
 | `prefix+S` | refresh pane labels, then `choose-tree` (`labels`) |
-| `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ide`) |
-| `C-u` / `C-d` | page an agent's scrollback (`ide`) |
-| `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ide`) |
+| `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ui`) |
+| `C-u` / `C-d` | page an agent's scrollback (`ui`) |
+| `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ui`) |
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 
 In the home: `j`/`k` move, `Enter` attaches (or resumes an ended agent), `→`/`←` unfold history,
@@ -404,7 +404,7 @@ One Cargo workspace of 30 crates:
 - **`tx-core`**: agent records, lifecycle, messaging, harness, plugin host & SDK, and the `tx` and
   `txi` binaries. Links no plugins; `tx` dispatches plugin verbs by `exec`ing each plugin's binary.
 - **`tx-client`**: the shared tmux, views, theme, fzf and nvim layer used by IDE plugins.
-- **`plugins/*`**: 27 standalone plugin bundles across `core`, `ide` and `extra` tiers (plus
+- **`plugins/*`**: 27 standalone plugin bundles across `core`, `ui` and `extra` tiers (plus
   `plugins/home-backdrop` shared by `home` and `home-themes`), each with a `plugin.yaml` manifest,
   binary and resources.
 

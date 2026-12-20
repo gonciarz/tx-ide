@@ -907,7 +907,7 @@ mod tests {
         let program = [
             (APPNAME_ENV, "tx-ide"),
             ("TX_DATA_DIR", "/d"),
-            ("TX_PLUGIN_ID", "ide"),
+            ("TX_PLUGIN_ID", "ui"),
             (PLUGIN_GIVEN_ENV, "TX_DATA_DIR::TX_PLUGIN_ID:"),
         ];
         let config = config(&Global::default(), &program);

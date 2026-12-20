@@ -365,8 +365,8 @@ fn a_program_not_on_the_path_is_a_warning_and_the_run_is_clean() {
 #[test]
 fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
     let cli = clean();
-    // `ide` is installed: its entry names a plugin.
-    cli.write_yaml("plugins:\n  pikcer: {}\n  hooks: {}\n  ide: { enabled: true }\n");
+    // `ui` is installed: its entry names a plugin; `ide` is retired.
+    cli.write_yaml("plugins:\n  pikcer: {}\n  hooks: {}\n  ide: {}\n  ui: { enabled: true }\n");
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
     assert_eq!(outcome.code, 0, "{}", outcome.out);
     let config = cli.state().join("config.yaml");
@@ -375,7 +375,7 @@ fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
         .into_iter()
         .filter(|l| l.contains("warning"))
         .collect();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
     assert_eq!(
         warnings[0],
         format!(
@@ -385,6 +385,13 @@ fn an_entry_that_names_no_plugin_is_a_warning_and_a_retired_one_says_why() {
     );
     assert_eq!(
         warnings[1],
+        format!(
+            "{}: warning: plugins.ide: no such plugin (retired: renamed ui; an old ide entry no longer configures anything)",
+            config.display()
+        )
+    );
+    assert_eq!(
+        warnings[2],
         format!(
             "{}: warning: plugins.pikcer: no such plugin (did you mean \"picker\"?)",
             config.display()

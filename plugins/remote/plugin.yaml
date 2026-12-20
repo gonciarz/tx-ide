@@ -1,8 +1,8 @@
 api: 1
 id: remote
 description: Remote agents over persistent stdio-over-SSH rendered natively in local tmux.
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [ssh, tmux]
 
 verbs:

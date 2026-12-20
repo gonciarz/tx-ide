@@ -547,7 +547,7 @@ fn the_bundle_is_the_shipped_plugin_and_its_verb_is_its_program() {
     assert_eq!(row["origin"], "shipped");
     assert_eq!(row["status"], "active");
     assert_eq!(row["tier"], "extra");
-    assert_eq!(row["requires"], serde_json::json!(["ide"]));
+    assert_eq!(row["requires"], serde_json::json!(["ui"]));
     assert_eq!(row["verbs"], serde_json::json!(["tutor"]));
     let help = cli.ok(&["help"]);
     assert_eq!(

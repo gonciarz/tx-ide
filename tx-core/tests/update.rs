@@ -471,14 +471,15 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
         );
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "4\n"
+            "5\n"
         );
         let again = stdout(&sandbox.update(&["--link"]));
         assert!(
             !again.contains("update 1:")
                 && !again.contains("update 2:")
                 && !again.contains("update 3:")
-                && !again.contains("update 4:"),
+                && !again.contains("update 4:")
+                && !again.contains("update 5:"),
             "{again}"
         );
         assert!(!again.contains("respawn running agents"), "{again}");
@@ -515,7 +516,7 @@ fn an_older_install_leaves_the_users_tmux_conf_alone() {
         }
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "4\n"
+            "5\n"
         );
     }
 }
@@ -544,7 +545,7 @@ fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.data().join("agents")).unwrap();
-    let warning = "tx: 4 update steps pending: run tx update";
+    let warning = "tx: 5 update steps pending: run tx update";
     assert!(stderr(&sandbox.run(&["plugins"])).contains(warning));
     assert!(sandbox.run(&["update"]).status.success());
     assert!(!stderr(&sandbox.run(&["plugins"])).contains(warning));
@@ -757,7 +758,7 @@ const FRAGMENT: &str = "#!/usr/bin/env bash\n# keys: H\ntmux bind H display-mess
 fn cores_roles_and_harness_are_published_without_a_plugin() {
     let sandbox = Sandbox::new();
     let out = sandbox.ok(&["update"]);
-    assert!(!out.contains("ide:"), "{out}");
+    assert!(!out.contains("ui:"), "{out}");
     for file in [
         "harness/roles/COMMON.md",
         "harness/skills/tx-sessions/SKILL.md",
@@ -874,4 +875,50 @@ fn a_resource_a_plugin_lists_and_lacks_is_named_and_the_rest_is_published() {
         stdout(&output).ends_with("later: ran\n"),
         "the updaters still ran"
     );
+}
+
+#[test]
+fn step_five_migrates_config_yaml_and_polarity_file_on_tx_update() {
+    let sandbox = Sandbox::new();
+    sandbox.bundle("ui");
+    std::fs::create_dir_all(sandbox.data().join("agents")).unwrap();
+    std::fs::write(sandbox.data().join("update-version"), "4\n").unwrap();
+    let config_file = sandbox.path("config/config.yaml");
+    std::fs::create_dir_all(config_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config_file,
+        "# user config\nplugins:\n  ide:\n    settings:\n      default_view: work\n",
+    )
+    .unwrap();
+    let old_polarity = sandbox.data().join("plugins/ide/terminal-background");
+    std::fs::create_dir_all(old_polarity.parent().unwrap()).unwrap();
+    std::fs::write(&old_polarity, "light").unwrap();
+
+    let output = sandbox.update(&["--link"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!(
+            "update 5: the ide plugin was renamed to ui: rename plugins.ide to plugins.ui in config.yaml: renamed plugins.ide to plugins.ui in {}\n",
+            config_file.display()
+        )),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_file).unwrap(),
+        "# user config\nplugins:\n  ui:\n    settings:\n      default_view: work\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.data().join("plugins/ui/terminal-background")).unwrap(),
+        "light"
+    );
+    assert!(!old_polarity.exists());
+    assert_eq!(
+        std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
+        "5\n"
+    );
+
+    let again = stdout(&sandbox.update(&["--link"]));
+    assert!(!again.contains("update 5:"), "{again}");
 }

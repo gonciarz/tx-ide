@@ -1,7 +1,7 @@
 api: 1
 id: tune
 description: What shapes an agent — measured, and switched on and off by name.
-tier: ide
+tier: ui
 settings:
   keys:
     open: u                      # prefix+u: the tune screen for the agent in the pane

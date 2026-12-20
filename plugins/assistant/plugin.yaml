@@ -1,7 +1,7 @@
 api: 1
 id: assistant
 description: "The tx-assistant agent session (`assistant warm`, `assistant new`, `assistant ask`)."
-tier: ide
+tier: ui
 requires: [engine-claude]
 needs: [claude, git]
 settings:

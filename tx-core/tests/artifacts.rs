@@ -141,7 +141,7 @@ fn the_bundles_are_the_shipped_plugins_and_their_verbs_are_their_programs() {
             "id": "tour", "status": "active", "detail": null, "origin": "shipped",
             "directory": common_cli::shipped().join("tour"),
             "description": "Code tours, artifacts of kind `tour` opened as nvim views of their stops.",
-            "tier": "extra", "requires": ["artifacts", "ide", "nvim"], "needs": ["nvim"],
+            "tier": "extra", "requires": ["artifacts", "ui", "nvim"], "needs": ["nvim"],
             "verbs": ["tour"], "engine": null,
         })
     );

@@ -1,8 +1,8 @@
 api: 1
 id: attention
 description: The agents that need the operator, on the status line, notified, and one key away (prefix+Space).
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 settings:
   finished: own                  # which finished agents are marked: own (the ones you started), all, none
   message: true                  # a line on the terminal's status line

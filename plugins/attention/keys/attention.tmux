@@ -9,7 +9,7 @@
 #                   shows it, else a popup
 #   status-left     the `tx` chip, then at most 2 marked agents and `+N` overflow
 #                   (`@tx-attention-bar`), styled via `@tx-attention-style` / `@tx-muted-style`
-#   @tx-swarm       the running agents counted by state, shown by the ide's status-right
+#   @tx-swarm       the running agents counted by state, shown by the ui's status-right
 #   focus hooks     a finished agent stops needing you once you look at it
 #
 # A mark is the session option @tx-attention, `<need> <since>`, set and taken back by the

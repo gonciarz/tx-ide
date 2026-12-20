@@ -91,7 +91,7 @@ form, a theme file that is missing or has an unknown key: `tx update` fails with
 leaves the previous theme files as they were.
 
 ```text
-tx: update: ide: theme: unknown role `acent` (the roles are text, muted, rule, …)
+tx: update: ui: theme: unknown role `acent` (the roles are text, muted, rule, …)
 ```
 
 ## The frame in tmux
@@ -124,7 +124,7 @@ whether colour is allowed, then the terminal's background, then the colour depth
   0.29 otherwise writes a reset after the attributes and wipes them.)
 - **Background.** tmux tells tx through its `client-dark-theme` and `client-light-theme` hooks,
   which run `tx _theme-apply dark|light`; `tx update` asks the attached clients. The answer is
-  recorded in `<data>/plugins/ide/terminal-background`, which is where a screen started later
+  recorded in `<data>/plugins/ui/terminal-background`, which is where a screen started later
   reads it. `TX_THEME_POLARITY=dark|light` overrides it. Needs tmux 3.6.
 - **Depth.** `TX_COLORS` (`truecolor`, `256`, `16`, `none`), else `COLORTERM` and `TERM`.
 

@@ -1,8 +1,8 @@
 api: 1
 id: board
 description: A GitHub issue board in the terminal (ratatui), with the tx agents on each issue, prefix+b.
-tier: ide
-requires: [ide]
+tier: ui
+requires: [ui]
 needs: [gh, git]
 settings:
   repository: null               # OWNER/NAME; null: the repository of the pane's checkout

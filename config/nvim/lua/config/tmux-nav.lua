@@ -1,5 +1,5 @@
 -- <C-h/j/k/l>: nvim splits first, then tmux panes — the nvim half of the IDE's navigation
--- keys (tx-client's keys/ide.tmux). At the tabpage edge, hand off to tmux-nav, which walks out
+-- keys (tx-client's keys/ui.tmux). At the tabpage edge, hand off to tmux-nav, which walks out
 -- of nested client-in-a-pane sessions.
 
 local M = {}

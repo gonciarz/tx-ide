@@ -24,7 +24,7 @@ use crate::presets::Bundles;
 const CUSTOM: &str = "custom";
 const NOTHING: &str = "tx setup: nothing is selected (tick a plugin, or q to leave)";
 const LINK_DOTFILES: &str = "link ~/.config/nvim, ~/.tmux.conf and the IDE keys to this checkout";
-const KEYS: &str = "j/k move   space toggle   1 headless   2 ide   3 full   enter accept   q leave";
+const KEYS: &str = "j/k move   space toggle   1 headless   2 ui   3 full   enter accept   q leave";
 
 /// What a key did.
 #[derive(Debug, PartialEq, Eq)]
@@ -337,10 +337,10 @@ mod tests {
                 KEYS,
                 "",
                 "› [x] engine  core   The engine plugin.",
-                "  [x] home    ide    The home plugin.",
-                "  [x] ide     ide    The ide plugin.",
+                "  [x] home    ui     The home plugin.",
                 "  [x] labels  core   The labels plugin.  needs tx-setup-no-such-program (not found)",
                 "  [x] themes  extra  The themes plugin.",
+                "  [x] ui      ui     The ui plugin.",
                 "  [ ] link ~/.config/nvim, ~/.tmux.conf and the IDE keys to this checkout",
             ]
         );
@@ -365,8 +365,8 @@ mod tests {
         assert_eq!(wizard.ticked, set(&["engine", "labels"]));
         assert_eq!(wizard.preset(), Some("headless"));
         press(&mut wizard, "2");
-        assert_eq!(wizard.ticked, set(&["engine", "home", "ide", "labels"]));
-        assert_eq!(wizard.preset(), Some("ide"));
+        assert_eq!(wizard.ticked, set(&["engine", "home", "labels", "ui"]));
+        assert_eq!(wizard.preset(), Some("ui"));
         press(&mut wizard, " ");
         assert_eq!(wizard.preset(), None);
         assert!(screen(&wizard)[0].starts_with("tx setup: custom "));
@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn of_two_presets_with_the_same_set_the_one_last_picked_is_named() {
         let (directory, _) = source();
-        for id in ["ide", "home", "themes"] {
+        for id in ["ui", "home", "themes"] {
             std::fs::remove_dir_all(directory.path().join(id)).unwrap();
         }
         let (bundles, _) = Bundles::read(directory.path()).unwrap();
@@ -389,14 +389,14 @@ mod tests {
             "all three hold the two core plugins"
         );
         press(&mut wizard, "2");
-        assert_eq!(wizard.preset(), Some("ide"));
-        assert!(screen(&wizard)[0].starts_with("tx setup: ide "));
+        assert_eq!(wizard.preset(), Some("ui"));
+        assert!(screen(&wizard)[0].starts_with("tx setup: ui "));
         press(&mut wizard, " ");
         assert_eq!(wizard.preset(), None);
         press(&mut wizard, " ");
         assert_eq!(
             wizard.preset(),
-            Some("ide"),
+            Some("ui"),
             "the ticks equal its set again"
         );
         press(&mut wizard, "1");
@@ -409,15 +409,15 @@ mod tests {
         let presets = resolved(&bundles);
         let mut wizard = Wizard::new(&bundles, &presets, "full", |_| true);
         wizard.ticked.clear();
-        press(&mut wizard, "jjjj ");
-        assert_eq!(wizard.ticked, set(&["home", "ide", "themes"]));
+        press(&mut wizard, "jjj ");
+        assert_eq!(wizard.ticked, set(&["home", "themes", "ui"]));
         let screen_text = screen(&wizard).join("\n");
         assert!(
             screen_text.contains("themes requires home: added"),
             "{screen_text}"
         );
         assert!(
-            screen_text.contains("home requires ide: added"),
+            screen_text.contains("home requires ui: added"),
             "{screen_text}"
         );
         let missing = format!(
@@ -425,11 +425,11 @@ mod tests {
             directory.path().display()
         );
         assert!(screen_text.contains(&missing[..60]), "{screen_text}");
-        press(&mut wizard, "kk ");
+        press(&mut wizard, "j ");
         assert_eq!(
             wizard.ticked,
             set(&[]),
-            "ide went, and home and themes with it"
+            "ui went, and home and themes with it"
         );
     }
 

@@ -1,7 +1,7 @@
 api: 1
-id: ide
+id: ui
 description: "The tmux IDE: the server config `tx update` composes, `ui attach` and `ui view`."
-tier: ide
+tier: ui
 needs: [tmux]
 settings:
   default_view: home             # the view `tx ui attach` lands on without a name
@@ -25,53 +25,53 @@ settings:
 verbs:
   - name: ui
     usage: "ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts"
-    bin: tx-ide
+    bin: tx-ui
     args: [ui]
   - name: _resource
     usage: "_resource NAME   print a plugin resource (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_resource]
   - name: _theme-apply
     usage: "_theme-apply [dark|light]   regenerate and source theme.tmux and theme.lua (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_theme-apply]
   - name: _show-session
     usage: "_show-session <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_show-session]
   - name: _attach-to-pane
     usage: "_attach-to-pane <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_attach-to-pane]
   - name: _refresh-screen-tags
     usage: "_refresh-screen-tags   number attached terminal windows (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_refresh-screen-tags]
   - name: _focus-adjacent-screen
     usage: "_focus-adjacent-screen {L|R} <pane> [<client_tty>]   focus the next terminal window (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_focus-adjacent-screen]
   # Older running servers still have these commands in their bindings.
   - name: _show
     usage: "_show <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_show]
   - name: _attach-into
     usage: "_attach-into <client> <session> <pane>   attach a session into a pane (attach-to's Enter, internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_attach-into]
   - name: _screen
     usage: "_screen tag | hop {L|R} <pane> [<client_tty>]   number or focus screens across terminal windows (internal)"
-    bin: tx-ide
+    bin: tx-ui
     args: [_screen]
 
 update:
-  bin: tx-ide
+  bin: tx-ui
   args: [--tx-update]
 
 resources:
   - conf/tmux.conf
-  - keys/ide.tmux
+  - keys/ui.tmux
   - bin/tmux-nav
   - bin/tmux-system-resources
   - harness/roles/COMMON.d/navigation.md

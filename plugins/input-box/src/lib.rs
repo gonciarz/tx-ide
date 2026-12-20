@@ -59,6 +59,8 @@ pub struct Settings {
     pub message_times: bool,
     #[serde(default = "default_true")]
     pub background_tasks: bool,
+    #[serde(default = "default_true")]
+    pub sticky_message: bool,
     #[serde(default)]
     pub keys: Value,
 }
@@ -80,6 +82,7 @@ impl Default for Settings {
             show_host: true,
             message_times: true,
             background_tasks: true,
+            sticky_message: true,
             keys: Value::Null,
         }
     }
@@ -200,13 +203,14 @@ impl Verb for CliVerb {
             "status" => {
                 let _ = writeln!(
                     io.stdout,
-                    "position: {}\nauto_open: {}\ntoggle_key: {}\nshow_host: {}\nmessage_times: {}\nbackground_tasks: {}",
+                    "position: {}\nauto_open: {}\ntoggle_key: {}\nshow_host: {}\nmessage_times: {}\nbackground_tasks: {}\nsticky_message: {}",
                     self.0.position.as_str(),
                     self.0.auto_open,
                     self.0.toggle_key,
                     self.0.show_host,
                     self.0.message_times,
                     self.0.background_tasks,
+                    self.0.sticky_message,
                 );
                 let running = core.list_agents_full(&ListFilter::new().running())?;
                 for agent in running {
@@ -331,6 +335,7 @@ impl Verb for ViewerVerb {
             plugin_data_dir: core.config().plugin_data_dir(PLUGIN_ID),
             message_times: self.0.message_times,
             background_tasks: self.0.background_tasks,
+            sticky_message: self.0.sticky_message,
         };
         viewer::run(config).map_err(VerbError::Failed)
     }

@@ -35,6 +35,7 @@ const DRAFT_STABLE_SECONDS: f64 = 0.4;
 const EMPTY_STABLE_SECONDS: f64 = 1.0;
 const OPENED_PILL_SECONDS: f64 = 2.0;
 const BACKGROUND_STALE_SECONDS: f64 = 30.0;
+const MAX_STICKY_ROWS: usize = 2;
 
 pub struct ViewerConfig {
     pub core_config: CoreConfig,
@@ -48,6 +49,7 @@ pub struct ViewerConfig {
     pub plugin_data_dir: PathBuf,
     pub message_times: bool,
     pub background_tasks: bool,
+    pub sticky_message: bool,
 }
 
 pub fn run(config: ViewerConfig) -> Result<i32, String> {
@@ -159,6 +161,7 @@ struct Viewer {
     mouse_regex: Regex,
     pulled_path: PathBuf,
     background_enabled: bool,
+    sticky_message: bool,
     scroll_rx: Receiver<ScrollbackEvent>,
     meta_rx: Receiver<MetadataEvent>,
 
@@ -225,6 +228,7 @@ impl Viewer {
             mouse_regex: Regex::new(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])").expect("mouse regex"),
             pulled_path,
             background_enabled: config.background_tasks,
+            sticky_message: config.sticky_message,
             scroll_rx,
             meta_rx,
             status: None,
@@ -826,6 +830,13 @@ impl Viewer {
         if height < 1 {
             return 1;
         }
+        if self.resized {
+            self.box_above = self
+                .server
+                .output_lossy(&["display", "-p", "-t", &self.own_pane, "#{pane_at_top}"])
+                .trim()
+                == "0";
+        }
         let (lines, worth, waiting) = self.compose();
         let messages = self.messages(&lines);
         let latest = messages
@@ -918,6 +929,7 @@ impl Viewer {
         self.frame_top = top_line.unwrap_or_else(|| end.saturating_sub(height));
         self.publish_message_label(&messages, &lines);
 
+        let mut sticky_rows = 0_usize;
         let mut frame: Vec<String> = if let Some(top) = top_line {
             let slice_end = (top + height).min(lines.len());
             let mut built: Vec<String> = lines[top..slice_end]
@@ -927,11 +939,17 @@ impl Viewer {
             built.resize(height, String::new());
             built
         } else {
-            let start = end.saturating_sub(height);
-            let built: Vec<String> = lines[start..end]
-                .iter()
-                .map(|line| fit(line, width))
-                .collect();
+            let base_start = end.saturating_sub(height);
+            let sticky = if self.sticky_message && self.box_above {
+                sticky_header_lines(&lines, &messages, base_start, width, height)
+            } else {
+                Vec::new()
+            };
+            sticky_rows = sticky.len();
+            let body_height = height.saturating_sub(sticky_rows);
+            let start = end.saturating_sub(body_height);
+            let mut built = sticky;
+            built.extend(lines[start..end].iter().map(|line| fit(line, width)));
             let pad = height.saturating_sub(built.len());
             if pad > 0 {
                 let mut padded = vec![String::new(); pad];
@@ -945,14 +963,11 @@ impl Viewer {
         self.frame_lines = frame.clone();
         self.frame_width = width;
 
-        if self.resized {
-            self.box_above = self
-                .server
-                .output_lossy(&["display", "-p", "-t", &self.own_pane, "#{pane_at_top}"])
-                .trim()
-                == "0";
-        }
-        let pill_row = if self.box_above { 0 } else { height - 1 };
+        let pill_row = if self.box_above {
+            sticky_rows.min(height - 1)
+        } else {
+            height - 1
+        };
         let mut column = width as isize;
         let pills = self.pills(&lines, worth, waiting);
         for (style, label) in pills.into_iter().rev() {
@@ -988,5 +1003,100 @@ impl Viewer {
         }
         self.previous_frame = frame;
         height
+    }
+}
+
+fn background_sgr_regex() -> &'static Regex {
+    static REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    REGEX.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*48[;:]").expect("background sgr regex"))
+}
+
+/// Returns the active user message's prompt line(s) to glue under the top input bar when the
+/// prompt itself has scrolled above `top_index`, capped to `MAX_STICKY_ROWS`.
+fn sticky_header_lines(
+    lines: &[String],
+    messages: &[usize],
+    top_index: usize,
+    width: usize,
+    height: usize,
+) -> Vec<String> {
+    if height < 4 {
+        return Vec::new();
+    }
+    let Some(message_position) = messages.iter().rposition(|&index| index <= top_index) else {
+        return Vec::new();
+    };
+    let message_index = messages[message_position];
+    if message_index >= top_index {
+        return Vec::new();
+    }
+
+    let next_message = messages
+        .get(message_position + 1)
+        .copied()
+        .unwrap_or(lines.len());
+    let has_background = background_sgr_regex().is_match(&lines[message_index]);
+    let mut prompt_end = message_index + 1;
+    while prompt_end < next_message {
+        let candidate = &lines[prompt_end];
+        let text = plain(candidate);
+        if text.is_empty() {
+            break;
+        }
+        let is_continuation = if has_background {
+            background_sgr_regex().is_match(candidate)
+        } else {
+            text.starts_with("  ")
+        };
+        if !is_continuation {
+            break;
+        }
+        prompt_end += 1;
+    }
+
+    let cap = MAX_STICKY_ROWS.min(height / 3).max(1);
+    let total_prompt_rows = prompt_end - message_index;
+    let shown_rows = total_prompt_rows.min(cap);
+    let mut sticky: Vec<String> = lines[message_index..message_index + shown_rows]
+        .iter()
+        .map(|line| fit(line, width))
+        .collect();
+    if total_prompt_rows > shown_rows
+        && let Some(last) = sticky.last_mut()
+    {
+        let trimmed = fit(last, width.saturating_sub(1));
+        *last = format!("{trimmed}…");
+    }
+    sticky
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticky_header_is_empty_when_prompt_is_already_at_top() {
+        let lines = vec![
+            "\x1b[48;5;236m❯ hello".to_owned(),
+            "answer 1".to_owned(),
+            "answer 2".to_owned(),
+        ];
+        assert!(sticky_header_lines(&lines, &[0], 0, 80, 20).is_empty());
+    }
+
+    #[test]
+    fn sticky_header_glues_prompt_and_caps_multiline_with_ellipsis() {
+        let lines = vec![
+            "\x1b[48;5;236m❯ first line".to_owned(),
+            "\x1b[48;5;236m  second line".to_owned(),
+            "\x1b[48;5;236m  third line".to_owned(),
+            "".to_owned(),
+            "answer 1".to_owned(),
+            "answer 2".to_owned(),
+        ];
+        let sticky = sticky_header_lines(&lines, &[0], 4, 80, 20);
+        assert_eq!(sticky.len(), 2);
+        assert_eq!(plain(&sticky[0]), "❯ first line");
+        assert!(plain(&sticky[1]).ends_with('…'));
     }
 }

@@ -11,6 +11,7 @@ settings:
   show_host: true                # show the host ("local") in the divider rule
   message_times: true            # show send timestamps on the scrolled-back message counter
   background_tasks: true         # show running subagents and background shells in the divider rule
+  sticky_message: true           # glue the active message's prompt under the top input bar while reading its reply
   keys:
     open: null                   # optional prefix+<key> to open the input-box view for the active agent
 

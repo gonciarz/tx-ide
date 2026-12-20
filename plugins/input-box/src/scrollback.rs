@@ -21,6 +21,7 @@ const SETTLE_DURATION: Duration = Duration::from_secs(1);
 pub enum ScrollbackEvent {
     Reset,
     Lines(Vec<String>),
+    PaneGone,
 }
 
 pub fn spawn(
@@ -138,7 +139,8 @@ impl Recorder {
             &self.pane,
             "#{history_size} #{pane_width}",
         ]) else {
-            return true;
+            let _ = self.sender.send(ScrollbackEvent::PaneGone);
+            return false;
         };
         let mut parts = metrics.split_whitespace();
         let (Some(history_str), Some(width_str)) = (parts.next(), parts.next()) else {

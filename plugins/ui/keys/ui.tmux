@@ -116,7 +116,7 @@ while read -r action direction edge; do
 bind -n '$key' if -F '$nav_pass' {
   send-keys '$key'
 } {
-  if -F '#{$edge}' {
+  if -F '#{||:#{$edge},#{@tx-input-box}}' {
     run-shell -b "$NAV $direction #{pane_id} #{client_tty}"
   } {
     select-pane -$direction

@@ -11,23 +11,90 @@
 -- for. Sending is the ONLY thing that empties the queue, so a mistyped or
 -- abandoned prompt can never cost the operator questions they had banked.
 --
--- Delivery goes through `tx send <id> --via <label>`, which wraps the body in the
--- <from-user session="<label>"> operator envelope. The label is the tmux session
--- hosting this nvim when it is a tx-client view (@tx-view), else the buffer's file
--- name. The argv form of vim.system runs no shell, so a question containing quotes
--- or $ reaches the target verbatim.
+-- Delivery goes through `tx send --via <label> <id> -- <body>` for local agents and
+-- `tx remote send --via <label> <host>:<agent> -- <body>` for remote agents, both of
+-- which wrap the body in the <from-user session="<label>"> operator envelope. The
+-- label is the tmux session hosting this nvim when it is a tx-client view (@tx-view),
+-- else the remote artifact reference or the buffer's file name. The argv form of
+-- vim.system runs no shell, so a question containing quotes or $ reaches the target
+-- verbatim.
 --
--- Agent discovery is `tx ls --json`: the live agents, each {id, name, state,
--- working_directory, tags}.
+-- Agent discovery merges local live agents (`tx ls --json`) with cached remote agents
+-- (`<TX_CACHE_DIR>/remotes/<host>.json`) and, in a remote artifact view, its owner
+-- (`@tx-remote-artifact-owner`) without blocking on SSH.
 
--- the live agents, as tx lists them
+local MAX_QUOTED_LINE_WIDTH = 200
+
+local function tx_binary()
+  if vim.env.TX_BIN and vim.env.TX_BIN ~= "" then
+    return vim.env.TX_BIN
+  end
+  return "tx"
+end
+
+local function tx_cache_directory()
+  if vim.env.TX_CACHE_DIR and vim.env.TX_CACHE_DIR ~= "" then
+    return vim.env.TX_CACHE_DIR
+  end
+  local base = (vim.env.XDG_CACHE_HOME and vim.env.XDG_CACHE_HOME ~= "")
+    and vim.env.XDG_CACHE_HOME
+    or (vim.env.HOME .. "/.cache")
+  local appname = (vim.env.TX_APPNAME and vim.env.TX_APPNAME ~= "")
+    and vim.env.TX_APPNAME
+    or "tx-ide"
+  return base .. "/" .. appname
+end
+
+local function non_empty_string(value)
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return nil
+end
+
+local function read_json_file(path)
+  if vim.fn.filereadable(path) ~= 1 then
+    return nil
+  end
+  local content = table.concat(vim.fn.readfile(path), "\n")
+  local ok, decoded = pcall(vim.json.decode, content)
+  if not ok or type(decoded) ~= "table" then
+    return nil
+  end
+  return decoded
+end
+
+-- Snacks.input can return several lines; nvim_buf_set_lines rejects a newline in a line.
+local function flatten(text)
+  return (vim.trim(text):gsub("%s*\n%s*", " "))
+end
+
+local function truncate_text(text, width)
+  text = flatten(text)
+  if vim.fn.strdisplaywidth(text) <= width then
+    return text
+  end
+  local character_count = math.max(vim.fn.strchars(text) - 1, 0)
+  local truncated = vim.fn.strcharpart(text, 0, character_count)
+  while character_count > 0 and vim.fn.strdisplaywidth(truncated) > width - 1 do
+    character_count = character_count - 1
+    truncated = vim.fn.strcharpart(text, 0, character_count)
+  end
+  return truncated .. "…"
+end
+
+-- the live local agents, as tx lists them
 local function live_agents()
-  local result = vim.system({ "tx", "ls", "--json" }, { text = true }):wait()
+  local result = vim.system({ tx_binary(), "ls", "--json" }, { text = true }):wait()
   if result.code ~= 0 then
     vim.notify("tx ls --json failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
     return {}
   end
-  return vim.json.decode(result.stdout)
+  local ok, decoded = pcall(vim.json.decode, result.stdout or "")
+  if not ok or type(decoded) ~= "table" then
+    return {}
+  end
+  return decoded
 end
 
 -- the agent this nvim runs in, when it runs in one
@@ -40,8 +107,138 @@ local function me(agents)
   return nil
 end
 
--- every live agent but me, agents sharing one of my tags sorted first
-local function targets()
+local function make_remote_target(host, agent_name, remote_tag, agent_tags, working_directory)
+  local qualified = host .. ":" .. agent_name
+  local effective_tag = non_empty_string(remote_tag) or ("remote:" .. host)
+  local tags = { effective_tag }
+  if type(agent_tags) == "table" then
+    for _, tag in ipairs(agent_tags) do
+      if type(tag) == "string" and tag ~= "" and tag ~= effective_tag then
+        tags[#tags + 1] = tag
+      end
+    end
+  end
+  return {
+    id = "remote:" .. qualified,
+    name = qualified,
+    target = qualified,
+    host = host,
+    agent_name = agent_name,
+    tags = tags,
+    working_directory = non_empty_string(working_directory),
+    sibling = false,
+    remote = true,
+  }
+end
+
+-- Pure local-disk read of cached remote agents under <TX_CACHE_DIR>/remotes/<host>.json.
+local function cached_remote_agents(remote_context)
+  local remotes_directory = tx_cache_directory():gsub("/+$", "") .. "/remotes"
+  local list = {}
+  local seen = {}
+  local loaded_hosts = {}
+
+  local function add_target(target)
+    if not seen[target.target] then
+      seen[target.target] = true
+      list[#list + 1] = target
+    end
+  end
+
+  if vim.fn.isdirectory(remotes_directory) == 1 then
+    for _, path in ipairs(vim.fn.globpath(remotes_directory, "*.json", false, true)) do
+      if not path:match("%-timeline%.json$") then
+        local cache = read_json_file(path)
+        local host = cache and non_empty_string(cache.host)
+        if host and type(cache.agents) == "table" then
+          loaded_hosts[host] = true
+          for _, entry in ipairs(cache.agents) do
+            local agent = type(entry) == "table" and entry.agent or nil
+            local agent_name = type(agent) == "table" and non_empty_string(agent.name) or nil
+            if agent_name and agent.state ~= "ended" then
+              local entry_host = non_empty_string(entry.host) or host
+              add_target(make_remote_target(
+                entry_host,
+                agent_name,
+                entry.remote_tag,
+                agent.tags,
+                agent.working_directory
+              ))
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Cold-cache fallback for a remote artifact's host: read live_agents from any
+  -- artifacts-menu-*.json cache written by `prefix+a` and kick off an async sync.
+  if remote_context and remote_context.host then
+    local host = remote_context.host
+    if not loaded_hosts[host] then
+      local host_directory = remotes_directory .. "/" .. host
+      if vim.fn.isdirectory(host_directory) == 1 then
+        for _, menu_path in ipairs(vim.fn.globpath(host_directory, "artifacts-menu-*.json", false, true)) do
+          local menu_cache = read_json_file(menu_path)
+          if menu_cache and type(menu_cache.live_agents) == "table" then
+            for _, agent in ipairs(menu_cache.live_agents) do
+              local agent_name = type(agent) == "table" and non_empty_string(agent.name) or nil
+              if agent_name and agent.state ~= "ended" then
+                add_target(make_remote_target(
+                  host,
+                  agent_name,
+                  menu_cache.remote_tag,
+                  agent.tags,
+                  agent.working_directory
+                ))
+              end
+            end
+          end
+        end
+      end
+    end
+    local owner_was_missing = remote_context.owner and not seen[remote_context.owner] or false
+    if owner_was_missing then
+      local owner_host, owner_agent = remote_context.owner:match("^([^:]+):(.+)$")
+      if owner_host and owner_agent then
+        add_target(make_remote_target(owner_host, owner_agent))
+      end
+    end
+    if not loaded_hosts[host] or owner_was_missing then
+      vim.system({ tx_binary(), "_remote-sync", "--host", host }, { text = true })
+    end
+  end
+
+  return list
+end
+
+local function target_rank(target, remote_context)
+  if remote_context and remote_context.host then
+    if target.remote and remote_context.owner and target.target == remote_context.owner then
+      return 1
+    end
+    if target.remote and target.host == remote_context.host then
+      return 2
+    end
+    if not target.remote and target.sibling then
+      return 3
+    end
+    if not target.remote then
+      return 4
+    end
+    return 5
+  end
+  if not target.remote and target.sibling then
+    return 1
+  end
+  if not target.remote then
+    return 2
+  end
+  return 3
+end
+
+-- every live local agent (but me) plus cached remote agents, sorted for the active context
+local function targets(remote_context)
   local agents = live_agents()
   local self_agent = me(agents) or {}
   local my_tags = self_agent.tags or {}
@@ -49,7 +246,7 @@ local function targets()
   for _, agent in ipairs(agents) do
     if agent.id ~= self_agent.id then
       local shared = false
-      for _, tag in ipairs(agent.tags) do
+      for _, tag in ipairs(agent.tags or {}) do
         if vim.tbl_contains(my_tags, tag) then
           shared = true
         end
@@ -57,17 +254,23 @@ local function targets()
       list[#list + 1] = {
         id = agent.id,
         name = agent.name,
-        tags = agent.tags,
+        tags = agent.tags or {},
         working_directory = agent.working_directory,
         sibling = shared,
+        remote = false,
       }
     end
   end
-  table.sort(list, function(a, b)
-    if a.sibling ~= b.sibling then
-      return a.sibling
+  for _, remote_target in ipairs(cached_remote_agents(remote_context)) do
+    list[#list + 1] = remote_target
+  end
+  table.sort(list, function(left, right)
+    local left_rank = target_rank(left, remote_context)
+    local right_rank = target_rank(right, remote_context)
+    if left_rank ~= right_rank then
+      return left_rank < right_rank
     end
-    return a.name < b.name
+    return left.name < right.name
   end)
   return list
 end
@@ -83,30 +286,109 @@ local function view_metadata()
     "-p",
     "-t",
     vim.env.TMUX_PANE,
-    "#{session_name}\t#{@tx-view}\t#{@tx-view-parent}",
+    "#{session_name}\t#{@tx-view}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-remote-artifact-owner}",
   }, { text = true }):wait()
   if result.code ~= 0 then
     return nil
   end
   local line = (result.stdout or ""):gsub("\r?\n$", "")
-  local session_name, view, parent_id = line:match("^([^\t]*)\t([^\t]*)\t(.*)$")
-  if view ~= "1" then
+  local fields = vim.split(line, "\t", { plain = true })
+  if fields[2] ~= "1" then
     return nil
   end
+  local bound = non_empty_string(fields[4])
+  local remote_owner = non_empty_string(fields[5])
+  local remote_artifact_host, remote_artifact_id
+  if bound then
+    remote_artifact_host, remote_artifact_id = bound:match("^remote%-artifact:([^:]+):(.+)$")
+  end
+  local remote_owner_host, remote_owner_agent
+  if remote_owner then
+    remote_owner_host, remote_owner_agent = remote_owner:match("^([^:]+):(.+)$")
+  end
   return {
-    session_name = session_name,
-    parent_id = parent_id ~= "" and parent_id or nil,
+    session_name = fields[1],
+    parent_id = non_empty_string(fields[3]),
+    bound = bound,
+    remote_artifact_host = remote_artifact_host,
+    remote_artifact_id = remote_artifact_id,
+    remote_owner = remote_owner,
+    remote_owner_host = remote_owner_host,
+    remote_owner_agent = remote_owner_agent,
   }
 end
 
--- Where questions come from: the tx-client view hosting this nvim, else the file they
--- were asked in (the first one's, when they span several). An unnamed buffer is "nvim".
-local function via_label(file)
-  local metadata = view_metadata()
+-- Remote artifact metadata for `file`, from the local mirror path / sibling `.meta.json`
+-- and the hosting view's `@tx-view-bound` / `@tx-remote-artifact-owner` options.
+local function remote_artifact_for_file(file, metadata)
+  local real_file = file and file ~= "" and vim.fn.resolve(file) or ""
+  local real_remotes = vim.fn.resolve(tx_cache_directory()):gsub("/+$", "") .. "/remotes/"
+  local path_host, path_artifact_id
+  if real_file ~= "" and vim.startswith(real_file, real_remotes) then
+    local relative = real_file:sub(#real_remotes + 1)
+    path_host, path_artifact_id = relative:match("^([^/]+)/artifacts/([^/]+)/")
+  end
+
+  local directory = file and file ~= "" and vim.fn.fnamemodify(file, ":h") or nil
+  local meta = directory and read_json_file(directory .. "/.meta.json") or nil
+
+  local host = path_host
+  local artifact_id = path_artifact_id
+  if (not host or not artifact_id) and metadata and metadata.remote_artifact_host and metadata.remote_artifact_id then
+    local meta_host = meta and non_empty_string(meta.host)
+    local meta_id = meta and non_empty_string(meta.id)
+    if meta_host == metadata.remote_artifact_host and meta_id == metadata.remote_artifact_id then
+      host = metadata.remote_artifact_host
+      artifact_id = metadata.remote_artifact_id
+    end
+  end
+
+  if not host or not artifact_id then
+    return nil
+  end
+
+  local owner
+  if metadata and metadata.remote_owner and metadata.remote_owner_host == host then
+    owner = metadata.remote_owner
+  end
+
+  return {
+    host = host,
+    id = artifact_id,
+    title = meta and non_empty_string(meta.title) or nil,
+    filename = meta and non_empty_string(meta.filename) or nil,
+    kind = meta and non_empty_string(meta.kind) or nil,
+    owner = owner,
+  }
+end
+
+local function format_remote_artifact_reference(remote_artifact)
+  if remote_artifact.title then
+    return ("artifact %s (%q)"):format(remote_artifact.id, remote_artifact.title)
+  end
+  if remote_artifact.filename then
+    return ("artifact %s (%s)"):format(remote_artifact.id, remote_artifact.filename)
+  end
+  return ("artifact %s"):format(remote_artifact.id)
+end
+
+local function remote_artifact_display_name(remote_artifact)
+  local label = remote_artifact.title or remote_artifact.filename or remote_artifact.id:sub(1, 8)
+  return ("%s:%s"):format(remote_artifact.host, label)
+end
+
+-- Where questions come from: the tx-client view hosting this nvim, else the remote
+-- artifact reference or the file they were asked in (the first one's, when they span
+-- several). An unnamed buffer is "nvim".
+local function via_label(first_context, metadata)
+  metadata = metadata or view_metadata()
   if metadata then
     return metadata.session_name
   end
-  local name = vim.fn.fnamemodify(file, ":t")
+  if first_context.remote_artifact then
+    return ("%s:%s"):format(first_context.remote_artifact.host, first_context.remote_artifact.id:sub(1, 8))
+  end
+  local name = vim.fn.fnamemodify(first_context.file, ":t")
   return name ~= "" and name or "nvim"
 end
 
@@ -118,9 +400,10 @@ local function path_matches_directory(path, directory)
   return path == normalized_directory or vim.startswith(path, normalized_directory .. "/")
 end
 
--- Default chat selection: last target, else this view's parent agent, else the
--- agent whose worktree owns the file or cwd, else the first sorted target.
-local function default_chat_index(target_list, first_file)
+-- Default chat selection: last target, else the remote artifact's owner, else this
+-- view's parent agent, else the local agent whose worktree owns the file or cwd, else
+-- the first sorted target.
+local function default_chat_index(target_list, first_context, metadata)
   if vim.g.tx_ask_target then
     for position, target in ipairs(target_list) do
       if target.id == vim.g.tx_ask_target then
@@ -128,39 +411,67 @@ local function default_chat_index(target_list, first_file)
       end
     end
   end
-  local metadata = view_metadata()
-  if metadata and metadata.parent_id then
+  local metadata_remote_owner = metadata
+      and (not first_context.remote_artifact or metadata.remote_owner_host == first_context.remote_artifact.host)
+      and metadata.remote_owner
+    or nil
+  local remote_owner = (first_context.remote_artifact and first_context.remote_artifact.owner) or metadata_remote_owner
+  if remote_owner then
     for position, target in ipairs(target_list) do
-      if target.id == metadata.parent_id then
+      if target.remote and target.target == remote_owner then
         return position
       end
     end
   end
-  local working_directory = vim.fn.getcwd()
-  local matched_position
-  local matched_length = 0
-  for position, target in ipairs(target_list) do
-    local candidate = target.working_directory
-    if
-      candidate
-      and #candidate > matched_length
-      and (path_matches_directory(first_file, candidate) or path_matches_directory(working_directory, candidate))
-    then
-      matched_position = position
-      matched_length = #candidate
+  if metadata and metadata.parent_id then
+    for position, target in ipairs(target_list) do
+      if not target.remote and target.id == metadata.parent_id then
+        return position
+      end
     end
   end
-  return matched_position or 1
+  if not first_context.remote_artifact then
+    local working_directory = vim.fn.getcwd()
+    local matched_position
+    local matched_length = 0
+    for position, target in ipairs(target_list) do
+      local candidate = not target.remote and target.working_directory or nil
+      if
+        candidate
+        and #candidate > matched_length
+        and (
+          path_matches_directory(first_context.file, candidate)
+          or path_matches_directory(working_directory, candidate)
+        )
+      then
+        matched_position = position
+        matched_length = #candidate
+      end
+    end
+    if matched_position then
+      return matched_position
+    end
+  end
+  return 1
+end
+
+local function build_send_command(target, label, body)
+  if target.remote then
+    return { tx_binary(), "remote", "send", "--via", label, target.target, "--", body }
+  end
+  return { tx_binary(), "send", "--via", label, target.id, "--", body }
 end
 
 -- on_sent runs only when tx accepted the message, so a failed send leaves the
 -- queue intact rather than swallowing questions the operator has to retype
 local function send(target, label, body, on_sent)
-  vim.system({ "tx", "send", "--via", label, target.id, "--", body }, { text = true }, function(result)
+  local command = build_send_command(target, label, body)
+  local error_prefix = target.remote and "tx remote send failed: " or "tx send failed: "
+  vim.system(command, { text = true }, function(result)
     vim.schedule(function()
       if result.code ~= 0 then
         local why = vim.trim(result.stderr or "")
-        vim.notify("tx send failed: " .. why, vim.log.levels.ERROR)
+        vim.notify(error_prefix .. why, vim.log.levels.ERROR)
         return
       end
       on_sent()
@@ -169,12 +480,16 @@ local function send(target, label, body, on_sent)
 end
 
 -- The context line for a question: file:line plus the cursor word, or the visual
--- range plus the selected text.
+-- range plus the selected text. For a remote artifact mirror, maps to the remote
+-- artifact ID (plus title/filename), line or range, and the quoted line or selection.
 local function context()
   local mode = vim.fn.mode()
   local buffer = vim.api.nvim_get_current_buf()
-  local display_file = vim.fn.expand("%:.")
   local file = vim.fn.expand("%:p")
+  local metadata = view_metadata()
+  local remote_artifact = remote_artifact_for_file(file, metadata)
+  local display_file = remote_artifact and remote_artifact_display_name(remote_artifact) or vim.fn.expand("%:.")
+  local location_prefix = remote_artifact and format_remote_artifact_reference(remote_artifact) or display_file
   if mode:match("[vV\022]") then
     local from, to = vim.fn.getpos("v"), vim.fn.getpos(".")
     local lines = vim.fn.getregion(from, to, { type = mode })
@@ -184,18 +499,34 @@ local function context()
     -- operator's first keystrokes then go nowhere. x flushes it here instead.
     vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
     return {
-      text = ("%s:%d-%d | %s"):format(display_file, first, last, table.concat(lines, "\\n")),
+      text = ("%s:%d-%d | %s"):format(location_prefix, first, last, table.concat(lines, "\\n")),
       display_file = display_file,
       buffer = buffer,
       file = file,
       line = first,
       end_line = last,
+      remote_artifact = remote_artifact,
+    }
+  end
+  local line = vim.fn.line(".")
+  if remote_artifact then
+    local quoted_line = truncate_text(vim.api.nvim_get_current_line(), MAX_QUOTED_LINE_WIDTH)
+    local where = ("%s:%d"):format(location_prefix, line)
+    if quoted_line ~= "" then
+      where = where .. (" | %q"):format(quoted_line)
+    end
+    return {
+      text = where,
+      display_file = display_file,
+      buffer = buffer,
+      file = file,
+      line = line,
+      remote_artifact = remote_artifact,
     }
   end
   -- expand("<cword>") RAISES E348 on a blank or whitespace-only line, which is most of the
   -- lines in a file -- there is no word to name, and file:line is context enough on its own.
   local found, word = pcall(vim.fn.expand, "<cword>")
-  local line = vim.fn.line(".")
   local where = ("%s:%d"):format(display_file, line)
   if found and word ~= "" then
     where = where .. (" | word: %s"):format(word)
@@ -231,11 +562,6 @@ local function replace_queue(questions)
   end
 end
 
--- Snacks.input can return several lines; nvim_buf_set_lines rejects a newline in a line.
-local function flatten(text)
-  return (vim.trim(text):gsub("%s*\n%s*", " "))
-end
-
 -- splitting on %S+ already drops newlines, so the preview's virt_lines are safe
 local function wrap_question(question, width)
   local lines = {}
@@ -251,20 +577,6 @@ local function wrap_question(question, width)
   end
   lines[#lines + 1] = line ~= "" and line or "Type a question in the prompt above."
   return lines
-end
-
-local function truncate_text(text, width)
-  text = flatten(text)
-  if vim.fn.strdisplaywidth(text) <= width then
-    return text
-  end
-  local character_count = math.max(vim.fn.strchars(text) - 1, 0)
-  local truncated = vim.fn.strcharpart(text, 0, character_count)
-  while character_count > 0 and vim.fn.strdisplaywidth(truncated) > width - 1 do
-    character_count = character_count - 1
-    truncated = vim.fn.strcharpart(text, 0, character_count)
-  end
-  return truncated .. "…"
 end
 
 local function create_panel(title, filetype, options)
@@ -592,7 +904,25 @@ open_review = function()
     return vim.notify("no queued questions", vim.log.levels.WARN)
   end
 
-  local target_list = targets()
+  local metadata = view_metadata()
+  local first_context = queue[1].context
+  local remote_context
+  if first_context.remote_artifact then
+    local fallback_owner = (metadata and metadata.remote_owner_host == first_context.remote_artifact.host)
+        and metadata.remote_owner
+      or nil
+    remote_context = {
+      host = first_context.remote_artifact.host,
+      owner = first_context.remote_artifact.owner or fallback_owner,
+    }
+  elseif metadata and (metadata.remote_artifact_host or metadata.remote_owner_host) then
+    remote_context = {
+      host = metadata.remote_artifact_host or metadata.remote_owner_host,
+      owner = metadata.remote_owner,
+    }
+  end
+
+  local target_list = targets(remote_context)
   if #target_list == 0 then
     return vim.notify("no live agents", vim.log.levels.WARN)
   end
@@ -606,7 +936,7 @@ open_review = function()
   end
 
   local question_index = 1
-  local chat_index = default_chat_index(target_list, queue[1].context.file)
+  local chat_index = default_chat_index(target_list, first_context, metadata)
   local chat_query = ""
   local filtered_chat_positions = {}
   for position = 1, #target_list do
@@ -643,7 +973,7 @@ open_review = function()
     end
     local body = table.concat(questions, "  ||  "):gsub("\n", "\\n")
     local count = #questions
-    send(target, via_label(selected_items[1].context.file), body, function()
+    send(target, via_label(selected_items[1].context, metadata), body, function()
       local remaining = {}
       for position, item in ipairs(queue) do
         if not sent_queue_positions[position] then

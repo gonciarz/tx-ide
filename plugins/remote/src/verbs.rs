@@ -978,14 +978,17 @@ fn open_remote_agent(
         }
     }
 
-    if !detach
-        && ui.inside()
-        && let Some(client) = ui.display_message("#{client_name}", None)
-    {
+    if !detach && ui.inside() {
         let pane = std::env::var("TMUX_PANE").ok();
-        ui.show_session(&client, show_mode, &session, pane.as_deref())
-            .map_err(VerbError::Failed)?;
-        return Ok(0);
+        let client = pane
+            .as_deref()
+            .and_then(|pane_id| ui.client_for_pane(pane_id))
+            .or_else(|| ui.display_message("#{client_name}", None));
+        if let Some(client) = client {
+            ui.show_session(&client, show_mode, &session, pane.as_deref())
+                .map_err(VerbError::Failed)?;
+            return Ok(0);
+        }
     }
 
     if !detach && direct_attach {

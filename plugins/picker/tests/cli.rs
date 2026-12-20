@@ -102,6 +102,125 @@ fn pick_nests_into_a_view_pane() {
     );
 }
 
+#[test]
+fn pick_with_explicit_client_and_pane_nests_over_existing_remote_proxy() {
+    tx_tests::require_tmux!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins(&["ui", "picker"]);
+    cli.ok(&["update"]);
+    let shell = if Command::new("zsh").arg("-c").arg(":").output().is_ok() {
+        "zsh"
+    } else {
+        "sh"
+    };
+    assert!(
+        cli.tmux(&["new-session", "-d", "-s", "home", "-x", "130", "-y", "40", "-c", "/tmp", shell])
+            .status
+            .success()
+    );
+    for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", "home")] {
+        assert!(
+            cli.tmux(&["set-option", "-t", "=home:", option, value])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        cli.tmux(&["split-window", "-h", "-t", "=home:", "-c", "/tmp", shell])
+            .status
+            .success()
+    );
+    for name in ["worker@vps", "target@vps"] {
+        assert!(
+            cli.tmux(&["new-session", "-d", "-s", name, "sleep", "60"])
+                .status
+                .success()
+        );
+        for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", "remote")] {
+            assert!(
+                cli.tmux(&["set-option", "-t", &format!("={name}:"), option, value])
+                    .status
+                    .success()
+            );
+        }
+    }
+    let panes: Vec<String> = cli
+        .tmux_out(&["list-panes", "-t", "=home:", "-F", "#{pane_id}"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(panes.len(), 2, "{panes:?}");
+    let hosting_pane = &panes[1];
+    let sock = cli.sock().display().to_string();
+    cli.in_outer_pane(&format!("TMUX= tmux -S {sock} attach -t =home"));
+    assert!(
+        cli.wait_for(10, || cli
+            .tmux_out(&["list-clients", "-F", "#{client_session}"])
+            .lines()
+            .any(|session| session == "home")),
+        "outer client never attached to home"
+    );
+    let outer_client = cli
+        .tmux_out(&["list-clients", "-t", "=home", "-F", "#{client_name}"])
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    cli.ok(&["_attach-to-pane", &outer_client, "worker@vps", hosting_pane]);
+    assert!(
+        cli.wait_for(10, || !cli
+            .tmux_out(&["list-clients", "-t", "=worker@vps", "-F", "#{client_name}"])
+            .is_empty()),
+        "worker@vps never attached into hosting_pane"
+    );
+
+    let pick = format!(
+        "FZF_DEFAULT_OPTS='--filter=target@vps' {} {} pick --client '{}' --pane '{}'",
+        tx_tests::tx_bin().display(),
+        cli.arguments(),
+        outer_client,
+        hosting_pane
+    );
+    assert!(
+        cli.tmux(&[
+            "display-popup",
+            "-c",
+            &outer_client,
+            "-w",
+            "118",
+            "-h",
+            "30",
+            "-E",
+            &pick,
+        ])
+        .status
+        .success()
+    );
+    let hosting_tty = cli.tmux_out(&["display-message", "-p", "-t", hosting_pane, "#{pane_tty}"]);
+    let landed = cli.wait_for(10, || {
+        cli.tmux_out(&["list-clients", "-t", "=target@vps", "-F", "#{client_tty}"]) == hosting_tty
+    });
+    assert!(
+        landed,
+        "target@vps did not land in hosting_pane; clients={:?}",
+        cli.tmux_out(&["list-clients", "-F", "#{client_name} #{client_session}"])
+    );
+    assert_eq!(
+        cli.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            &outer_client,
+            "#{client_session}",
+        ]),
+        "home",
+        "outer client was switched away from home"
+    );
+}
+
 fn plugin_row(cli: &Cli, id: &str) -> serde_json::Value {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(&cli.ok(&["plugins", "--json"])).unwrap();

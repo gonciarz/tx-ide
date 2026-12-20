@@ -693,6 +693,10 @@ impl Performer<'_> {
             }
             Action::Timeline => {
                 self.back(None);
+                let arguments: Vec<&str> = match self.client() {
+                    Some(client) => vec!["_timeline-attach", self.pane(), client],
+                    None => vec!["_timeline-attach"],
+                };
                 self.popup(
                     &Popup {
                         width: "118",
@@ -700,7 +704,7 @@ impl Performer<'_> {
                         y: "1",
                         title: "timeline",
                     },
-                    &tx.shell(&["_timeline-attach"]),
+                    &tx.shell(&arguments),
                 );
             }
             Action::Warm => {

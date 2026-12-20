@@ -14,6 +14,9 @@ use crate::plugin::external::PLUGIN_GIVEN_ENV;
 
 /// The session option that links a tmux session to its record.
 pub const TX_ID_OPTION: &str = "@tx-id";
+/// The session option pinning the agent's own pane (`%N`) so helper windows inside the same
+/// session (such as `input-box`) never redirect `tx send`, `tx interrupt` or `tx where`.
+pub const AGENT_PANE_OPTION: &str = "@tx-agent-pane";
 /// Legacy marker shared by views and non-agent processes. The kind distinguishes them.
 pub const VIEW_OPTION: &str = "@tx-view";
 
@@ -48,7 +51,8 @@ pub struct LiveTable {
     by_id: HashMap<AgentId, Live>,
 }
 
-const LIST_FORMAT: &str = "#{@tx-id}\t#{session_id}\t#{pane_id}";
+const LIST_FORMAT: &str =
+    "#{@tx-id}\t#{session_id}\t#{?@tx-agent-pane,#{@tx-agent-pane},#{pane_id}}";
 
 impl LiveTable {
     /// Parses `list-sessions -F LIST_FORMAT` output. Sessions without a `@tx-id` are not ours.
@@ -290,14 +294,23 @@ impl Tmux {
             .map(drop)
     }
 
-    /// Links the session named exactly `name` to `id`. Session scope only.
+    /// Links the session named exactly `name` to `id` and records its initial pane (`@tx-agent-pane`).
+    /// Session scope only.
     pub fn set_tx_id(&self, name: &str, id: &AgentId) -> Result<(), TmuxError> {
+        let target = exact_for_pane_target(name);
         self.run(&[
             "set-option".into(),
             "-t".into(),
-            exact_for_pane_target(name).into(),
+            target.clone().into(),
             TX_ID_OPTION.into(),
             id.as_str().into(),
+            ";".into(),
+            "set-option".into(),
+            "-F".into(),
+            "-t".into(),
+            target.into(),
+            AGENT_PANE_OPTION.into(),
+            "#{pane_id}".into(),
         ])
         .map(drop)
     }

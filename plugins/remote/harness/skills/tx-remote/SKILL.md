@@ -59,7 +59,7 @@ tx remote open <host>:<name> --detach
 ```bash
 tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]
 tx remote attach <host>:<agent>                   # open and attach directly outside tmux
-tx remote send <host>:<agent> -- "<message>"
+tx remote send [--via <label>] <host>:<agent> -- "<message>"
 tx remote interrupt <host>:<agent>
 tx remote stop <host>:<agent>                     # stops the agent on the remote host
 tx remote disconnect <host>                       # drops SSH; open local proxies keep scrollback

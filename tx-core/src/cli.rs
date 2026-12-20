@@ -8,6 +8,7 @@ mod config_view;
 mod gc;
 mod harness;
 mod plugins;
+mod process;
 mod tools;
 mod tx;
 mod txi;

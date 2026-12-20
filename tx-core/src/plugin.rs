@@ -38,6 +38,7 @@ pub const RESERVED_VERBS: &[&str] = &[
     "create",
     "fork",
     "respawn",
+    "process",
     "ls",
     "show",
     "rename",

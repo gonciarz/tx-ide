@@ -381,7 +381,7 @@ fn agent_session_round_trip() {
     // The operator names where they typed with `--via`; from inside a view the view names it.
     cli.ok(&["send", "--via", "plan.md", "ag-2", "from a buffer"]);
     cli.ok(&[
-        "ui", "view", "open", "notes", "--kind", "shell", "--", "sleep", "600",
+        "process", "open", "notes", "--kind", "shell", "--", "sleep", "600",
     ]);
     let view_pane = cli.tmux_out(&["display-message", "-p", "-t", "=notes:", "#{pane_id}"]);
     let output = cli.run(
@@ -744,6 +744,8 @@ fn without_a_plugin_tx_has_its_built_ins_and_no_engine() {
     cli.plugin_dirs = vec![empty];
     assert_eq!(cli.ok(&["plugins"]), "");
     assert_eq!(cli.ok_with_engine_clis(&["engines"]), "");
+    assert!(cli.ok(&["process"]).contains("open NAME"));
+    assert!(cli.fails(&["ui", "view"], 2).contains("unknown verb"));
     assert_eq!(cli.ok(&["ls"]), "");
     assert!(!cli.ok(&["help"]).contains("plugin verbs:"));
     let stderr = cli.fails(&["home"], 2);

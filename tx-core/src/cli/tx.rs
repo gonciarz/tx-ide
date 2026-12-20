@@ -653,6 +653,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 };
             }
         }
+        Verb::Process(arguments) => return crate::cli::process::run(core, &arguments),
         Verb::Create {
             name,
             cwd,

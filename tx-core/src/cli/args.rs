@@ -41,6 +41,9 @@ verbs:
                                                                     engine options unless an option says otherwise; name NAME,
                                                                     else SOURCE-fork; tags default to SOURCE's; prints its id;
                                                                     --engine-args ARGS replaces SOURCE's, as on create
+  process ls | open NAME --kind KIND [options] [-- COMMAND…] | close NAME
+                                                                    list agents and programs, open or close a program
+                                                                    (tx process lists commands and options)
   ls [--parent ID] [--tag T] [--running|--ended] [--json]
                                                                     id, name, state, working directory per line
                                                                     of the running agents (the default, --running),
@@ -197,6 +200,7 @@ pub enum Verb {
         /// `--engine-args ARGS`, as `Create` carries them.
         engine_args: Vec<String>,
     },
+    Process(Vec<String>),
     Ls {
         parent: Option<String>,
         tag: Option<String>,
@@ -453,6 +457,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
         },
         Some("create") => parse_create(&mut cursor)?,
         Some("fork") => parse_fork(&mut cursor)?,
+        Some("process") => Verb::Process(cursor.rest()),
         Some("ls") => parse_ls(&mut cursor)?,
         Some("show") => Verb::Show {
             target: target(&mut cursor, "show")?,

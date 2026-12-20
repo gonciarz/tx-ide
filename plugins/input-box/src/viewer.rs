@@ -742,7 +742,7 @@ impl Viewer {
             .iter()
             .filter(|&&index| index <= self.frame_top)
             .count();
-        let mut label = if current < messages.len() || self.held.is_some() {
+        let mut label = if !messages.is_empty() {
             format!("{current}/{}", messages.len())
         } else {
             String::new()

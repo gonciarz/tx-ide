@@ -5,14 +5,17 @@
 //! single master connection per host, so sshd's `MaxSessions` (default 10) caps how many can run
 //! at once; hosts serving many open remote panes need it raised.
 
-use std::collections::HashMap;
-use std::io;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
 use serde::{Deserialize, Serialize};
-use tx_client::remote::{RemoteAgentArtifacts, RemoteArtifactSummary};
+use tx_client::remote::{
+    MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
+    is_valid_artifact_id, parse_artifact_summary,
+};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
@@ -418,7 +421,7 @@ pub fn parse_agent_artifacts_output(
         }
     }
 
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(ended) = serde_json::from_str::<Vec<RemoteAgent>>(sections[2].trim()) {
         for entry in ended {
             names.insert(entry.id, entry.name);
@@ -458,59 +461,566 @@ pub fn parse_agent_artifacts_output(
     })
 }
 
-fn parse_artifact_summary(
-    value: &serde_json::Value,
-    names: &HashMap<String, String>,
-) -> Option<RemoteArtifactSummary> {
-    let id = value.get("id")?.as_str()?.to_owned();
-    let filename = value.get("filename")?.as_str()?.to_owned();
-    let title = value
-        .get("title")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let kind = value
-        .get("kind")
-        .and_then(|kind| kind.get("kind"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("document")
-        .to_owned();
-    let archived = value
-        .get("archived")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let history = value.get("history")?.as_array()?;
-    let updated_at = history
-        .last()
-        .and_then(|touch| touch.get("at"))
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.0);
-    let mut authors = Vec::new();
-    for touch in history {
-        let Some(session_id) = touch.get("session_id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let label = if session_id == "user" {
-            "user".to_owned()
-        } else {
-            names
-                .get(session_id)
-                .filter(|name| !name.is_empty())
-                .cloned()
-                .unwrap_or_else(|| session_id.chars().take(8).collect())
-        };
-        if !authors.contains(&label) {
-            authors.push(label);
-        }
+/// Binary-safe incremental artifact sync event streamed by both one-shot [`sync_artifacts`] and
+/// persistent [`spawn_artifact_watcher`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArtifactSyncEvent {
+    LiveAgents(Vec<RemoteAgent>),
+    EndedAgents(Vec<RemoteAgent>),
+    AgentRecord(Box<Agent>),
+    Record {
+        id: String,
+        stamp: String,
+        raw_json: Vec<u8>,
+    },
+    Revision {
+        id: String,
+        revision: u64,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    Current {
+        id: String,
+        filename: String,
+        stamp: String,
+        bytes: Vec<u8>,
+    },
+    CurrentFromRevision {
+        id: String,
+        revision: u64,
+        filename: String,
+        stamp: String,
+    },
+    Removed {
+        id: String,
+    },
+    Synced,
+    End,
+}
+
+/// Encodes the local mirror manifest streamed to remote sync/watch scripts on stdin.
+pub fn encode_manifest(entries: &[MirroredArtifactManifestEntry]) -> Vec<u8> {
+    let mut encoded = String::new();
+    for entry in entries {
+        let revisions = entry
+            .held_revisions
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        encoded.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            entry.id, entry.record_stamp, entry.current_stamp, revisions
+        ));
     }
-    Some(RemoteArtifactSummary {
-        id,
-        kind,
-        title,
-        filename,
-        updated_at,
-        archived,
-        authors,
-    })
+    encoded.push_str("END_MANIFEST\n");
+    encoded.into_bytes()
+}
+
+/// Builds the POSIX `sh` script executed over SSH for both one-shot incremental sync
+/// (`watch_mode = false`) and persistent real-time `.log.jsonl` streaming (`watch_mode = true`).
+pub fn build_artifact_sync_script(
+    host: &RemoteHost,
+    agent_filter: Option<&str>,
+    watch_mode: bool,
+) -> String {
+    let tx_program = shell_quote(&host.tx);
+    let agent_quoted = shell_quote(agent_filter.unwrap_or(""));
+    let watch_flag = if watch_mode { "1" } else { "0" };
+    format!(
+        r#"tx_program={tx_program}
+agent_filter={agent_quoted}
+watch_mode={watch_flag}
+manifest=$(mktemp "${{TMPDIR:-/tmp}}/tx-art-manifest.XXXXXX") || exit 1
+fifo=""
+tail_pid=""
+watchdog_pid=""
+cleanup() {{
+  [ -n "$tail_pid" ] && kill "$tail_pid" 2>/dev/null
+  [ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null
+  [ -n "$fifo" ] && rm -f "$fifo"
+  rm -f "$manifest" "${{manifest}}.new"
+}}
+trap cleanup EXIT HUP INT TERM
+
+while IFS= read -r line; do
+  [ "$line" = "END_MANIFEST" ] && break
+  [ -n "$line" ] && printf '%s\n' "$line" >> "$manifest"
+done
+
+discover_store_dir() {{
+  found=$("$tx_program" artifact path 2>/dev/null || true)
+  if [ -n "$found" ] && [ -d "$found" ]; then
+    printf '%s' "$found"
+    return 0
+  fi
+  first_id=$("$tx_program" artifact ls --archived 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1; exit}}')
+  if [ -n "$first_id" ]; then
+    first_path=$("$tx_program" artifact path "$first_id" 2>/dev/null || true)
+    if [ -n "$first_path" ]; then
+      dirname "$first_path"
+      return 0
+    fi
+  fi
+  return 1
+}}
+
+store_dir=$(discover_store_dir || true)
+
+log_file=""
+start_lines=0
+if [ -n "$store_dir" ]; then
+  log_file="$store_dir/.log.jsonl"
+  if [ -f "$log_file" ]; then
+    start_lines=$(wc -l < "$log_file" | tr -d ' \t\r\n')
+  fi
+fi
+
+emit_blob() {{
+  blob_tag="$1"
+  blob_body="$2"
+  blob_len=$(printf '%s' "$blob_body" | wc -c | tr -d ' \t\r\n')
+  printf '%s\t%s\n' "$blob_tag" "$blob_len"
+  printf '%s' "$blob_body"
+}}
+
+update_manifest() {{
+  uid="$1"; urec="$2"; ucur="$3"; urevs="$4"
+  awk -F '\t' -v id="$uid" -v r="$urec" -v c="$ucur" -v v="$urevs" '
+    BEGIN {{ OFS="\t"; found=0 }}
+    $1 == id {{ print id, r, c, v; found=1; next }}
+    {{ print }}
+    END {{ if (!found) print id, r, c, v }}
+  ' "$manifest" > "${{manifest}}.new" && mv "${{manifest}}.new" "$manifest"
+}}
+
+remove_manifest() {{
+  uid="$1"
+  awk -F '\t' -v id="$uid" '$1 != id {{ print }}' "$manifest" > "${{manifest}}.new" && mv "${{manifest}}.new" "$manifest"
+}}
+
+sync_one_artifact() {{
+  aid="$1"
+  include_content="$2"
+  [ -n "$aid" ] || return 0
+  held_rec=$(awk -F '\t' -v id="$aid" '$1 == id {{ print $2; exit }}' "$manifest")
+  held_cur=$(awk -F '\t' -v id="$aid" '$1 == id {{ print $3; exit }}' "$manifest")
+  held_revs=$(awk -F '\t' -v id="$aid" '$1 == id {{ print $4; exit }}' "$manifest")
+
+  record="$store_dir/${{aid}}.json"
+  if [ ! -f "$record" ]; then
+    printf 'REMOVED\t%s\n' "$aid"
+    remove_manifest "$aid"
+    return 0
+  fi
+
+  rec_stamp=$(cksum "$record" | awk '{{print $1 ":" $2}}')
+  cur_stamp="$held_cur"
+
+  if [ "$include_content" = "1" ]; then
+    current=""
+    for candidate in "$store_dir/$aid"/current*; do
+      if [ -f "$candidate" ]; then
+        current="$candidate"
+        break
+      fi
+    done
+    if [ -n "$current" ]; then
+      cur_stamp=$(cksum "$current" | awk '{{print $1 ":" $2}}')
+    fi
+
+    matched_rev=""
+    if [ -d "$store_dir/$aid/revs" ]; then
+      for rev_file in "$store_dir/$aid/revs"/*; do
+        [ -f "$rev_file" ] || continue
+        base=$(basename "$rev_file")
+        rev_num=$(printf '%s' "$base" | sed -n 's/^\([0-9][0-9]*\).*/\1/p')
+        [ -n "$rev_num" ] || continue
+        if [ -n "$current" ] && [ "$cur_stamp" != "$held_cur" ]; then
+          case "$base" in
+            *.gz) ;;
+            *)
+              rev_stamp=$(cksum "$rev_file" | awk '{{print $1 ":" $2}}')
+              if [ "$rev_stamp" = "$cur_stamp" ]; then
+                matched_rev="$rev_num"
+              fi
+              ;;
+          esac
+        fi
+        case ",$held_revs," in
+          *,"$rev_num",*) ;;
+          *)
+            rev_len=$(wc -c < "$rev_file" | tr -d ' \t\r\n')
+            printf 'REV\t%s\t%s\t%s\t%s\n' "$aid" "$rev_num" "$base" "$rev_len"
+            cat "$rev_file"
+            if [ -n "$held_revs" ]; then
+              held_revs="${{held_revs}},${{rev_num}}"
+            else
+              held_revs="$rev_num"
+            fi
+            ;;
+        esac
+      done
+    fi
+
+    if [ -n "$current" ] && [ "$cur_stamp" != "$held_cur" ]; then
+      cur_base=$(basename "$current")
+      if [ -n "$matched_rev" ]; then
+        printf 'CURRENT_FROM_REV\t%s\t%s\t%s\t%s\n' "$aid" "$matched_rev" "$cur_base" "$cur_stamp"
+      else
+        cur_len=$(wc -c < "$current" | tr -d ' \t\r\n')
+        printf 'CURRENT\t%s\t%s\t%s\t%s\n' "$aid" "$cur_base" "$cur_stamp" "$cur_len"
+        cat "$current"
+      fi
+    fi
+  fi
+
+  if [ "$rec_stamp" != "$held_rec" ]; then
+    rec_len=$(wc -c < "$record" | tr -d ' \t\r\n')
+    printf 'RECORD\t%s\t%s\t%s\n' "$aid" "$rec_stamp" "$rec_len"
+    cat "$record"
+  fi
+
+  update_manifest "$aid" "$rec_stamp" "$cur_stamp" "$held_revs"
+}}
+
+live_json=$("$tx_program" ls --json 2>/dev/null || printf '[]')
+ended_json=$("$tx_program" ls --ended --json 2>/dev/null || printf '[]')
+emit_blob LIVE_AGENTS "$live_json"
+emit_blob ENDED_AGENTS "$ended_json"
+
+seen_actors=","
+for lid in $("$tx_program" ls 2>/dev/null | cut -f1); do
+  [ -n "$lid" ] && seen_actors="${{seen_actors}}${{lid}},"
+done
+
+active_short_ids=""
+if [ -n "$agent_filter" ]; then
+  active_short_ids=$("$tx_program" artifact ls --session "$agent_filter" 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1}}')
+else
+  for lid in $("$tx_program" ls 2>/dev/null | cut -f1); do
+    [ -n "$lid" ] || continue
+    ids=$("$tx_program" artifact ls --session "$lid" 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1}}')
+    if [ -n "$ids" ]; then
+      active_short_ids=$(printf '%s\n%s\n' "$active_short_ids" "$ids")
+    fi
+  done
+fi
+
+seen_active=","
+if [ -n "$store_dir" ]; then
+  for short_id in $(printf '%s\n' "$active_short_ids" | awk 'NF && !seen[$0]++'); do
+    for rec_path in "$store_dir"/"$short_id"*.json; do
+      [ -f "$rec_path" ] || continue
+      full_id=$(basename "$rec_path" .json)
+      case "$seen_active" in
+        *,"$full_id",*) continue ;;
+      esac
+      seen_active="${{seen_active}}${{full_id}},"
+      sync_one_artifact "$full_id" 1
+    done
+  done
+
+  manifest_ids=$(awk -F '\t' 'NF >= 1 {{ print $1 }}' "$manifest")
+  for mid in $manifest_ids; do
+    case "$seen_active" in
+      *,"$mid",*) continue ;;
+    esac
+    sync_one_artifact "$mid" 0
+  done
+fi
+
+printf 'SYNCED\n'
+
+if [ "$watch_mode" != "1" ]; then
+  printf 'END\n'
+  exit 0
+fi
+
+parent_pid=$$
+exec 3<&0
+
+while [ -z "$store_dir" ] || [ ! -f "$log_file" ]; do
+  if [ -z "$store_dir" ]; then
+    store_dir=$(discover_store_dir || true)
+    if [ -n "$store_dir" ]; then
+      log_file="$store_dir/.log.jsonl"
+      start_lines=0
+      [ -f "$log_file" ] && break
+    fi
+  fi
+  sleep 0.25
+done
+
+fifo=$(mktemp -u "${{TMPDIR:-/tmp}}/tx-art-fifo.XXXXXX") || exit 1
+mkfifo "$fifo" || exit 1
+next_line=$((start_lines + 1))
+tail -F -n "+${{next_line}}" "$log_file" > "$fifo" 2>/dev/null &
+tail_pid=$!
+(cat <&3 >/dev/null 2>&1; kill -TERM "$tail_pid" "$parent_pid" 2>/dev/null) &
+watchdog_pid=$!
+exec 3<&-
+
+while IFS= read -r log_line; do
+  event_type=$(printf '%s\n' "$log_line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
+  event_actor=$(printf '%s\n' "$log_line" | sed -n 's/.*"actor":"\([^"]*\)".*/\1/p')
+  event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
+  [ -n "$event_id" ] || continue
+  case "$event_type" in
+    artifact-create|artifact-modify|artifact-unarchive|artifact-group)
+      if [ -n "$event_actor" ] && [ "$event_actor" != "user" ]; then
+        case "$seen_actors" in
+          *,"$event_actor",*) ;;
+          *)
+            actor_json=$("$tx_program" show "$event_actor" 2>/dev/null || true)
+            if [ -n "$actor_json" ]; then
+              emit_blob AGENT "$actor_json"
+              seen_actors="${{seen_actors}}${{event_actor}},"
+            fi
+            ;;
+        esac
+      fi
+      sync_one_artifact "$event_id" 1
+      ;;
+    artifact-archive|artifact-purge)
+      sync_one_artifact "$event_id" 0
+      ;;
+  esac
+done < "$fifo"
+"#
+    )
+}
+
+/// Reads the next binary-safe [`ArtifactSyncEvent`] frame from a sync or watch stream.
+/// Returns `Ok(None)` on clean EOF.
+pub fn read_next_sync_event<R: BufRead>(
+    host_name: &str,
+    reader: &mut R,
+) -> Result<Option<ArtifactSyncEvent>, SshError> {
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let read = reader.read_line(&mut header).map_err(SshError::Spawn)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let trimmed = header.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split('\t').collect();
+        return match fields.as_slice() {
+            ["LIVE_AGENTS", length_text] => {
+                let bytes = read_exact_bytes(host_name, reader, length_text, "LIVE_AGENTS")?;
+                let agents: Vec<RemoteAgent> =
+                    serde_json::from_slice(&bytes).map_err(|error| SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("LIVE_AGENTS json: {error}"),
+                    })?;
+                Ok(Some(ArtifactSyncEvent::LiveAgents(agents)))
+            }
+            ["ENDED_AGENTS", length_text] => {
+                let bytes = read_exact_bytes(host_name, reader, length_text, "ENDED_AGENTS")?;
+                let agents: Vec<RemoteAgent> =
+                    serde_json::from_slice(&bytes).map_err(|error| SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("ENDED_AGENTS json: {error}"),
+                    })?;
+                Ok(Some(ArtifactSyncEvent::EndedAgents(agents)))
+            }
+            ["AGENT", length_text] => {
+                let bytes = read_exact_bytes(host_name, reader, length_text, "AGENT")?;
+                let agent: Agent =
+                    serde_json::from_slice(&bytes).map_err(|error| SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("AGENT json: {error}"),
+                    })?;
+                Ok(Some(ArtifactSyncEvent::AgentRecord(Box::new(agent))))
+            }
+            ["RECORD", id, stamp, length_text] => {
+                if !is_valid_artifact_id(id) {
+                    return Err(SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("invalid RECORD artifact id {id:?}"),
+                    });
+                }
+                let raw_json = read_exact_bytes(host_name, reader, length_text, "RECORD")?;
+                Ok(Some(ArtifactSyncEvent::Record {
+                    id: (*id).to_owned(),
+                    stamp: (*stamp).to_owned(),
+                    raw_json,
+                }))
+            }
+            ["REV", id, rev_text, filename, length_text] => {
+                if !is_valid_artifact_id(id) || !is_safe_mirror_filename(filename) {
+                    return Err(SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("invalid REV target {id:?}/{filename:?}"),
+                    });
+                }
+                let revision: u64 = rev_text.parse().map_err(|error| SshError::Malformed {
+                    host: host_name.to_owned(),
+                    detail: format!("invalid REV number {rev_text:?}: {error}"),
+                })?;
+                let bytes = read_exact_bytes(host_name, reader, length_text, "REV")?;
+                Ok(Some(ArtifactSyncEvent::Revision {
+                    id: (*id).to_owned(),
+                    revision,
+                    filename: (*filename).to_owned(),
+                    bytes,
+                }))
+            }
+            ["CURRENT", id, filename, stamp, length_text] => {
+                if !is_valid_artifact_id(id)
+                    || !is_safe_mirror_filename(filename)
+                    || !filename.starts_with("current")
+                {
+                    return Err(SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("invalid CURRENT target {id:?}/{filename:?}"),
+                    });
+                }
+                let bytes = read_exact_bytes(host_name, reader, length_text, "CURRENT")?;
+                Ok(Some(ArtifactSyncEvent::Current {
+                    id: (*id).to_owned(),
+                    filename: (*filename).to_owned(),
+                    stamp: (*stamp).to_owned(),
+                    bytes,
+                }))
+            }
+            ["CURRENT_FROM_REV", id, rev_text, filename, stamp] => {
+                if !is_valid_artifact_id(id)
+                    || !is_safe_mirror_filename(filename)
+                    || !filename.starts_with("current")
+                {
+                    return Err(SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("invalid CURRENT_FROM_REV target {id:?}/{filename:?}"),
+                    });
+                }
+                let revision: u64 = rev_text.parse().map_err(|error| SshError::Malformed {
+                    host: host_name.to_owned(),
+                    detail: format!("invalid CURRENT_FROM_REV number {rev_text:?}: {error}"),
+                })?;
+                Ok(Some(ArtifactSyncEvent::CurrentFromRevision {
+                    id: (*id).to_owned(),
+                    revision,
+                    filename: (*filename).to_owned(),
+                    stamp: (*stamp).to_owned(),
+                }))
+            }
+            ["REMOVED", id] => {
+                if !is_valid_artifact_id(id) {
+                    return Err(SshError::Malformed {
+                        host: host_name.to_owned(),
+                        detail: format!("invalid REMOVED artifact id {id:?}"),
+                    });
+                }
+                Ok(Some(ArtifactSyncEvent::Removed {
+                    id: (*id).to_owned(),
+                }))
+            }
+            ["SYNCED"] => Ok(Some(ArtifactSyncEvent::Synced)),
+            ["END"] => Ok(Some(ArtifactSyncEvent::End)),
+            _ => Err(SshError::Malformed {
+                host: host_name.to_owned(),
+                detail: format!("unexpected artifact sync header: {trimmed:?}"),
+            }),
+        };
+    }
+}
+
+fn read_exact_bytes<R: BufRead>(
+    host_name: &str,
+    reader: &mut R,
+    length_text: &str,
+    tag: &str,
+) -> Result<Vec<u8>, SshError> {
+    let length: usize = length_text.parse().map_err(|error| SshError::Malformed {
+        host: host_name.to_owned(),
+        detail: format!("invalid {tag} length {length_text:?}: {error}"),
+    })?;
+    let mut buffer = vec![0u8; length];
+    reader
+        .read_exact(&mut buffer)
+        .map_err(|error| SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("truncated {tag} payload ({length} bytes): {error}"),
+        })?;
+    Ok(buffer)
+}
+
+/// Runs a one-shot incremental artifact sync over the host's ControlMaster connection and returns
+/// all streamed delta events.
+pub fn sync_artifacts(
+    host_name: &str,
+    host: &RemoteHost,
+    agent_filter: Option<&str>,
+    manifest: &[MirroredArtifactManifestEntry],
+) -> Result<Vec<ArtifactSyncEvent>, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
+    let script = build_artifact_sync_script(host, agent_filter, false);
+    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
+    let mut child = base_ssh_command(&socket, &host.ssh)
+        .arg(remote_command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(SshError::Spawn)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let encoded = encode_manifest(manifest);
+        let _ = stdin.write_all(&encoded);
+    }
+    let output = child.wait_with_output().map_err(SshError::Spawn)?;
+    if !output.status.success() {
+        return Err(remote_command_error(host_name, &output));
+    }
+    let mut cursor = io::Cursor::new(output.stdout);
+    let mut events = Vec::new();
+    let mut saw_end = false;
+    while let Some(event) = read_next_sync_event(host_name, &mut cursor)? {
+        if event == ArtifactSyncEvent::End {
+            saw_end = true;
+            break;
+        }
+        events.push(event);
+    }
+    if !saw_end {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: "artifact sync stream ended without END marker".to_owned(),
+        });
+    }
+    Ok(events)
+}
+
+/// Spawns the persistent real-time artifact watcher over the host's ControlMaster connection,
+/// writing the initial manifest on stdin and keeping stdin open so local disconnect triggers the
+/// remote EOF watchdog immediately.
+pub fn spawn_artifact_watcher(
+    host_name: &str,
+    host: &RemoteHost,
+    manifest: &[MirroredArtifactManifestEntry],
+) -> Result<Child, SshError> {
+    prepare_control_socket_directory()?;
+    let socket = control_socket_path(host_name);
+    let script = build_artifact_sync_script(host, None, true);
+    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
+    let mut child = base_ssh_command(&socket, &host.ssh)
+        .arg(remote_command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(SshError::Spawn)?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        let encoded = encode_manifest(manifest);
+        stdin.write_all(&encoded).map_err(SshError::Spawn)?;
+        stdin.flush().map_err(SshError::Spawn)?;
+    }
+    Ok(child)
 }
 
 /// Fetches a remote artifact's record and current working copy bytes, skipping the body transfer
@@ -790,5 +1300,87 @@ mod tests {
             }
             other => panic!("expected Changed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_incremental_artifact_sync_stream_with_binary_payloads() {
+        let manifest = encode_manifest(&[MirroredArtifactManifestEntry {
+            id: "art-1".to_owned(),
+            record_stamp: "11:22".to_owned(),
+            current_stamp: "33:44".to_owned(),
+            held_revisions: vec![0, 1],
+        }]);
+        assert_eq!(
+            String::from_utf8(manifest).unwrap(),
+            "art-1\t11:22\t33:44\t0,1\nEND_MANIFEST\n"
+        );
+
+        let live = br#"[{"id":"a1","name":"worker","state":"idle","working_directory":"/r","tags":[]}]"#;
+        let ended = br#"[]"#;
+        let rev_bytes = b"\x00binary\nREV\tfake\ncontent";
+        let record_bytes = br#"{"id":"art-1","filename":"doc.md","archived":false,"history":[]}"#;
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(format!("LIVE_AGENTS\t{}\n", live.len()).as_bytes());
+        stream.extend_from_slice(live);
+        stream.extend_from_slice(format!("ENDED_AGENTS\t{}\n", ended.len()).as_bytes());
+        stream.extend_from_slice(ended);
+        stream.extend_from_slice(
+            format!("REV\tart-1\t2\t2.md\t{}\n", rev_bytes.len()).as_bytes(),
+        );
+        stream.extend_from_slice(rev_bytes);
+        stream.extend_from_slice(b"CURRENT_FROM_REV\tart-1\t2\tcurrent.md\t999:23\n");
+        stream.extend_from_slice(
+            format!("RECORD\tart-1\t777:64\t{}\n", record_bytes.len()).as_bytes(),
+        );
+        stream.extend_from_slice(record_bytes);
+        stream.extend_from_slice(b"REMOVED\tart-old\nSYNCED\nEND\n");
+
+        let mut cursor = io::Cursor::new(stream);
+        let mut events = Vec::new();
+        while let Some(event) = read_next_sync_event("vps", &mut cursor).unwrap() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 8);
+        assert!(matches!(events[0], ArtifactSyncEvent::LiveAgents(ref items) if items.len() == 1));
+        assert!(matches!(events[1], ArtifactSyncEvent::EndedAgents(ref items) if items.is_empty()));
+        assert_eq!(
+            events[2],
+            ArtifactSyncEvent::Revision {
+                id: "art-1".to_owned(),
+                revision: 2,
+                filename: "2.md".to_owned(),
+                bytes: rev_bytes.to_vec(),
+            }
+        );
+        assert_eq!(
+            events[3],
+            ArtifactSyncEvent::CurrentFromRevision {
+                id: "art-1".to_owned(),
+                revision: 2,
+                filename: "current.md".to_owned(),
+                stamp: "999:23".to_owned(),
+            }
+        );
+        assert_eq!(
+            events[4],
+            ArtifactSyncEvent::Record {
+                id: "art-1".to_owned(),
+                stamp: "777:64".to_owned(),
+                raw_json: record_bytes.to_vec(),
+            }
+        );
+        assert_eq!(
+            events[5],
+            ArtifactSyncEvent::Removed {
+                id: "art-old".to_owned()
+            }
+        );
+        assert_eq!(events[6], ArtifactSyncEvent::Synced);
+        assert_eq!(events[7], ArtifactSyncEvent::End);
+
+        // Path traversal in filename or artifact id is rejected.
+        let mut bad = io::Cursor::new(b"REV\tart-1\t0\t../evil\t1\nx".as_slice());
+        assert!(read_next_sync_event("vps", &mut bad).is_err());
     }
 }

@@ -7,16 +7,14 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use tx_client::remote::{
-    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, remote_artifact_bound,
-};
+use tx_client::remote::{FetchedRemoteArtifact, remote_artifact_bound};
 use tx_client::tmux::Ui;
 use tx_client::views::{
     self, REMOTE_ARTIFACT_OWNER_OPTION, View, ViewKind, ViewRequest, sanitize,
 };
 use tx_core::{Agent, AgentId, TxCore, VerbError};
 
-const REMOTE_REFRESH_INTERVAL_MS: u64 = 5_000;
+const REMOTE_RELOAD_DEBOUNCE_MS: u64 = 30;
 
 use crate::artifact::{Artifact, USER_ACTOR};
 use crate::kinds::view_suffix;
@@ -199,46 +197,41 @@ fn lua_string(text: &str) -> String {
     out
 }
 
-/// Neovim `-c` command that polls `tx _remote-artifact-fetch --if-changed` asynchronously on a
-/// `vim.uv` timer and reloads the read-only buffer via `checktime` when the remote file changes.
-pub fn remote_refresh_lua(core: &TxCore, host: &str, artifact_id: &str) -> String {
-    let mut command_words = vec![tx_core::sdk::tx_bin().to_string_lossy().into_owned()];
-    command_words.extend(core.config().cli_arguments());
-    command_words.extend([
-        REMOTE_ARTIFACT_FETCH_VERB.to_owned(),
-        host.to_owned(),
-        artifact_id.to_owned(),
-        "--if-changed".to_owned(),
-    ]);
-    let lua_words = command_words
-        .iter()
-        .map(|word| lua_string(word))
-        .collect::<Vec<_>>()
-        .join(", ");
+/// Neovim `-c` command that watches the local mirror directory with `vim.uv.new_fs_event()`
+/// (plus a local `vim.uv.new_fs_poll()` backstop for macOS FSEvents startup/symlink races) and
+/// reloads the read-only buffer via `checktime` as soon as the host watcher atomically swaps
+/// `current<ext>` into place. Zero SSH calls from Neovim.
+pub fn remote_refresh_lua(watch_directory: &Path, local_path: &Path) -> String {
+    let quoted_dir = lua_string(&watch_directory.to_string_lossy());
+    let quoted_file = lua_string(&local_path.to_string_lossy());
     format!(
         "lua local uv = vim.uv or vim.loop; \
-         if uv and vim.system then \
-           local cmd = {{ {lua_words} }}; \
-           local busy = false; \
-           local timer = uv.new_timer(); \
-           _G.tx_remote_artifact_timer = timer; \
-           vim.api.nvim_create_autocmd('VimLeavePre', {{ callback = function() timer:stop(); timer:close() end }}); \
-           timer:start({REMOTE_REFRESH_INTERVAL_MS}, {REMOTE_REFRESH_INTERVAL_MS}, vim.schedule_wrap(function() \
-             if busy then return end; \
-             busy = true; \
-             vim.system(cmd, {{ text = true }}, function(result) \
-               vim.schedule(function() \
-                 busy = false; \
-                 if result.code == 0 then pcall(vim.cmd, 'silent! checktime') end \
-               end) \
-             end) \
-           end)) \
+         vim.api.nvim_create_autocmd({{'FocusGained', 'BufEnter'}}, {{ callback = function() pcall(vim.cmd, 'silent! checktime') end }}); \
+         if uv then \
+           local fs_event = uv.new_fs_event(); \
+           local fs_poll = uv.new_fs_poll(); \
+           local debounce = uv.new_timer(); \
+           _G.tx_remote_artifact_watch = {{ fs_event = fs_event, fs_poll = fs_poll, debounce = debounce }}; \
+           local function schedule_reload() \
+             debounce:stop(); \
+             debounce:start({REMOTE_RELOAD_DEBOUNCE_MS}, 0, vim.schedule_wrap(function() \
+               pcall(vim.cmd, 'silent! checktime') \
+             end)) \
+           end; \
+           local target_dir = uv.fs_realpath({quoted_dir}) or {quoted_dir}; \
+           fs_event:start(target_dir, {{}}, function(err) if not err then schedule_reload() end end); \
+           fs_poll:start({quoted_file}, 250, function(err) if not err then schedule_reload() end end); \
+           vim.api.nvim_create_autocmd('VimLeavePre', {{ callback = function() \
+             pcall(function() fs_event:stop(); fs_event:close() end); \
+             pcall(function() fs_poll:stop(); fs_poll:close() end); \
+             pcall(function() debounce:stop(); debounce:close() end) \
+           end }}) \
          end"
     )
 }
 
-/// Opens a read-only local editor view on a cached remote artifact copy, with live background
-/// refresh when running Neovim.
+/// Opens a read-only local editor view on a mirrored remote artifact copy, ensuring the per-host
+/// real-time watcher is running and wiring instant local `fs_event` reload in Neovim.
 pub fn open_remote(
     core: &TxCore,
     ui: &Ui,
@@ -248,6 +241,7 @@ pub fn open_remote(
     remote_tag: &str,
     editor: &str,
 ) -> Result<View, VerbError> {
+    tx_client::remote::ensure_artifact_watcher(core, host);
     let name = remote_view_name(ui, host, artifact);
     let bound = remote_artifact_bound(host, &artifact.id);
     let tags = vec![remote_tag.to_owned()];
@@ -262,7 +256,7 @@ pub fn open_remote(
             "-c".to_owned(),
             "set autoread".to_owned(),
             "-c".to_owned(),
-            remote_refresh_lua(core, host, &artifact.id),
+            remote_refresh_lua(working_directory, &artifact.local_path),
             local_path,
         ]
     } else {

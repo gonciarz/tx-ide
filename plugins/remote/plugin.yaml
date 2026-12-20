@@ -15,13 +15,17 @@ verbs:
     bin: tx-remote
     args: [_remote-proxy]
   - name: _remote-sync
-    usage: "_remote-sync [--host <host>]   refresh local cache of remote agents (internal)"
+    usage: "_remote-sync [--host <host>] [--agent <agent>] [--artifacts-only]   refresh local cache of remote agents and artifacts (internal)"
     bin: tx-remote
     args: [_remote-sync]
   - name: _remote-artifact-fetch
     usage: "_remote-artifact-fetch <host> <artifact_id> [--if-changed]   fetch a remote artifact into local cache (internal)"
     bin: tx-remote
     args: [_remote-artifact-fetch]
+  - name: _remote-artifact-watch
+    usage: "_remote-artifact-watch <host>   stream real-time remote artifact updates into local mirror (internal)"
+    bin: tx-remote
+    args: [_remote-artifact-watch]
 
 resources:
   - harness/roles/COMMON.d/remote.md

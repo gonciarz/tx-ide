@@ -281,8 +281,10 @@ impl ListFilter {
 pub enum Sender {
     /// The operator; `via` names where they typed (a view, an nvim buffer).
     User { via: Option<String> },
-    /// Another agent.
+    /// Another agent on this core.
     Agent { id: AgentId },
+    /// A peer agent on another host (named directly; no local record).
+    RemoteAgent { name: String },
 }
 
 impl Default for Sender {
@@ -1541,6 +1543,7 @@ impl TxCore {
                     Some(id.clone()),
                 )
             }
+            Sender::RemoteAgent { name } => (EnvelopeSender::Agent { name }, None),
         };
         let detail = match envelope_sender {
             EnvelopeSender::User { via: None } => "from user".to_owned(),

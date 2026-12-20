@@ -31,7 +31,8 @@ subcommands:
                                                  open or focus local tmux proxy for a remote agent
   attach <host>:<agent>                          open and attach terminal to a remote agent
   create <host>:<name> [tx create flags...]      create an agent on <host> using its own harness
-  send <host>:<agent> [--] <text...>             send a message to a remote agent
+  send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>
+                                                 send a message to a remote agent
   interrupt <host>:<agent>                       interrupt a remote agent's turn
   stop <host>:<agent>                            stop a remote agent on its host
   disconnect <host>                              close the SSH control connection for <host>
@@ -679,23 +680,100 @@ fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     Ok(output.status.code().unwrap_or(1))
 }
 
-fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-    let Some((target_token, rest)) = argv.split_first() else {
-        let _ = writeln!(io.stderr, "usage: tx remote send <host>:<agent> [--] <text...>");
-        return Ok(2);
+#[derive(Debug, PartialEq, Eq)]
+enum SendOrigin<'a> {
+    User,
+    Via(&'a str),
+    FromAgent(&'a str),
+}
+
+struct SendArguments<'a> {
+    origin: SendOrigin<'a>,
+    target: &'a str,
+    rest: &'a [String],
+}
+
+fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static str> {
+    const USAGE: &str =
+        "usage: tx remote send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>";
+    let (origin, remaining) = match argv.first().map(String::as_str) {
+        Some("--via") => {
+            let Some(name) = argv
+                .get(1)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                return Err(USAGE);
+            };
+            (SendOrigin::Via(name), &argv[2..])
+        }
+        Some("--from-agent") => {
+            let Some(name) = argv
+                .get(1)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                return Err(USAGE);
+            };
+            (SendOrigin::FromAgent(name), &argv[2..])
+        }
+        _ => (SendOrigin::User, argv),
     };
-    if rest.is_empty() {
-        let _ = writeln!(io.stderr, "usage: tx remote send <host>:<agent> [--] <text...>");
-        return Ok(2);
+    let Some((target, rest)) = remaining.split_first() else {
+        return Err(USAGE);
+    };
+    let has_message = match rest.first().map(String::as_str) {
+        Some("--") => rest.len() > 1,
+        Some(_) => true,
+        None => false,
+    };
+    if !has_message {
+        return Err(USAGE);
     }
-    let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
-    let host = resolve_enabled_host(core, host_name)?;
-    let mut forwarded = Vec::with_capacity(2 + rest.len());
+    Ok(SendArguments {
+        origin,
+        target: target.as_str(),
+        rest,
+    })
+}
+
+fn build_forwarded_send_arguments<'a>(
+    agent: &'a str,
+    origin: &SendOrigin<'a>,
+    rest: &'a [String],
+) -> Vec<&'a str> {
+    let flag_words = usize::from(!matches!(origin, SendOrigin::User)) * 2;
+    let mut forwarded = Vec::with_capacity(2 + flag_words + rest.len());
     forwarded.push("send");
+    match origin {
+        SendOrigin::User => {}
+        SendOrigin::Via(label) => {
+            forwarded.push("--via");
+            forwarded.push(label);
+        }
+        SendOrigin::FromAgent(name) => {
+            forwarded.push("--from-agent");
+            forwarded.push(name);
+        }
+    }
     forwarded.push(agent);
     for argument in rest {
         forwarded.push(argument.as_str());
     }
+    forwarded
+}
+
+fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+    let parsed = match parse_send_arguments(argv) {
+        Ok(parsed) => parsed,
+        Err(usage) => {
+            let _ = writeln!(io.stderr, "{usage}");
+            return Ok(2);
+        }
+    };
+    let (host_name, agent) = parse_target(parsed.target).map_err(VerbError::Failed)?;
+    let host = resolve_enabled_host(core, host_name)?;
+    let forwarded = build_forwarded_send_arguments(agent, &parsed.origin, parsed.rest);
     let output = ssh::run_tx(host_name, &host, &forwarded)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
@@ -743,4 +821,63 @@ fn tx_argv(core: &TxCore, verb_arguments: &[&str]) -> Vec<String> {
     argv.extend(core.config().cli_arguments());
     argv.extend(verb_arguments.iter().map(|argument| (*argument).to_owned()));
     argv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_send_arguments_with_and_without_via() {
+        let plain = strings(&["studio:agent", "--", "hello world"]);
+        let parsed = parse_send_arguments(&plain).unwrap();
+        assert_eq!(parsed.origin, SendOrigin::User);
+        assert_eq!(parsed.target, "studio:agent");
+        assert_eq!(
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            vec!["send", "agent", "--", "hello world"]
+        );
+
+        let with_via = strings(&["--via", "studio--plan", "studio:agent", "--", "question"]);
+        let parsed = parse_send_arguments(&with_via).unwrap();
+        assert_eq!(parsed.origin, SendOrigin::Via("studio--plan"));
+        assert_eq!(parsed.target, "studio:agent");
+        assert_eq!(
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            vec!["send", "--via", "studio--plan", "agent", "--", "question"]
+        );
+
+        let from_agent = strings(&["--from-agent", "local-a", "studio:agent", "--", "peer hi"]);
+        let parsed = parse_send_arguments(&from_agent).unwrap();
+        assert_eq!(parsed.origin, SendOrigin::FromAgent("local-a"));
+        assert_eq!(parsed.target, "studio:agent");
+        assert_eq!(
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            vec!["send", "--from-agent", "local-a", "agent", "--", "peer hi"]
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_send_arguments() {
+        for bad in [
+            strings(&[]),
+            strings(&["--via"]),
+            strings(&["--via", ""]),
+            strings(&["--via", "plan.md"]),
+            strings(&["--via", "plan.md", "studio:agent"]),
+            strings(&["--via", "plan.md", "studio:agent", "--"]),
+            strings(&["--from-agent"]),
+            strings(&["--from-agent", ""]),
+            strings(&["--from-agent", "local-a", "studio:agent"]),
+            strings(&["--from-agent", "local-a", "studio:agent", "--"]),
+            strings(&["studio:agent"]),
+            strings(&["studio:agent", "--"]),
+        ] {
+            assert!(parse_send_arguments(&bad).is_err(), "{bad:?}");
+        }
+    }
 }

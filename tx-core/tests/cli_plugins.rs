@@ -967,3 +967,139 @@ fn an_install_with_data_and_no_shipped_plugins_is_told_to_install() {
         "{stderr}"
     );
 }
+
+/// `tx ls --all --json` merges local agents with cached agents from enabled remote hosts, and
+/// `tx send [--via NAME] <host>:<agent> -- TEXT` delegates through the active `remote` verb.
+#[test]
+fn ls_all_includes_cached_remotes_and_send_routes_qualified_targets_through_remote_verb() {
+    let cli = Cli::new();
+    write_plugin(
+        cli.shipped_dir(),
+        "remote",
+        "api: 1\nid: remote\ndescription: Stub remote.\nverbs:\n  - name: remote\n    usage: \"remote\"\n    bin: remote-stub\n",
+        &[(
+            "remote-stub",
+            "for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done",
+        )],
+    );
+    std::fs::write(
+        cli.state().join("config.yaml"),
+        "remotes:\n  vps:\n    ssh: vps.example\n    enabled: true\n  off:\n    ssh: off.example\n    enabled: false\n",
+    )
+    .unwrap();
+    let remotes_cache = cli.state().join("remotes");
+    std::fs::create_dir_all(&remotes_cache).unwrap();
+    let host_cache = |host: &str, name: &str, state: &str| {
+        serde_json::json!({
+            "host": host,
+            "ssh": format!("{host}.example"),
+            "fetched_at": 1000.0,
+            "agents": [
+                {
+                    "host": host,
+                    "target": format!("{host}:{name}"),
+                    "remote_tag": format!("remote:{host}"),
+                    "agent": {
+                        "version": 2,
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": name,
+                        "engine": "claude",
+                        "working_directory": "/srv/repo",
+                        "roles": [],
+                        "state": state,
+                        "created_at": 100.0,
+                        "last_modified_at": 100.0,
+                        "tags": ["backend"],
+                    }
+                },
+                {
+                    "host": host,
+                    "target": format!("{host}:ended-one"),
+                    "remote_tag": format!("remote:{host}"),
+                    "agent": {
+                        "version": 2,
+                        "id": "22222222-2222-2222-2222-222222222222",
+                        "name": "ended-one",
+                        "engine": "claude",
+                        "working_directory": "/srv/repo",
+                        "roles": [],
+                        "state": "ended",
+                        "created_at": 100.0,
+                        "last_modified_at": 100.0,
+                        "tags": [],
+                    }
+                }
+            ]
+        })
+    };
+    std::fs::write(
+        remotes_cache.join("vps.json"),
+        serde_json::to_vec(&host_cache("vps", "worker", "idle")).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        remotes_cache.join("off.json"),
+        serde_json::to_vec(&host_cache("off", "ignored", "idle")).unwrap(),
+    )
+    .unwrap();
+
+    // Plain `tx ls --json` remains local-only.
+    let local_only: serde_json::Value = serde_json::from_str(&cli.ok(&["ls", "--json"])).unwrap();
+    assert_eq!(local_only, serde_json::json!([]));
+
+    // `tx ls --all --json` includes enabled remote host's live agents (not ended, not disabled host).
+    let all: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--json"])).unwrap();
+    assert_eq!(
+        all,
+        serde_json::json!([{
+            "id": "remote:vps:worker",
+            "name": "vps:worker",
+            "target": "vps:worker",
+            "host": "vps",
+            "remote": true,
+            "state": "idle",
+            "idle_reason": null,
+            "working_directory": "/srv/repo",
+            "tags": ["remote:vps", "backend"],
+        }])
+    );
+
+    // `--tag` filters remote entries uniformly.
+    let by_tag: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--tag", "remote:vps", "--json"])).unwrap();
+    assert_eq!(by_tag.as_array().unwrap().len(), 1);
+    let wrong_tag: serde_json::Value =
+        serde_json::from_str(&cli.ok(&["ls", "--all", "--tag", "nope", "--json"])).unwrap();
+    assert_eq!(wrong_tag, serde_json::json!([]));
+
+    // `tx send [--via NAME] <host>:<agent> -- TEXT` routes directly to the `remote` plugin verb.
+    let routed = cli.ok(&["send", "--via", "vps--plan", "vps:worker", "--", "hello world"]);
+    let args: Vec<&str> = routed.lines().collect();
+    assert_eq!(
+        args,
+        vec!["send", "--via", "vps--plan", "vps:worker", "--", "hello world"]
+    );
+
+    // `tx send --from-agent NAME <host>:<agent> -- TEXT` preserves peer agent identity.
+    let routed_peer = cli.ok(&[
+        "send",
+        "--from-agent",
+        "local-a",
+        "vps:worker",
+        "--",
+        "peer hello",
+    ]);
+    let peer_args: Vec<&str> = routed_peer.lines().collect();
+    assert_eq!(
+        peer_args,
+        vec![
+            "send",
+            "--from-agent",
+            "local-a",
+            "vps:worker",
+            "--",
+            "peer hello"
+        ]
+    );
+}

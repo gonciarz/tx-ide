@@ -297,13 +297,18 @@ local last_question
 local open_review
 
 -- <leader>aQ (and config/nvim's q): bank a question about this spot to send with the others later.
-local function queue_question()
+-- Passing { voice = "<handy-binary>" } starts Handy recording on open; pressing q stops recording
+-- and auto-queues once Handy pastes the transcription, <M-q> stops and opens review, and <Esc>
+-- cancels Handy cleanly.
+local function queue_question(options)
   if active_question_input and active_question_input:valid() then
     active_question_input:focus()
     vim.cmd("startinsert!")
     return
   end
+  local voice_binary = options and options.voice or nil
   local question_context = context()
+  local question_number = #queue + 1
   local question_input_width = 70
   local source_window = vim.api.nvim_get_current_win()
   local source_cursor = vim.api.nvim_win_get_cursor(source_window)
@@ -318,12 +323,157 @@ local function queue_question()
     local wrapped_lines = math.ceil(vim.fn.strdisplaywidth(window:text()) / question_input_width)
     return math.min(math.max(wrapped_lines, 1), 6)
   end
+
+  local voice_state = voice_binary and "recording" or nil
   local open_review_after_confirm = false
+  local original_paste
   local question_input
+
+  local function set_input_chrome(icon, prompt_text, footer_text, icon_highlight)
+    if not (question_input and question_input:valid()) then
+      return
+    end
+    local title = {
+      { " " .. icon, icon_highlight or "SnacksInputIcon" },
+      { " " .. prompt_text, "SnacksInputTitle" },
+      { " ", "SnacksInputTitle" },
+    }
+    local footer = { { " " .. footer_text .. " ", "Comment" } }
+    question_input.opts.title = title
+    question_input.opts.footer = footer
+    vim.api.nvim_win_set_config(question_input.win, { title = title, footer = footer })
+  end
+
+  local function remove_recording_q_map()
+    if question_input and question_input.buf and vim.api.nvim_buf_is_valid(question_input.buf) then
+      pcall(vim.keymap.del, "i", "q", { buffer = question_input.buf })
+    end
+  end
+
+  local function restore_paste()
+    if original_paste then
+      vim.paste = original_paste
+      original_paste = nil
+    end
+  end
+
+  local function run_voice(flag)
+    vim.system({ voice_binary, flag }, { text = true }, function(result)
+      if result.code ~= 0 then
+        vim.schedule(function()
+          local reason = vim.trim(result.stderr or "")
+          vim.notify(("handy %s failed%s"):format(flag, reason ~= "" and ": " .. reason or ""), vim.log.levels.ERROR)
+          if voice_state == "recording" then
+            voice_state = "idle"
+            remove_recording_q_map()
+            set_input_chrome(
+              "?",
+              ("Question %d"):format(question_number),
+              question_context.display_file .. " · <CR> queue · <M-q> send"
+            )
+          end
+        end)
+      end
+    end)
+  end
+
+  local function stop_recording()
+    if voice_state ~= "recording" then
+      return
+    end
+    voice_state = "transcribing"
+    remove_recording_q_map()
+    set_input_chrome(
+      "?",
+      ("Question %d · transcribing…"):format(question_number),
+      question_context.display_file .. " · waiting for Handy (or type + <CR>)"
+    )
+    vim.cmd("startinsert!")
+    run_voice("--toggle-transcription")
+  end
+
+  local function cancel_voice()
+    if voice_state == "recording" or voice_state == "transcribing" then
+      voice_state = "cancelled"
+      remove_recording_q_map()
+      restore_paste()
+      run_voice("--cancel")
+    end
+  end
+
+  local input_keys = {
+    i_esc = {
+      "<esc>",
+      function(window)
+        cancel_voice()
+        window:execute("cancel")
+      end,
+      mode = "i",
+      expr = false,
+      desc = "Cancel and close prompt",
+    },
+    send = {
+      "<M-q>",
+      function(window)
+        open_review_after_confirm = true
+        if voice_state == "recording" then
+          stop_recording()
+          return
+        end
+        if voice_state == "transcribing" then
+          if vim.trim(window:text()) == "" then
+            return
+          end
+          voice_state = "idle"
+        end
+        window:execute("confirm")
+      end,
+      mode = { "i", "n" },
+      desc = "Queue and open review",
+    },
+  }
+  if voice_binary then
+    input_keys.q = {
+      "q",
+      function(window)
+        if voice_state == "recording" then
+          stop_recording()
+          return
+        end
+        cancel_voice()
+        window:execute("cancel")
+      end,
+      mode = "n",
+      desc = "Stop recording or cancel",
+    }
+    input_keys.i_cr = {
+      "<cr>",
+      function(window)
+        if voice_state == "recording" and vim.trim(window:text()) == "" then
+          stop_recording()
+          return
+        end
+        if voice_state == "transcribing" and vim.trim(window:text()) ~= "" then
+          voice_state = "idle"
+        end
+        window:execute("confirm")
+      end,
+      mode = { "i", "n" },
+      expr = false,
+      desc = "Stop recording or queue question",
+    }
+  end
+
+  local initial_prompt = voice_binary and ("Question %d · recording"):format(question_number)
+    or ("Question %d"):format(question_number)
+  local initial_footer = voice_binary
+      and (question_context.display_file .. " · q stop · <M-q> stop & send · Esc cancel")
+    or (question_context.display_file .. " · <CR> queue · <M-q> send")
+
   question_input = Snacks.input({
-    prompt = ("Question %d"):format(#queue + 1),
-    default = last_question,
-    icon = "?",
+    prompt = initial_prompt,
+    default = voice_binary and nil or last_question,
+    icon = voice_binary and "●" or "?",
     icon_pos = "title",
     expand = true,
     win = {
@@ -337,29 +487,24 @@ local function queue_question()
         return question_input_row - question_input_height(window) - 3
       end,
       col = question_input_column,
-      footer = { { " " .. question_context.display_file .. " · <CR> queue · <M-q> send ", "Comment" } },
+      footer = { { " " .. initial_footer .. " ", "Comment" } },
       footer_pos = "center",
       wo = { wrap = true, linebreak = true },
-      keys = {
-        send = {
-          "<M-q>",
-          function(window)
-            open_review_after_confirm = true
-            window:execute("confirm")
-          end,
-          mode = { "i", "n" },
-          desc = "Queue and open review",
-        },
-      },
+      keys = input_keys,
       on_close = function(window)
-        local draft = vim.trim(window:text())
-        last_question = draft ~= "" and draft or nil
+        cancel_voice()
+        restore_paste()
+        if not voice_binary then
+          local draft = vim.trim(window:text())
+          last_question = draft ~= "" and draft or nil
+        end
         if active_question_input == window then
           active_question_input = nil
         end
       end,
     },
   }, function(question)
+    restore_paste()
     if active_question_input == question_input then
       active_question_input = nil
     end
@@ -381,6 +526,63 @@ local function queue_question()
       open_review()
     end
   end)
+
+  if voice_binary then
+    original_paste = vim.paste
+    vim.paste = function(lines, phase)
+      local result = original_paste(lines, phase)
+      if
+        question_input
+        and question_input:valid()
+        and vim.api.nvim_get_current_buf() == question_input.buf
+        and (phase == -1 or phase == 3)
+      then
+        if voice_state == "transcribing" then
+          voice_state = "idle"
+          restore_paste()
+          vim.schedule(function()
+            if question_input and question_input:valid() then
+              question_input:execute("confirm")
+            end
+          end)
+        elseif voice_state == "recording" then
+          -- Stopped via Handy's own hotkey instead of q: keep text in the prompt to review.
+          voice_state = "idle"
+          remove_recording_q_map()
+          restore_paste()
+          set_input_chrome(
+            "?",
+            ("Question %d"):format(question_number),
+            question_context.display_file .. " · <CR> queue · <M-q> send"
+          )
+        end
+      end
+      return result
+    end
+    -- Typing manually while recording cancels Handy and switches to normal typing in the same box.
+    -- InsertCharPre fires on keyboard input and never on bracketed paste.
+    vim.api.nvim_create_autocmd("InsertCharPre", {
+      buffer = question_input.buf,
+      callback = function()
+        if voice_state == "recording" then
+          cancel_voice()
+          voice_state = "idle"
+          set_input_chrome(
+            "?",
+            ("Question %d"):format(question_number),
+            question_context.display_file .. " · <CR> queue · <M-q> send"
+          )
+        end
+      end,
+    })
+    vim.keymap.set("i", "q", stop_recording, {
+      buffer = question_input.buf,
+      nowait = true,
+      desc = "Stop voice recording",
+    })
+    run_voice("--toggle-transcription")
+  end
+
   active_question_input = question_input
 end
 

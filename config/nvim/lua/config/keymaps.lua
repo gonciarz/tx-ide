@@ -136,11 +136,30 @@ end
 -- One-hand shortcuts for tx-ask alongside <leader>aQ / <leader>aq: q queues a
 -- question on the current line/selection (reclaiming the disabled macro key;
 -- buffer-local q still wins in quickfix/help/pickers/diffview panels), and
--- <M-q> opens the review and send box.
+-- <M-q> opens the review and send box. When Handy is installed, q starts voice
+-- recording automatically (q stops & queues on paste, <M-q> stops & opens
+-- review, <Esc> cancels); <leader>aQ remains the silent typed prompt.
+local function find_handy_binary()
+  local on_path = vim.fn.exepath("handy")
+  if on_path ~= "" then
+    return on_path
+  end
+  local app_binary = "/Applications/Handy.app/Contents/MacOS/handy"
+  if vim.fn.executable(app_binary) == 1 then
+    return app_binary
+  end
+  return nil
+end
+
 if vim.g.tx_ask_loaded then
   local tx_ask = package.loaded["tx-ask"]
   if type(tx_ask) == "table" then
-    vim.keymap.set({ "n", "x" }, "q", tx_ask.queue, { desc = "Queue a question for the tx target" })
+    local handy_binary = find_handy_binary()
+    vim.keymap.set({ "n", "x" }, "q", function()
+      tx_ask.queue(handy_binary and { voice = handy_binary } or nil)
+    end, {
+      desc = handy_binary and "Voice-queue a question for the tx target" or "Queue a question for the tx target",
+    })
     vim.keymap.set({ "n", "x" }, "<M-q>", tx_ask.review, { desc = "Review and send queued tx questions" })
   end
 end

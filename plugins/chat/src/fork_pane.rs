@@ -125,7 +125,7 @@ fn source_in_pane(
     let target = ui
         .inner_for_pane(pane)
         .or_else(|| ui.display_message("#{session_name}", Some(pane)))
-        .filter(|target| !ui.is_view(target));
+        .filter(|target| !ui.is_managed_session(target));
     let source = match target.map(|target| core.resolve(&target)) {
         Some(Ok(id)) => Some(core.get_agent(&id)?),
         Some(Err(CoreError::NotFound(_))) | None => None,

@@ -1,4 +1,4 @@
-//! Views through the binary: `tx ui view open|ls|close`, the guard on an agent's session,
+//! Processes and views through the binary, the guard on an agent's session,
 //! orphans closed on listing, and prefix+X on a view.
 
 mod common_cli;
@@ -18,7 +18,7 @@ fn has_session(cli: &Cli, name: &str) -> bool {
 }
 
 #[test]
-fn view_open_ls_and_close() {
+fn process_open_ls_and_close() {
     require_tmux!();
     let cli = Cli::new();
     let id = cli.create("a");
@@ -26,8 +26,7 @@ fn view_open_ls_and_close() {
     std::fs::create_dir_all(&cwd).unwrap();
     assert_eq!(
         cli.ok(&[
-            "ui",
-            "view",
+            "process",
             "open",
             "qa-shell",
             "--kind",
@@ -64,34 +63,41 @@ fn view_open_ls_and_close() {
         ]),
         "sleep 600"
     );
-    // The view is not a core record: never in `tx ls`, listed by `ui view ls` with its parent's
+    // The shell has no agent record. It appears in `tx process ls` with its parent's
     // name.
     assert!(!cli.ok(&["ls"]).contains("qa-shell"));
-    let listed = cli.ok(&["ui", "view", "ls"]);
-    assert_eq!(
-        listed,
-        format!("qa-shell\tshell\ta\t{}\tqa,x\tb1\n", cwd.display())
+    let listed = cli.ok(&["process", "ls"]);
+    assert!(listed.lines().any(|line| line.starts_with("a\tllm\t")));
+    assert!(listed.contains(&format!(
+        "qa-shell\tshell\ta\t{}\tqa,x\tb1\n",
+        cwd.display()
+    )));
+    assert!(cli.ok(&["ui", "view", "ls"]).is_empty());
+    assert!(
+        cli.fails(&["ui", "view", "close", "qa-shell"], 1)
+            .contains("tx process close")
     );
-    assert_eq!(cli.ok(&["ui", "view", "close", "qa-shell"]), "");
+    assert!(has_session(&cli, "qa-shell"));
+    assert_eq!(cli.ok(&["process", "close", "qa-shell"]), "");
     assert!(!has_session(&cli, "qa-shell"));
-    let output = cli.run(&["ui", "view", "close", "qa-shell"], &[], "");
+    let output = cli.run(&["process", "close", "qa-shell"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "tx ui view close: no session named 'qa-shell'\n"
+        "tx: no session named 'qa-shell'\n"
     );
     assert_ne!(state_of(&cli, "a"), "ended");
 }
 
 #[test]
-fn view_open_runs_the_default_shell_in_the_current_directory_when_given_no_command() {
+fn process_open_runs_the_default_shell_in_the_current_directory_when_given_no_command() {
     require_tmux!();
     let cli = Cli::new();
     let cwd = cli.dir.path().join("here");
     std::fs::create_dir_all(&cwd).unwrap();
     let output = cli
         .command(
-            &["ui", "view", "open", "plain", "--kind", "editor"],
+            &["process", "open", "plain", "--kind", "editor"],
             &[("SHELL", "sh")],
         )
         .current_dir(&cwd)
@@ -112,20 +118,20 @@ fn view_open_runs_the_default_shell_in_the_current_directory_when_given_no_comma
         cli.tmux_out(&["display-message", "-p", "-t", "=plain:", "#{session_path}"]),
         cwd.canonicalize().unwrap().to_str().unwrap()
     );
-    assert_eq!(cli.ok(&["ui", "view", "ls"]).split('\t').nth(2), Some(""));
+    assert_eq!(cli.ok(&["process", "ls"]).split('\t').nth(2), Some(""));
 }
 
 #[test]
-fn view_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
+fn process_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
     require_tmux!();
     let cli = Cli::new();
     cli.create("a");
     cli.ok(&[
-        "ui", "view", "open", "s", "--kind", "shell", "--", "sleep", "600",
+        "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
     ]);
     let taken = cli.run(
         &[
-            "ui", "view", "open", "s", "--kind", "shell", "--", "sleep", "600",
+            "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
         ],
         &[],
         "",
@@ -135,12 +141,12 @@ fn view_open_rejects_a_taken_name_a_missing_kind_and_an_unknown_parent() {
         String::from_utf8_lossy(&taken.stderr).contains("a session named 's' already exists"),
         "{taken:?}"
     );
-    let usage = cli.fails(&["ui", "view", "open", "t"], 2);
-    assert!(usage.contains("usage: tx ui view open"), "{usage}");
+    let usage = cli.fails(&["process", "open", "t"], 2);
+    assert!(usage.contains("tx process —"), "{usage}");
     cli.fails(&["ui", "view", "nope"], 2);
     let parent = cli.run(
         &[
-            "ui", "view", "open", "t", "--kind", "shell", "--parent", "ghost",
+            "process", "open", "t", "--kind", "shell", "--parent", "ghost",
         ],
         &[],
         "",
@@ -167,25 +173,25 @@ fn view_close_refuses_an_agent_session() {
 
 /// A view whose parent was stopped is an orphan; `ls` closes it and says so.
 #[test]
-fn view_ls_closes_the_views_of_a_stopped_agent() {
+fn process_ls_closes_the_processes_of_a_stopped_agent() {
     require_tmux!();
     let cli = Cli::new();
     cli.create("a");
     cli.create("b");
     for (view, parent) in [("va", "a"), ("vb", "b")] {
         cli.ok(&[
-            "ui", "view", "open", view, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
+            "process", "open", view, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
         ]);
     }
     cli.ok(&[
-        "ui", "view", "open", "free", "--kind", "shell", "--", "sleep", "600",
+        "process", "open", "free", "--kind", "shell", "--", "sleep", "600",
     ]);
     cli.ok(&["kill", "a"]);
     // A stopped agent still resolves, so a late view can name it; the listing closes it too.
     cli.ok(&[
-        "ui", "view", "open", "va2", "--kind", "shell", "--parent", "a", "--", "sleep", "600",
+        "process", "open", "va2", "--kind", "shell", "--parent", "a", "--", "sleep", "600",
     ]);
-    let output = cli.run(&["ui", "view", "ls"], &[], "");
+    let output = cli.run(&["process", "ls"], &[], "");
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut listed: Vec<&str> = stdout
@@ -193,10 +199,16 @@ fn view_ls_closes_the_views_of_a_stopped_agent() {
         .map(|line| line.split('\t').next().unwrap())
         .collect();
     listed.sort_unstable();
-    assert_eq!(listed, ["free", "vb"]);
+    assert_eq!(listed, ["b", "free", "vb"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("closed orphaned view 'va'"), "{stderr:?}");
-    assert!(stderr.contains("closed orphaned view 'va2'"), "{stderr:?}");
+    assert!(
+        stderr.contains("closed orphaned process 'va'"),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains("closed orphaned process 'va2'"),
+        "{stderr:?}"
+    );
     assert!(!has_session(&cli, "va"));
     assert!(!has_session(&cli, "va2"));
     assert!(has_session(&cli, "vb"));
@@ -210,7 +222,7 @@ fn kill_closes_a_view_by_name() {
     let cli = Cli::new();
     cli.create("a");
     cli.ok(&[
-        "ui", "view", "open", "s", "--kind", "shell", "--", "sleep", "600",
+        "process", "open", "s", "--kind", "shell", "--", "sleep", "600",
     ]);
     assert_eq!(cli.ok(&["kill", "s"]), "Killed 's'\n");
     assert!(!has_session(&cli, "s"));
@@ -289,7 +301,7 @@ fn prefix_x_closes_a_shell_view_after_confirming() {
     installed_server(&cli);
     cli.create("a");
     cli.ok(&[
-        "ui", "view", "open", "qa-shell", "--kind", "shell", "--", "sleep", "600",
+        "process", "open", "qa-shell", "--kind", "shell", "--", "sleep", "600",
     ]);
     attach_outer_client(&cli, "qa-shell");
     press_prefix_x(&cli, "qa-shell");
@@ -301,7 +313,7 @@ fn prefix_x_closes_a_shell_view_after_confirming() {
     outer_send_keys(&cli, "y");
     assert!(
         cli.wait_for(5, || !has_session(&cli, "qa-shell")),
-        "the shell view is still there: {}",
+        "the shell process is still there: {}",
         outer_screen(&cli)
     );
     assert_ne!(state_of(&cli, "a"), "ended");
@@ -313,13 +325,16 @@ fn prefix_x_refuses_the_home_view() {
     require_tmux!();
     let cli = Cli::new();
     installed_server(&cli);
-    cli.ok(&[
-        "ui", "view", "open", "home", "--kind", "home", "--", "sleep", "600",
-    ]);
+    cli.ok(&["ui", "view", "open", "home"]);
+    assert_eq!(cli.ok(&["view", "ls"]), "home\n");
+    assert!(
+        cli.fails(&["process", "close", "home"], 1)
+            .contains("tx ui view close")
+    );
     attach_outer_client(&cli, "home");
     press_prefix_x(&cli, "home");
     assert!(
-        cli.wait_for(5, || outer_screen(&cli).contains("is the home base")),
+        cli.wait_for(5, || outer_screen(&cli).contains("is a view")),
         "no refusal shown: {}",
         outer_screen(&cli)
     );
@@ -332,7 +347,12 @@ fn prefix_x_refuses_the_home_view() {
 fn ui_lists_the_view_subcommand_in_its_usage() {
     let cli = Cli::new();
     let usage = cli.fails(&["ui"], 2);
-    assert!(usage.contains("view <open|ls|close>"), "{usage}");
+    assert!(usage.contains("view <attach|ls|open|close>"), "{usage}");
+    let help = cli.ok(&["ui", "view"]);
+    assert_eq!(help, cli.ok(&["view", "--help"]));
+    for action in ["attach", "ls", "open", "close"] {
+        assert!(help.contains(action), "{help}");
+    }
 }
 
 /// The one row of `layouts` in `tx plugins --json`.

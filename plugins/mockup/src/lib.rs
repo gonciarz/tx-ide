@@ -300,7 +300,7 @@ fn show(
         "#{client_name}\t#{client_session}\t#{client_activity}",
     ]);
     let Some((client, return_to)) = pick_client(&clients, &session.name, &hosts) else {
-        writeln!(io.stdout, "mockup ready in view {view}").map_err(write_failed)?;
+        writeln!(io.stdout, "mockup ready in process {view}").map_err(write_failed)?;
         return Ok(0);
     };
     ui.set_session_option(view, RETURN_OPTION, &return_to)

@@ -20,7 +20,7 @@ CONF=$(mktemp -t tx-kill-keys.XXXXXX)
 trap 'rm -f "$CONF"' EXIT
 
 cat >>"$CONF" <<EOF2
-bind -N "Close the agent or view in this pane" '$KEY' run-shell "$DATA/bin/tmux-kill-tx-session '#{pane_id}' '#{session_name}' '#{client_name}'"
+bind -N "Close the process in this pane" '$KEY' run-shell "$DATA/bin/tmux-kill-tx-session '#{pane_id}' '#{session_name}' '#{client_name}'"
 EOF2
 
 tmux source-file "$CONF"

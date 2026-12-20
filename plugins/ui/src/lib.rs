@@ -1,7 +1,6 @@
-//! tx-core plugin `ui`: the nested-tmux workspace layer. Its updater (run by `tx update`)
-//! composes the server's config from the key fragments every active plugin publishes; `ui attach`
-//! enters the IDE's server and `ui view` manages its views. It publishes the IDE's own resources:
-//! theme, navigation keys and helper scripts. The tmux and views library is tx-client.
+//! The `ui` plugin manages terminal layouts through `tx ui view` and `tx view`.
+//! Its updater composes the tmux configuration from active plugins and publishes
+//! the theme, navigation keys and helper scripts.
 
 pub mod artifacts_verb;
 pub mod install;
@@ -27,6 +26,9 @@ impl Plugin for UiPlugin {
 
     fn register(&self, r: &mut Registry) -> Result<(), PluginError> {
         let settings = install::Settings::from_value(r.settings())?;
+        r.verb(Arc::new(install::ViewVerb {
+            default_view: settings.default_view.clone(),
+        }));
         r.verb(Arc::new(install::UiVerb { settings }));
         r.updater(Arc::new(install::UiUpdater));
         r.verb(Arc::new(install::ResourceVerb));

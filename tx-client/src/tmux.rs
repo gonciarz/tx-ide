@@ -134,7 +134,14 @@ impl Ui {
         }
     }
 
-    /// The directory every nvim view puts first on its runtimepath.
+    pub(crate) fn server(&self) -> tx_core::host::sessions::Server {
+        tx_core::host::sessions::Server::new(
+            tx_core::tmux::Tmux::new(BINARY, &self.socket, &self.conf).withholding(&self.withheld),
+            self.nvim_runtime.clone(),
+            self.nvim_user_file.clone(),
+        )
+    }
+
     /// The server's socket, as text for a shell command.
     pub(crate) fn socket_text(&self) -> String {
         self.socket.to_string_lossy().into_owned()
@@ -236,24 +243,28 @@ impl Ui {
         self.quiet(&["has-session", "-t", &format!("={name}")]).0
     }
 
-    /// Any view: a session tx-client owns, never a tx session a person can act on.
-    pub fn is_view(&self, name: &str) -> bool {
+    /// The historical marker covers layouts and programs managed without an agent record.
+    pub fn is_managed_session(&self, name: &str) -> bool {
         self.session_option(name, VIEW_OPTION).as_deref() == Some("1")
     }
 
-    fn view_kind(&self, name: &str) -> Option<ViewKind> {
+    pub fn is_view(&self, name: &str) -> bool {
+        self.is_managed_session(name) && self.view_kind(name).is_some_and(ViewKind::is_attachable)
+    }
+
+    pub fn view_kind(&self, name: &str) -> Option<ViewKind> {
         self.session_option(name, KIND_OPTION)?.parse().ok()
     }
 
     /// The home base (`@tx-view-kind home`).
     pub fn is_home(&self, name: &str) -> bool {
-        self.view_kind(name).is_some_and(ViewKind::is_attachable)
+        self.view_kind(name) == Some(ViewKind::Home)
     }
 
     /// A view whose shell panes may be replaced by a nested attach (the picker's Enter).
     pub fn hosts_nested_attaches(&self, name: &str) -> bool {
         self.view_kind(name)
-            .is_some_and(ViewKind::hosts_nested_attaches)
+            .is_some_and(crate::views::hosts_nested_attaches)
     }
 
     pub fn session_option(&self, name: &str, option: &str) -> Option<String> {

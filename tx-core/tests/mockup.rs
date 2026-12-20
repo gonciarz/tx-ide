@@ -86,7 +86,7 @@ fn show_without_client_prints_ready() {
     cli.create("a");
     start(&cli);
     let out = cli.ok(&["mockup", "show", "--for", "a"]);
-    assert_eq!(out, "mockup ready in view mockup-a\n");
+    assert_eq!(out, "mockup ready in process mockup-a\n");
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn the_bundle_is_the_shipped_plugin_and_its_verbs_are_its_program() {
     let (output, trace) = traced_show(&cli);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "mockup ready in view mockup-a\n"
+        "mockup ready in process mockup-a\n"
     );
     let program = bundle().join("bin/tx-mockup");
     assert_eq!(
@@ -372,9 +372,9 @@ fn the_round_works_from_inside_an_agents_session() {
         session_dir.join("content").to_str().unwrap()
     );
     assert_eq!(read("show.err"), "");
-    assert_eq!(read("show.out"), "mockup ready in view mockup-a\n");
+    assert_eq!(read("show.out"), "mockup ready in process mockup-a\n");
     assert!(has_view(&cli));
-    let views = cli.ok(&["ui", "view", "ls"]);
+    let views = cli.ok(&["process", "ls"]);
     assert!(views.contains("mockup-a"), "{views}");
 }
 

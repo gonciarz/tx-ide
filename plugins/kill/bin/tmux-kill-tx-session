@@ -27,8 +27,9 @@ inner=$(tmux list-clients -F '#{client_tty} #{client_session}' 2>/dev/null |
 
 target="${inner:-$outer}"
 
-if [[ "$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null)" == home ]]; then
-  tmux display-message ${client:+-c "$client"} "tx: '$target' is the home base, not a tx session — nothing to kill here"
+kind=$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null) || kind=""
+if [[ "$kind" == home || "$kind" == layout ]]; then
+  tmux display-message ${client:+-c "$client"} "tx: '$target' is a view. Use tx ui view close to close it."
   exit 0
 fi
 

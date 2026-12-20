@@ -339,7 +339,7 @@ fn open(
         let switched = ui.inside() && ui.switch_client(&shown.name).is_ok();
         let note = if switched { "; switched to it" } else { "" };
         return Ok(format!(
-            "Tour {artifact_id} is already open in view '{}'{note}",
+            "Tour {artifact_id} is already open in process '{}'{note}",
             shown.name
         ));
     }
@@ -375,7 +375,7 @@ fn open(
         .opened(&artifact_id, artifacts.actor())
         .map_err(failed)?;
     Ok(format!(
-        "Opened tour {artifact_id} in view '{}' ({} in {})",
+        "Opened tour {artifact_id} in process '{}' ({} in {})",
         view.name,
         tour.stops.display(),
         tour.worktree.display()

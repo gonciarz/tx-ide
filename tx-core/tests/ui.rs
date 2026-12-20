@@ -184,16 +184,21 @@ fn ui_row(cli: &Cli) -> serde_json::Value {
 
 /// What `tx help` says of the plugin's verbs, in its order (by name): the same lines whichever
 /// way the plugin runs.
-const HELP_LINES: [&str; 2] = [
+const HELP_LINES: [&str; 3] = [
     "  _resource NAME   print a plugin resource (internal)",
-    "  ui attach [VIEW] | view <open|ls|close> | message <agent> | artifacts <agent>   enter the IDE's server; manage views, message, artifacts",
+    "  ui view <attach|ls|open|close> | message <agent> | artifacts <agent>   manage views, messages and artifacts",
+    "  view ls | open NAME | attach [NAME] | close NAME   manage terminal layouts (prefix+s)",
 ];
 
 /// The lines of `tx help` that start with one of the plugin's verbs.
 fn help_lines(cli: &Cli) -> Vec<String> {
     cli.ok(&["help"])
         .lines()
-        .filter(|line| line.starts_with("  ui ") || line.starts_with("  _resource "))
+        .filter(|line| {
+            ["  ui ", "  _resource ", "  view "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -229,6 +234,7 @@ fn the_ui_bundle_is_the_shipped_plugin_and_its_verbs_and_updater_are_its_program
         row["verbs"],
         serde_json::json!([
             "ui",
+            "view",
             "_resource",
             "_theme-apply",
             "_show-session",
@@ -437,7 +443,7 @@ fn ui_install_is_gone() {
     let cli = Cli::new();
     assert!(
         cli.fails(&["ui", "install"], 2)
-            .starts_with("usage: tx ui attach [VIEW] | view")
+            .starts_with("usage: tx ui view")
     );
     cli.fails(&["update", "x"], 2);
     let conf = std::fs::read_to_string(cli.conf()).unwrap_or_default();

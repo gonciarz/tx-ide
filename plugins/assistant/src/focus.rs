@@ -2,7 +2,7 @@
 //! `<tx-command-prompt …/>` tag the TX-ASSISTANT role reads to resolve "this session", "this
 //! window", "here" and "attach it here". The old tx's `focus-envelope`, cut to what those use:
 //! the firing pane's session, window and pane position, its directory, the session nested in it,
-//! and whether the firing session is a view or an agent.
+//! and whether the firing session is a view or a process.
 
 use tx_client::tmux::Ui;
 
@@ -28,7 +28,9 @@ pub fn focus(ui: &Ui, pane_id: &str) -> Option<Focus> {
     }
     if ui.is_view(&session_name) {
         attributes.push(("session-kind".to_owned(), "view".to_owned()));
-    } else if ui.session_option(&session_name, AGENT_ID_OPTION).is_some() {
+    } else if ui.is_managed_session(&session_name)
+        || ui.session_option(&session_name, AGENT_ID_OPTION).is_some()
+    {
         attributes.push(("session-kind".to_owned(), "process".to_owned()));
     }
     Some(Focus {

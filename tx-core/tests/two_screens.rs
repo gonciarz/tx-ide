@@ -201,19 +201,20 @@ fn switch_to_a_view_on_another_instance_and_back() {
     require_tmux!();
     let source = Cli::new();
     let target = Cli::new();
-    target.write_yaml("plugins:\n  ui: { settings: { keys: { views: null } } }\n");
+    target.write_yaml(
+        "plugins:\n  home: { enabled: false }\n  ui: { settings: { keys: { views: null } } }\n",
+    );
     target.ok(&["update"]);
     target.create("hidden-agent");
+    for name in ["first", "second"] {
+        target.ok(&["ui", "view", "open", name]);
+    }
     for (name, kind) in [
-        ("first", "home"),
-        ("second", "home"),
         ("home-console", "shell"),
         ("hidden-editor", "editor"),
         ("hidden-timeline", "timeline"),
     ] {
-        target.ok(&[
-            "ui", "view", "open", name, "--kind", kind, "--", "sleep", "60",
-        ]);
+        target.ok(&["process", "open", name, "--kind", kind, "--", "sleep", "60"]);
     }
     source.write_yaml("plugins:\n  assistant: { enabled: false }\n");
     source.ok(&["update"]);

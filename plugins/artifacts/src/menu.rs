@@ -463,6 +463,18 @@ impl Nav<'_> {
         )
     }
 
+    fn remote_agent_artifacts(&self, target: &str) -> Result<RemoteAgentArtifacts, String> {
+        let (host, agent) = tx_client::remote::parse_target(target)?;
+        tx_client::remote::ensure_artifact_watcher(self.core, host);
+        if let Some(mirrored) =
+            tx_client::remote::read_mirrored_agent_artifacts(self.core, host, agent)
+        {
+            tx_client::remote::trigger_artifacts_refresh(self.core, host, Some(agent));
+            return Ok(mirrored);
+        }
+        tx_client::remote::sync_agent_artifacts(self.core, target)
+    }
+
     fn pick_remote_overlay(
         &self,
         io: &mut VerbIo<'_>,
@@ -471,7 +483,7 @@ impl Nav<'_> {
         pane: Option<&str>,
         after_popup: bool,
     ) -> Result<i32, VerbError> {
-        let payload = match tx_client::remote::list_agent_artifacts(self.core, target) {
+        let payload = match self.remote_agent_artifacts(target) {
             Ok(payload) => payload,
             Err(error) => {
                 let _ = writeln!(io.stderr, "{error}");
@@ -513,7 +525,7 @@ impl Nav<'_> {
         pane: Option<&str>,
         prefix: &str,
     ) -> Result<i32, VerbError> {
-        let payload = match tx_client::remote::list_agent_artifacts(self.core, target) {
+        let payload = match self.remote_agent_artifacts(target) {
             Ok(payload) => payload,
             Err(error) => {
                 self.ui
@@ -681,18 +693,19 @@ impl Nav<'_> {
     pub fn pick(&self, session: &str, client: &str, pane: Option<&str>) -> Result<i32, VerbError> {
         let (_, columns, _) = self.popup_area(client);
         let listing = if let Some((host, agent)) = tx_client::remote::split_target(session) {
-            let payload =
-                match tx_client::remote::read_fresh_remote_agent_artifacts_cache(self.core, host, agent) {
-                    Some(cached) => cached,
-                    None => match tx_client::remote::list_agent_artifacts(self.core, session) {
-                        Ok(fetched) => fetched,
-                        Err(error) => {
-                            self.ui
-                                .display_status(client, &format!("{}: {error}", self.label()));
-                            return Ok(1);
-                        }
-                    },
-                };
+            let payload = match tx_client::remote::read_mirrored_agent_artifacts(
+                self.core, host, agent,
+            ) {
+                Some(cached) => cached,
+                None => match tx_client::remote::sync_agent_artifacts(self.core, session) {
+                    Ok(fetched) => fetched,
+                    Err(error) => {
+                        self.ui
+                            .display_status(client, &format!("{}: {error}", self.label()));
+                        return Ok(1);
+                    }
+                },
+            };
             self.remote_listing(&payload, columns)?
         } else {
             let Some(record) = self.record(session, client) else {
@@ -834,25 +847,37 @@ impl Nav<'_> {
         artifact_id: &str,
     ) -> Result<i32, VerbError> {
         let bound = remote_artifact_bound(host, artifact_id);
+        tx_client::remote::ensure_artifact_watcher(self.core, host);
         let shown = match self.live_view(&bound)? {
             Some(shown) => {
-                let _ = tx_client::remote::fetch_artifact(self.core, host, artifact_id, true);
+                tx_client::remote::trigger_artifacts_refresh(self.core, host, Some(agent));
                 shown
             }
             None => {
-                let fetched = match tx_client::remote::fetch_artifact(
-                    self.core,
-                    host,
-                    artifact_id,
-                    false,
-                ) {
-                    Ok(fetched) => fetched,
-                    Err(error) => {
-                        self.ui
-                            .display_status(client, &format!("{}: {error}", self.label()));
-                        return Ok(1);
-                    }
-                };
+                let fetched =
+                    match tx_client::remote::read_mirrored_artifact(self.core, host, artifact_id) {
+                        Some(mirrored) => {
+                            tx_client::remote::trigger_artifacts_refresh(
+                                self.core,
+                                host,
+                                Some(agent),
+                            );
+                            mirrored
+                        }
+                        None => match tx_client::remote::fetch_artifact(
+                            self.core,
+                            host,
+                            artifact_id,
+                            false,
+                        ) {
+                            Ok(fetched) => fetched,
+                            Err(error) => {
+                                self.ui
+                                    .display_status(client, &format!("{}: {error}", self.label()));
+                                return Ok(1);
+                            }
+                        },
+                    };
                 let remote_tag = self.remote_tag(host);
                 views::open_remote(
                     self.core,

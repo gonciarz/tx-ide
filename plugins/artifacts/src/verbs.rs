@@ -52,7 +52,7 @@ const HELP_ROWS: [(&str, &str); 15] = [
         "open <id> [--tag T] [--cwd D]",
         "document/diff: an nvim process bound to the artifact (reuses an open one); else `tx <kind> open`",
     ),
-    ("path <id>", "print the artifact directory"),
+    ("path [<id>]", "print the artifact directory (or the store root when omitted)"),
     (
         "archive <id>",
         "hide a finished artifact from prefix+a and ls (content kept)",
@@ -345,9 +345,14 @@ impl Ctx<'_, '_> {
 
     fn path(&mut self, argv: &[String]) -> Step {
         let args = try_outcome!(parse(argv, &[], &[]));
-        let given = try_outcome!(positionals(&args, 1, 0));
-        let artifact_id = try_outcome!(self.artifacts.resolve_id(&given[0]));
-        let dir = try_outcome!(self.artifacts.dir(&artifact_id));
+        let given = try_outcome!(positionals(&args, 0, 1));
+        let dir = match given.first() {
+            Some(target) => {
+                let artifact_id = try_outcome!(self.artifacts.resolve_id(target));
+                try_outcome!(self.artifacts.dir(&artifact_id))
+            }
+            None => self.artifacts.store().directory().to_path_buf(),
+        };
         self.print(&dir.display().to_string())?;
         Ok(Outcome::Code(0))
     }

@@ -12,7 +12,7 @@ use tx_core::{
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::Ui;
+use tx_client::tmux::{SHOWS_OPTION, Ui};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
 };
@@ -236,7 +236,11 @@ fn nested_label(
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
-        .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok());
+        .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok())
+        .or_else(|| {
+            ui.session_option(inner, SHOWS_OPTION)
+                .and_then(|shown| core.resolve(&shown).and_then(|id| core.get_agent(&id)).ok())
+        });
     let Some(session) = session else {
         if let Some(remote_label) = remote_proxy_label(ui, theme, inner) {
             return remote_label;

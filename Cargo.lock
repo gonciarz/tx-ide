@@ -2038,6 +2038,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-input-box"
+version = "0.3.1"
+dependencies = [
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tx-client",
+ "tx-core",
+ "unicode-width",
+]
+
+[[package]]
 name = "tx-keymap"
 version = "0.3.1"
 dependencies = [

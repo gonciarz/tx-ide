@@ -140,9 +140,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
 /// Resolves the agent in `pane` (nested session first) and opens `tx tune ui <id>` in a popup.
 fn open_popup(core: &TxCore, pane: &str, client: &str) -> Result<i32, VerbError> {
     let ui = Ui::from_core(core);
-    let session = ui
-        .inner_for_pane(pane)
-        .or_else(|| ui.display_message("#{session_name}", Some(pane)));
+    let session = ui.session_in_pane(pane);
     let agent_id = session
         .as_deref()
         .and_then(|name| ui.session_option(name, AGENT_ID_OPTION))

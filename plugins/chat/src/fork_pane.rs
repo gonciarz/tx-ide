@@ -123,8 +123,7 @@ fn source_in_pane(
     client: &str,
 ) -> Result<Option<Agent>, VerbError> {
     let target = ui
-        .inner_for_pane(pane)
-        .or_else(|| ui.display_message("#{session_name}", Some(pane)))
+        .session_in_pane(pane)
         .filter(|target| !ui.is_managed_session(target));
     let source = match target.map(|target| core.resolve(&target)) {
         Some(Ok(id)) => Some(core.get_agent(&id)?),

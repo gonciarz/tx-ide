@@ -103,9 +103,7 @@ impl Verb for EditSession {
         };
         let ui = Ui::from_core(core);
         let label = tx_core::keys::label(core, PLUGIN_ID, "edit");
-        let target = ui
-            .inner_for_pane(pane)
-            .or_else(|| ui.display_message("#{session_name}", Some(pane)));
+        let target = ui.session_in_pane(pane);
         let Some(target) = target.filter(|target| !ui.is_managed_session(target)) else {
             ui.display_status(client, &format!("{label}: {NO_SESSION}"));
             return Ok(1);

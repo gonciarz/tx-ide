@@ -3,6 +3,8 @@ id: engine-codex
 description: The Codex engine.
 tier: core
 needs: [codex]
+settings:
+  inline: false                  # pass --no-alt-screen so Codex runs inline (needed by input-box)
 engine:
   kind: codex
   ext_key: codex

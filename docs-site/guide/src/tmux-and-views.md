@@ -272,6 +272,11 @@ replace `l` for last-window only if you install them.
 
 Several of these replace what tmux binds there by default (`/` describe a key, `f` find window,
 `m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys).
+`conf/tmux.conf` also unbinds tmux's `prefix+M-1` through `prefix+M-7` (`select-layout` presets,
+which collide with `M-1`…`M-9` pane selection after a stray prefix), `prefix+C-o` (`rotate-window`)
+and `prefix+$` (`rename-session`, which renames the tmux session behind tx's back and desyncs
+records; use `prefix+e` or `tx rename` instead). Those keys show as free in `prefix+?` and can be
+re-bound in [your own `tmux.conf`](#your-own-tmuxconf).
 The last four rows work without the prefix, so a shell or agent in a pane never receives them.
 `tx config` lists every key with its current value (`tx config --defaults` with a comment on each),
 and prefix+? shows the live bindings. In that popup, look for `-` in the base layer, press Tab
@@ -319,5 +324,13 @@ bind C-b send-prefix
 ```
 
 Keys tx re-sends (the prefix before a nav key, the artifacts key into a nested session) use
-whatever prefix is set when you press them, so changing the prefix here needs nothing else. A line
-you delete from the file stays in effect until the server restarts.
+whatever prefix is set when you press them, so changing the prefix here needs nothing else. To
+restore any of the stock bindings tx unbinds by default (`M-1`…`M-7`, `C-o`, `$`), bind them back
+here and run `tx update`:
+
+```tmux
+bind -T prefix M-1 select-layout even-horizontal
+bind -T prefix C-o rotate-window
+```
+
+A line you delete from the file stays in effect until the server restarts.

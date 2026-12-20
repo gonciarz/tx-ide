@@ -682,9 +682,9 @@ fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
     if ui.quiet(&["list-sessions"]).0 {
         for (_, declared) in &mut entries {
             take_back(&ui, declared);
-            // The IDE config unbound tmux's send-prefix key when it changed the prefix.
+            // The IDE config unbound tmux's send-prefix key and default layout/session keys.
             if declared.unset.iter().any(|option| option == "prefix") {
-                declared.keys.push("C-b".to_owned());
+                declared.keys.extend(unbound_prefix_keys(SHIPPED_TMUX_CONF));
             }
         }
         let taken: Vec<&Declared> = entries.iter().map(|(_, declared)| declared).collect();
@@ -707,6 +707,40 @@ fn retire(core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), VerbError> {
     io.stdout
         .write_all(out.as_bytes())
         .map_err(|e| VerbError::Failed(format!("write: {e}")))
+}
+
+/// The shipped `conf/tmux.conf` resource: read at retire time so every prefix key it unbound
+/// gets tmux's own binding back even after `tx update` has pruned `<data>/conf/tmux.conf`.
+const SHIPPED_TMUX_CONF: &str = include_str!("../conf/tmux.conf");
+
+/// Prefix keys that `conf/tmux.conf` unbinds (`unbind <key>` or `unbind -T prefix <key>`),
+/// unquoted for [`stock_lines`] so retiring `ui` gives tmux's own bindings back.
+fn unbound_prefix_keys(configuration: &str) -> Vec<String> {
+    configuration
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed
+                .strip_prefix("unbind-key")
+                .or_else(|| trimmed.strip_prefix("unbind"))?
+                .trim_start();
+            let words: Vec<&str> = rest.split_whitespace().collect();
+            let key = match words.as_slice() {
+                [key] => *key,
+                ["-T", "prefix", key] => *key,
+                _ => return None,
+            };
+            let unquoted = key
+                .strip_prefix('\'')
+                .and_then(|inner| inner.strip_suffix('\''))
+                .or_else(|| {
+                    key.strip_prefix('"')
+                        .and_then(|inner| inner.strip_suffix('"'))
+                })
+                .unwrap_or(key);
+            Some(unquoted.to_owned())
+        })
+        .collect()
 }
 
 /// The key options ([`key_option`]) a running server holds.
@@ -1325,6 +1359,26 @@ mod tests {
         ] {
             assert!(!is_unsafe_path(Path::new(good)), "{good:?}");
         }
+    }
+
+    #[test]
+    fn shipped_conf_unbound_prefix_keys_are_parsed() {
+        assert_eq!(
+            unbound_prefix_keys(SHIPPED_TMUX_CONF),
+            words(&[
+                "C-b", "M-1", "M-2", "M-3", "M-4", "M-5", "M-6", "M-7", "C-o", "$",
+            ])
+        );
+        assert_eq!(
+            unbound_prefix_keys(
+                "# unbind C-x\n\
+                 unbind C-b\n\
+                 unbind-key -T prefix '$'\n\
+                 unbind -T root M-1\n\
+                 unbind -T copy-mode-vi v\n"
+            ),
+            words(&["C-b", "$"])
+        );
     }
 
     #[test]

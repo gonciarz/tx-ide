@@ -16,8 +16,8 @@ use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
 use crate::{
-    AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, PluginStatus,
-    SendOptions, Sender, TxCore,
+    Agent, AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, LlmEngineState,
+    PluginStatus, SendOptions, Sender, TxCore,
 };
 
 use crate::cli::plugins::warn_if_shipped_differ;
@@ -756,6 +756,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             parent,
             tag,
             ended,
+            all,
             json,
         } => {
             // Records whose session vanished without a hook (a crash, a `kill -9`, a reboot)
@@ -769,11 +770,11 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 None => None,
             };
             let mut filter = ListFilter::new();
-            if let Some(parent) = parent {
-                filter = filter.parent(parent);
+            if let Some(parent) = &parent {
+                filter = filter.parent(parent.clone());
             }
-            if let Some(tag) = tag {
-                filter = filter.tag(tag);
+            if let Some(tag) = &tag {
+                filter = filter.tag(tag.clone());
             }
             filter = if ended {
                 filter.ended()
@@ -784,20 +785,52 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                 .into_iter()
                 .filter(|session| filter.matches(session))
                 .collect();
+            let remote_rows = if all && !ended && parent.is_none() {
+                cached_remote_agents(core, tag.as_deref())
+            } else {
+                Vec::new()
+            };
             if json {
-                let entries: Vec<_> = sessions
+                let mut entries: Vec<_> = sessions
                     .into_iter()
                     .map(|session| {
-                        serde_json::json!({
-                            "id": session.id.as_str(),
-                            "name": session.name,
-                            "state": session.state.as_str(),
-                            "idle_reason": session.idle_reason.map(IdleReason::as_str),
-                            "working_directory": session.working_directory,
-                            "tags": session.tags,
-                        })
+                        if all {
+                            serde_json::json!({
+                                "id": session.id.as_str(),
+                                "name": session.name,
+                                "target": session.id.as_str(),
+                                "host": serde_json::Value::Null,
+                                "remote": false,
+                                "state": session.state.as_str(),
+                                "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                                "working_directory": session.working_directory,
+                                "tags": session.tags,
+                            })
+                        } else {
+                            serde_json::json!({
+                                "id": session.id.as_str(),
+                                "name": session.name,
+                                "state": session.state.as_str(),
+                                "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                                "working_directory": session.working_directory,
+                                "tags": session.tags,
+                            })
+                        }
                     })
                     .collect();
+                for remote in remote_rows {
+                    entries.push(serde_json::json!({
+                        "id": remote.id,
+                        "name": remote.name,
+                        "target": remote.target,
+                        "host": remote.host,
+                        "remote": true,
+                        "state": remote.state.as_str(),
+                        "idle_reason": remote.idle_reason.map(IdleReason::as_str),
+                        "working_directory": remote.working_directory,
+                        "tags": remote.tags,
+                    }));
+                }
                 writeln!(out, "{}", serde_json::Value::Array(entries)).ok();
             } else {
                 for session in sessions {
@@ -808,6 +841,17 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         session.name,
                         session.state.as_str(),
                         session.working_directory.display()
+                    )
+                    .ok();
+                }
+                for remote in remote_rows {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}",
+                        remote.target,
+                        remote.name,
+                        remote.state.as_str(),
+                        remote.working_directory.display()
                     )
                     .ok();
                 }
@@ -832,6 +876,23 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             writeln!(out, "{}\t{}", session.id, session.tags.join(",")).ok();
         }
         Verb::Send { target, text, via } => {
+            if target.contains(':') {
+                let effective_via = match sender_from_env(core, via.clone())? {
+                    Sender::User { via: label } => label,
+                    Sender::Agent { .. } => via,
+                };
+                drop(out);
+                let mut remote_arguments = Vec::with_capacity(6);
+                remote_arguments.push("send".to_owned());
+                if let Some(label) = effective_via {
+                    remote_arguments.push("--via".to_owned());
+                    remote_arguments.push(label);
+                }
+                remote_arguments.push(target);
+                remote_arguments.push("--".to_owned());
+                remote_arguments.push(text);
+                return plugin_verb(&invocation.global, "remote", &remote_arguments);
+            }
             let options = SendOptions::from(sender_from_env(core, via)?);
             let receipt = core.send_message(&core.resolve(&target)?, &text, options)?;
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();
@@ -988,4 +1049,78 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteHostCacheFile {
+    agents: Vec<RemoteHostCacheEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteHostCacheEntry {
+    agent: Agent,
+}
+
+struct CachedRemoteRow {
+    id: String,
+    name: String,
+    target: String,
+    host: String,
+    state: LlmEngineState,
+    idle_reason: Option<IdleReason>,
+    working_directory: std::path::PathBuf,
+    tags: Vec<String>,
+}
+
+/// Pure local-disk read of cached running agents from `<cache>/remotes/<host>.json` for all
+/// enabled remote hosts (when the `remote` plugin is active). Zero SSH, zero network I/O.
+fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRemoteRow> {
+    if core.verb("remote").is_none() {
+        return Vec::new();
+    }
+    let directory = core.config().directories.cache.join("remotes");
+    let mut rows = Vec::new();
+    for (host_name, host) in &core.config().remotes {
+        if !host.enabled {
+            continue;
+        }
+        let path = directory.join(format!("{host_name}.json"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(cache) = serde_json::from_slice::<RemoteHostCacheFile>(&bytes) else {
+            continue;
+        };
+        let effective_tag = host.effective_tag(host_name);
+        for entry in cache.agents {
+            let agent = entry.agent;
+            if agent.state == LlmEngineState::Ended {
+                continue;
+            }
+            let mut tags = Vec::with_capacity(1 + agent.tags.len());
+            tags.push(effective_tag.clone());
+            for tag in agent.tags {
+                if tag != effective_tag {
+                    tags.push(tag);
+                }
+            }
+            if let Some(required) = filter_tag
+                && !tags.iter().any(|candidate| candidate == required)
+            {
+                continue;
+            }
+            let qualified = format!("{host_name}:{}", agent.name);
+            rows.push(CachedRemoteRow {
+                id: format!("remote:{qualified}"),
+                name: qualified.clone(),
+                target: qualified,
+                host: host_name.clone(),
+                state: agent.state,
+                idle_reason: agent.idle_reason,
+                working_directory: agent.working_directory,
+                tags,
+            });
+        }
+    }
+    rows
 }

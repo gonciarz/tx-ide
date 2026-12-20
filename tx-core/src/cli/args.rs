@@ -44,12 +44,14 @@ verbs:
   process ls | open NAME --kind KIND [options] [-- COMMAND…] | close NAME
                                                                     list agents and programs, open or close a program
                                                                     (tx process lists commands and options)
-  ls [--parent ID] [--tag T] [--running|--ended] [--json]
+  ls [--all] [--parent ID] [--tag T] [--running|--ended] [--json]
                                                                     id, name, state, working directory per line
                                                                     of the running agents (the default, --running),
-                                                                    or of the ended ones (--ended);
+                                                                    or of the ended ones (--ended); --all also
+                                                                    includes cached agents on enabled remote hosts;
                                                                     --json: one array of {id, name, state,
-                                                                    idle_reason, working_directory, tags}, where
+                                                                    idle_reason, working_directory, tags} (plus
+                                                                    target, host, remote with --all), where
                                                                     idle_reason says why an idle agent is idle
                                                                     (finished, waiting on the operator, or null)
   show TARGET                                                       the record as JSON
@@ -57,7 +59,8 @@ verbs:
   tag TARGET [TAG]...                                               replace the tag list
   send [--via NAME] TARGET [--] TEXT...                             type a message into the session; as the
                                                                     agent this runs in, else as you from the
-                                                                    view this runs in, else as you from NAME
+                                                                    view this runs in, else as you from NAME;
+                                                                    a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session
   stop TARGET                                                       mark the agent ended and kill its tmux session
@@ -206,6 +209,8 @@ pub enum Verb {
         tag: Option<String>,
         /// `--ended`: the ended agents instead of the running ones.
         ended: bool,
+        /// `--all`: also include cached running agents on enabled remote hosts.
+        all: bool,
         json: bool,
     },
     Show {
@@ -795,6 +800,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
     let mut parent = None;
     let mut tag = None;
     let mut ended = false;
+    let mut all = false;
     let mut json = false;
     while let Some(flag) = cursor.next() {
         match flag {
@@ -802,6 +808,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
             "--tag" => tag = Some(cursor.value(flag)?.to_owned()),
             "--running" => ended = false,
             "--ended" => ended = true,
+            "--all" => all = true,
             "--json" => json = true,
             other => return Err(usage(format!("ls: unexpected argument {other:?}"))),
         }
@@ -810,6 +817,7 @@ fn parse_ls(cursor: &mut Cursor<'_>) -> Result<Verb, UsageError> {
         parent,
         tag,
         ended,
+        all,
         json,
     })
 }
@@ -1161,7 +1169,18 @@ mod tests {
                 parent: Some("p".into()),
                 tag: Some("t".into()),
                 ended: true,
+                all: false,
                 json: false
+            }
+        );
+        assert_eq!(
+            parse_str("ls --all --json").unwrap().verb,
+            Verb::Ls {
+                parent: None,
+                tag: None,
+                ended: false,
+                all: true,
+                json: true
             }
         );
         assert!(matches!(

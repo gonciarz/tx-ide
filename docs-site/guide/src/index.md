@@ -29,8 +29,8 @@ one front end; every action an operator, a key binding or an agent takes goes th
   messaging, the plugin host. It never parses arguments and never reads the environment.
 - Two engine adapters, for Claude Code and Codex, which turn a launch request into a command line
   and turn the engine's hook events into agent states.
-- `tx-client`, the tmux layer: views. The composed `tmux.conf` and `tx ui attach` are the `ide`
-  plugin, `plugins/ide`.
+- `tx-client`, the tmux layer: views. The composed `tmux.conf` and `tx ui attach` are the `ui`
+  plugin, `plugins/ui`.
 - A set of plugins for the IDE itself: the home screen, the session picker, the new-agent form,
   the timeline, artifacts and code tours, the assistant, mockups and a tutor.
 - Two binaries: `tx`, the CLI people type, and `txi`, the internal entry point the engines' hooks
@@ -52,7 +52,7 @@ tx ui attach                    # the IDE: lands on the home screen
 ```
 
 Which of the shipped plugins an install takes is a preset: `headless` (what an agent needs
-without the IDE), `ide` or `full`, or one of your own, resolved and recorded by `tx setup` (see
+without the IDE), `ui` or `full`, or one of your own, resolved and recorded by `tx setup` (see
 [Files](files.md)). On a terminal `install` shows a checklist with `full` ticked; `--preset NAME`
 or `--plugins a,b,c` chooses without asking, and `--yes`, or a run without a terminal, takes
 `full`. Only the selected plugins are built and laid out under `<data>/shipped`; `tx` and `txi`

@@ -142,8 +142,8 @@ is refused with that one message, whatever else it contains.
 api: 1                       # required. The plugin API the manifest is written for.
 id: kill                     # required. [a-z0-9-]+, equal to the directory name, not `tx-core`.
 description: Stop the agent or close the view in the active pane, after a y/n prompt.   # required, one line
-tier: core                   # core | ide | extra (default extra): what a preset selects
-requires: [ide]              # plugin ids it is of no use without
+tier: core                   # core | ui | extra (default extra): what a preset selects
+requires: [ui]               # plugin ids it is of no use without
 needs: [fzf]                 # programs it runs, looked up on PATH by `tx harness check`
 settings: { editor: nvim }   # its default settings: the user's plugins.<id>.settings are laid over them
 
@@ -172,7 +172,7 @@ on-event:                    # at most one
   timeout: 5                 # seconds, 1-30, default 5
 
 update:                      # at most one
-  bin: tx-ide
+  bin: tx-ui
   args: [--tx-update]
 
 resources:                   # files it publishes; the name is the path inside the plugin
@@ -187,7 +187,7 @@ plugin's defaults. `tier`, `requires` and `needs` are for the installer and `tx 
 nothing is refused at run time because of them. `tx setup` (see [Files](files.md)) is what uses
 them when the shipped plugins are chosen:
 
-- `tier` is what a preset selects: `headless` takes tier `core`, `ide` takes `core` and `ide`,
+- `tier` is what a preset selects: `headless` takes tier `core`, `ui` takes `core` and `ui`,
   `full` all three, and a preset of your own names its tiers.
 - `requires`: `tx setup --plugins` and a tick in its checklist add the plugins a plugin requires,
   and unticking one unticks what requires it. A preset is exact and adds nothing. `tx harness check`

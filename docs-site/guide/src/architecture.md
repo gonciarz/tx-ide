@@ -41,9 +41,9 @@ tx-core            the library every plugin depends on, and the tx and txi binar
   `tx-home` hosts it. `setup` is not built on the SDK: it is the installer's wizard.
 - **`tx-client`** is the code the key plugins share: the socket-bound tmux helper, the views
   store, the row renderer, the modal editor, the fzf prompt and the colour palette. It is a
-  library only and, of the workspace, depends on `tx-core` alone. The `ide` plugin, which owns
+  library only and, of the workspace, depends on `tx-core` alone. The `ui` plugin, which owns
   `tx ui attach | view` and the updater that writes the IDE's server config on `tx update`, is
-  `plugins/ide`, a plugin like the others.
+  `plugins/ui`, a plugin like the others.
 
 ## The core never reads the environment
 

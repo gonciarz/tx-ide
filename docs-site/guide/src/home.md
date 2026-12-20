@@ -11,8 +11,8 @@ floor's hook, its popups, the pane's next program, the other plugins' verbs it r
 
 ## The attach path
 
-`tx ui attach [VIEW]` belongs to the `ide` plugin, `plugins/ide`. VIEW is a home view's name,
-by default `plugins.ide.settings.default_view` (`home`); the steps below use `home`. It does
+`tx ui attach [VIEW]` belongs to the `ui` plugin, `plugins/ui`. VIEW is a home view's name,
+by default `plugins.ui.settings.default_view` (`home`); the steps below use `home`. It does
 three things:
 
 1. **Ensure the `home` view.** If there is no session named `home`, it creates one: a view of

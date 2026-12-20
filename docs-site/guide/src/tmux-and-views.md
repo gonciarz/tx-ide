@@ -35,10 +35,10 @@ directory, core's roles and harness and every active plugin's resources (`bin/` 
 executable, `conf/`, `roles/`, `harness/` and the nvim runtime plain). Files under those
 directories that no active plugin provides are deleted, so the installed tree always matches the
 enabled plugins and `tx` needs nothing from the source tree at run time. This step is `tx`'s own:
-an install without the `ide` plugin has its roles and harness all the same.
+an install without the `ui` plugin has its roles and harness all the same.
 
-**The `ide` plugin composes the server config.** `ide` (`plugins/ide`) has an updater, which
-`tx update` runs after the publish: as the program `tx-ide --tx-update` where the plugin is
+**The `ui` plugin composes the server config.** `ui` (`plugins/ui`) has an updater, which
+`tx update` runs after the publish: as the program `tx-ui --tx-update` where the plugin is
 installed as a bundle, inside `tx` where it is not. It writes `<data>/tmux.conf` from the key
 fragments it finds under `<data>/keys`. In order, that file:
 
@@ -49,7 +49,7 @@ fragments it finds under `<data>/keys`. In order, that file:
    (see [Keys](#keys));
 2. sources `conf/tmux.conf` and the theme for the prefix, mouse, vi copy mode, status line,
    history, clipboard and indexing;
-3. runs `keys/ide.tmux` (prefix passthrough, splits, navigation, paging and window cycling) and every
+3. runs `keys/ui.tmux` (prefix passthrough, splits, navigation, paging and window cycling) and every
    other `keys/<id>.tmux`, by name; each binds the keys its options hold;
 4. sources your own `<config>/tmux.conf` (`~/.config/tx-ide/tmux.conf`) if it exists
    (`source-file -q`).
@@ -57,7 +57,7 @@ fragments it finds under `<data>/keys`. In order, that file:
 tmux runs each fragment to its end before it reads the next line, so your file comes last and
 wins, on server start and on every `tx update`.
 Each fragment is run through the interpreter its first line names (`#!/usr/bin/env bash` gives
-`run-shell "/usr/bin/env bash <data>/keys/ide.tmux"`), never executed as a file: on macOS the first
+`run-shell "/usr/bin/env bash <data>/keys/ui.tmux"`), never executed as a file: on macOS the first
 direct run of a freshly written executable is assessed by the system one file at a time, so the
 twelve fragments of a first server start after `tx update` cost seconds; through an interpreter
 they cost milliseconds. A fragment without a `#!` first line is run as a file.
@@ -84,19 +84,19 @@ your own `tmux.conf` stops the reload with tmux's own message, file and line; wh
 is applied and recorded. A server set up before `.installed` existed, or before it recorded the
 root-table keys, gets a hint to restart.
 
-**Retiring.** When `ide` itself is disabled, or leaves the shipped plugins, nothing composes the
+**Retiring.** When `ui` itself is disabled, or leaves the shipped plugins, nothing composes the
 config any more, so `tx update` has the plugin take it back: it runs the same program with
 `TX_PLUGIN_RETIRE=1`. If `<data>/keys/.installed` exists, the retire writes core's default
 `tmux.conf` back, unbinds, unsets and unhooks in a running server everything the record lists
 (whichever plugin's fragment declared it), gives the keys tmux's own bindings back, unsets what
 the composed config itself had set
 (`@tx-bin`, `@tx-data`, `@tx-arguments`, every `@tx-key-…` option, and `TX_BIN` in the server's
-environment), loads the new config, removes the record, and prints `ide: tmux.conf reset to the
-core default`. With a server running it adds `ide: restart the server to drop the rest of the
+environment), loads the new config, removes the record, and prints `ui: tmux.conf reset to the
+core default`. With a server running it adds `ui: restart the server to drop the rest of the
 IDE's look`: the theme, the status line, `User0..8` and the `tx-attach-to` table were set without
 being declared, and stay until the server restarts. Without the record the retire does and prints nothing, so the next
 `tx update` is silent. A server that lived through a retire is a plain core server again:
-enabling `ide` and updating composes the config anew and prints `reloaded`, without the hint to
+enabling `ui` and updating composes the config anew and prints `reloaded`, without the hint to
 restart.
 
 ## Views
@@ -133,7 +133,7 @@ this way. Pane-navigation keys (`C-h`/`C-j`/`C-k`/`C-l`) bubble out of nested se
 pane border shows the nested session's name and tags.
 
 `tx ui attach [VIEW]` from a bare terminal attaches to the home view VIEW, creating it when it
-is missing; without a name it takes `plugins.ide.settings.default_view` (`home`). Each terminal
+is missing; without a name it takes `plugins.ui.settings.default_view` (`home`). Each terminal
 on its own home view is a screen of its own: `tx ui attach home` on one, `tx ui attach
 home-right` on another. On macOS, C-h and C-l carry on past a screen's outer edge to the
 terminal window on that side (across iTerm2, Terminal.app, Ghostty, WezTerm, kitty, and mixed
@@ -145,7 +145,7 @@ instead.
 
 ## Showing a session: focus, attach-to, popup
 
-The ide navigation module owns the session commands, the attach-to table and the screen
+The ui navigation module owns the session commands, the attach-to table and the screen
 backends. The attach and detach hooks run `tx _refresh-screen-tags`. At an outer pane edge,
 tmux-nav calls `tx _focus-adjacent-screen`. Older tmux bindings can continue to call
 `_show`, `_attach-into`, `_screen tag` and `_screen hop` during an upgrade.
@@ -162,7 +162,7 @@ prefix+a titles its popup with `Ui::show_popup`.
 - **focus** moves the terminal to the pane already showing the session. When no pane it can
   reach shows it, the session is nest-attached into `pane` if that is a shell of a view built to
   host nested attaches (the home base, the tutor), else the terminal is switched to it.
-- **attach-to** lets the operator pick the pane. The `tx-attach-to` key table (in `keys/ide.tmux`)
+- **attach-to** lets the operator pick the pane. The `tx-attach-to` key table (in `keys/ui.tmux`)
   takes over the terminal's keys with the window's active border turned gold. h/j/k/l, the
   arrows, a pane number or a click select a pane, starting on `pane`. Enter attaches the session
   there (`tx _attach-to-pane`, which never replaces an agent's own pane), and Esc or q cancel.
@@ -213,16 +213,16 @@ replace `l` for last-window only if you install them.
 
 | keys | does | setting |
 |---|---|---|
-| prefix+C-a | send the active prefix to the pane | `ide` · `send_prefix` |
-| prefix+\| | split side by side, opening a pane on the right | `ide` · `split_right` |
-| prefix+- | split top and bottom, opening a pane below | `ide` · `split_below` |
+| prefix+C-a | send the active prefix to the pane | `ui` · `send_prefix` |
+| prefix+\| | split side by side, opening a pane on the right | `ui` · `split_right` |
+| prefix+- | split top and bottom, opening a pane below | `ui` · `split_below` |
 | prefix+m | the home screen in a popup | `home` · `open` |
 | prefix+t | the session picker; Enter attaches here, f focuses, a attaches to, p pops up | `picker` · `open` |
 | prefix+n | new agent: the form, then the agent | `spawn` · `new_agent` |
 | prefix+e | edit the session's name, tags and group | `edit` · `edit` |
 | prefix+X | `tx kill` the agent or view in the pane, after a confirmation | `kill` · `kill` |
 | prefix+f | fork the agent in the pane into a new worktree | `chat` · `fork` |
-| prefix+s | switch views and local tx instances | `ide` · `views` |
+| prefix+s | switch views and local tx instances | `ui` · `views` |
 | prefix+S | refresh labels, then tmux's session tree | `labels` · `sessions` |
 | prefix+a | the artifacts an agent touched; in an artifact's view, back to the agent | `artifacts` · `menu` |
 | prefix+T | the resident timeline in a popup | `timeline` · `open` |
@@ -235,10 +235,10 @@ replace `l` for last-window only if you install them.
 | prefix+Space | the next agent that needs you: its pane, else a popup | `attention` · `next` |
 | prefix+? | a keyboard of the prefix keys: tx's, tmux's and free ones | `keymap` · `open` |
 | prefix+/ | one line to the assistant, with the focus envelope | `assistant` · `ask` |
-| C-h C-j C-k C-l | move between nvim splits and panes, out of nested sessions too; the prefix and then the key sends the key itself | `ide` · `pane_left`, `pane_down`, `pane_up`, `pane_right` |
-| C-u C-d | page an agent's scrollback (elsewhere the key itself) | `ide` · `scroll_up`, `scroll_down` |
-| C-Tab C-S-Tab | next / previous window | `ide` · `window_next`, `window_previous` |
-| M-1 … M-9 | select pane 1-9 | `ide` · `select_pane` (`M-`: modifiers only, the digit is added) |
+| C-h C-j C-k C-l | move between nvim splits and panes, out of nested sessions too; the prefix and then the key sends the key itself | `ui` · `pane_left`, `pane_down`, `pane_up`, `pane_right` |
+| C-u C-d | page an agent's scrollback (elsewhere the key itself) | `ui` · `scroll_up`, `scroll_down` |
+| C-Tab C-S-Tab | next / previous window | `ui` · `window_next`, `window_previous` |
+| M-1 … M-9 | select pane 1-9 | `ui` · `select_pane` (`M-`: modifiers only, the digit is added) |
 
 Several of these replace what tmux binds there by default (`/` describe a key, `f` find window,
 `m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys).
@@ -257,7 +257,7 @@ In `~/.config/tx-ide/config.yaml` (`tx config --path`), write only what you chan
 plugins:
   picker: { settings: { keys: { open: p } } }    # the picker moves to prefix+p
   spawn:  { settings: { keys: { new_agent: null } } }   # prefix+n is tmux's next-window again
-  ide:
+  ui:
     settings:
       keys:
         pane_right: null          # C-l clears the screen in your shell again

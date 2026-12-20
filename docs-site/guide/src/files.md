@@ -58,7 +58,8 @@ It writes there only when you run one of these:
 - `tx layout save <name>` writes `layouts/<name>.yaml`;
 - `tx tune apply` writes a changed agent definition to `harness/agents/<name>.md`;
 - `tx update`, once, on an install older than the update step: step 1 moves `definitions/` to
-  `harness/`, and step 4 moves `roles/` to `harness/roles/`;
+  `harness/`, step 4 moves `roles/` to `harness/roles/`, and step 5 renames `plugins.ide` to
+  `plugins.ui` in `config.yaml`;
 - `install --link-dotfiles` links `tmux.conf` to the repository's own.
 
 `config.yaml` (the defaults for `tx create` in its `agent:` block, the build output `tx gc` may
@@ -127,7 +128,7 @@ shipped/.stamp              the tx and the build they were laid out from
 roles/ harness/             core's roles, and its agent definitions, skills and MCP servers
 bin/ keys/ conf/ nvim/      helper scripts, key fragments, the theme, the nvim runtime
                             (these six: the published resources, written by `tx update`)
-tmux.conf                   the server's config, composed by the `ide` updater on `tx update`
+tmux.conf                   the server's config, composed by the `ui` updater on `tx update`
 update-version              the last update step run, written by `tx update`
 ```
 
@@ -145,12 +146,12 @@ only reads it. The `install` script runs both for you, `tx setup` to choose and 
 **Presets and the selection.** `tx setup --bundles DIR [--preset NAME | --plugins a,b,c |
 --upgrade] [--list]` chooses among the bundles of `DIR` that read (one that does not is named and
 left out) and is the only writer of `.selection`. A preset is a set of tiers and ids. Three
-ship: `headless` (the plugins of tier `core`), `ide` (`core` and `ide`) and `full` (all three
+ship: `headless` (the plugins of tier `core`), `ui` (`core` and `ui`) and `full` (all three
 tiers). Yours are `<config>/presets/<name>.yaml`, and one with a shipped name replaces it:
 
 ```yaml
 description: The IDE without the timeline and the graph
-tiers: [core, ide]
+tiers: [core, ui]
 plugins: [tour]          # added
 exclude: [timeline, graph]
 ```
@@ -170,7 +171,7 @@ found)` for each program of its `needs` that is not on `PATH`) and a last row of
 `~/.config/nvim`, `~/.tmux.conf` and the IDE keys (`<config>/tmux.conf`) to the checkout, unticked. It starts with `full` ticked.
 `j`/`k` or the arrows move, `g` and `G` jump to the first and last row, space toggles a row
 (ticking a plugin ticks what it requires, unticking one unticks what requires it), `1`, `2` and
-`3` tick exactly `headless`, `ide` and `full`, Enter accepts, and `q` or Escape leaves without
+`3` tick exactly `headless`, `ui` and `full`, Enter accepts, and `q` or Escape leaves without
 writing anything (exit 1). The header names the preset the ticks equal, or `custom`. With no
 plugin ticked Enter does not accept (the header says `nothing is selected`; the dotfiles row is
 no plugin). Without a terminal the selection is `full`. A run never records an empty selection:
@@ -208,8 +209,8 @@ pays for it during the update instead of on the first key; a shipped program ans
 "linked"}`: the shipped plugins link the same core as `tx`, so they must come from its build.
 
 **The published resources.** On every run `tx update` writes the six directories `bin`, `keys`,
-`conf`, `nvim`, `roles` and `harness` itself, so an install without the `ide` plugin has its
-roles and harness too. The `ide` updater then generates `conf/theme.tmux` and `conf/theme.lua`
+`conf`, `nvim`, `roles` and `harness` itself, so an install without the `ui` plugin has its
+roles and harness too. The `ui` updater then generates `conf/theme.tmux` and `conf/theme.lua`
 from `config.yaml`'s `theme:` section (and your own themes under `<config>/themes/<name>.yaml`),
 and tmux's `client-dark-theme` / `client-light-theme` hooks regenerate them through
 `tx _theme-apply` when the terminal's background changes (see
@@ -217,7 +218,7 @@ and tmux's `client-dark-theme` / `client-light-theme` hooks regenerate them thro
 active plugin's resources in plugin order (a plugin's `agents/…` lands under `roles/`). A later
 source replaces an earlier one of the same name, so a plugin of your own can replace a shipped
 role. `bin/` and `keys/` files are executable. A file in those directories that no source
-accounts for is removed (only `keys/.installed`, the `ide` updater's record, stays), so keep
+accounts for is removed (only `keys/.installed`, the `ui` updater's record, stays), so keep
 nothing of your own there; a symbolic link is removed itself and never followed, and when one of
 the six directories is itself a symbolic link `tx update` refuses, publishes nothing and runs no
 updater. It refuses the same way while `config.yaml` holds settings a plugin cannot take (an

@@ -5,10 +5,15 @@
 //! `tx _remote-sync`; UI plugins (`picker`, `home`, `graph`, `attention`, `kill`) read those
 //! cached snapshots locally in sub-millisecond time and dispatch actions back through `tx remote`.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -20,11 +25,21 @@ use crate::views;
 pub const REMOTE_VERB: &str = "remote";
 pub const REMOTE_SYNC_VERB: &str = "_remote-sync";
 pub const REMOTE_ARTIFACT_FETCH_VERB: &str = "_remote-artifact-fetch";
+pub const REMOTE_ARTIFACT_WATCH_VERB: &str = "_remote-artifact-watch";
 pub const REMOTE_ARTIFACT_BOUND_PREFIX: &str = "remote-artifact:";
 const REMOTES_CACHE_DIR: &str = "remotes";
 const REFRESH_STAMP_FILE: &str = ".refresh";
+const ARTIFACTS_STATE_FILE: &str = "artifacts-state.json";
+const ARTIFACTS_REFRESH_STAMP_FILE: &str = ".artifacts-refresh";
+const ARTIFACTS_SYNC_LOCK_FILE: &str = ".artifacts-sync.lock";
+const WATCH_LOCK_FILE: &str = ".watch.lock";
+const WATCH_PID_FILE: &str = ".watch.pid";
+const WATCH_CONNECTED_FILE: &str = ".watch.connected";
 const REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const ARTIFACTS_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const ARTIFACTS_MENU_CACHE_TTL: Duration = Duration::from_secs(10);
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Tracks the last background `tx _remote-sync` child spawned by this process so long-lived
 /// resident views (`tx-home`, `tx-graph`, `tx-timeline`) always reap finished children instead of
@@ -138,6 +153,32 @@ impl FetchedRemoteArtifact {
     }
 }
 
+/// Persistent sync state for one remote host's read-only artifact mirror
+/// (`<cache>/remotes/<host>/artifacts-state.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoteArtifactsMirrorState {
+    pub synced_at: f64,
+    /// Known remote agent ID -> name mapping (live + ended) for author chips.
+    #[serde(default)]
+    pub agent_names: BTreeMap<String, String>,
+    /// True once all live agents on this host have been synced into the mirror.
+    #[serde(default)]
+    pub full_synced: bool,
+    /// Individual agent names whose artifacts have been synced into the mirror.
+    #[serde(default)]
+    pub synced_agents: BTreeSet<String>,
+}
+
+/// Summary of what the local mirror currently holds for one artifact, streamed to remote sync
+/// scripts so only changed records, missing revisions, and changed working copies transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirroredArtifactManifestEntry {
+    pub id: String,
+    pub record_stamp: String,
+    pub current_stamp: String,
+    pub held_revisions: Vec<u64>,
+}
+
 /// Whether `artifact_id` is a safe remote artifact id fragment (`[A-Za-z0-9_-]{1,128}`).
 pub fn is_valid_artifact_id(artifact_id: &str) -> bool {
     !artifact_id.is_empty()
@@ -145,6 +186,29 @@ pub fn is_valid_artifact_id(artifact_id: &str) -> bool {
         && artifact_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Whether `filename` is a safe single path component inside a mirrored artifact directory.
+pub fn is_safe_mirror_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && filename != "."
+        && filename != ".."
+        && !filename.starts_with('.')
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains('\0')
+}
+
+/// The file extension of `filename` (`plan.md` -> `.md`, `README` -> ``).
+pub fn extension_of(filename: &str) -> &str {
+    let base = filename
+        .rsplit('/')
+        .find(|part| !part.is_empty() && *part != ".")
+        .unwrap_or("");
+    match base.rfind('.') {
+        Some(index) if !base[..index].trim_start_matches('.').is_empty() => &base[index..],
+        _ => "",
+    }
 }
 
 /// `@tx-view-bound` value for a local view showing `<artifact_id>` from `<host>`.
@@ -224,9 +288,55 @@ pub fn host_timeline_cache_path(directory: &Path, host: &str) -> PathBuf {
     directory.join(format!("{host}-timeline.json"))
 }
 
-/// Directory holding cached artifact files fetched from `host` (`<cache>/remotes/<host>/artifacts`).
+/// Per-host cache directory (`<cache>/remotes/<host>`).
+pub fn host_directory(core: &TxCore, host: &str) -> PathBuf {
+    cache_directory(core).join(host)
+}
+
+/// Directory holding mirrored artifact records and files fetched from `host`
+/// (`<cache>/remotes/<host>/artifacts`).
 pub fn remote_artifacts_cache_directory(core: &TxCore, host: &str) -> PathBuf {
-    cache_directory(core).join(host).join("artifacts")
+    host_directory(core, host).join("artifacts")
+}
+
+/// Path to the per-host artifact mirror state file (`<cache>/remotes/<host>/artifacts-state.json`).
+pub fn remote_artifacts_state_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(ARTIFACTS_STATE_FILE)
+}
+
+/// Path to one mirrored artifact record (`<cache>/remotes/<host>/artifacts/<id>.json`).
+pub fn remote_artifact_record_path(core: &TxCore, host: &str, artifact_id: &str) -> PathBuf {
+    remote_artifacts_cache_directory(core, host).join(format!("{artifact_id}.json"))
+}
+
+/// Directory holding one mirrored artifact's files (`<cache>/remotes/<host>/artifacts/<id>`).
+pub fn remote_artifact_directory(core: &TxCore, host: &str, artifact_id: &str) -> PathBuf {
+    remote_artifacts_cache_directory(core, host).join(artifact_id)
+}
+
+/// Directory holding immutable mirrored revisions (`<cache>/remotes/<host>/artifacts/<id>/revs`).
+pub fn remote_artifact_revs_directory(core: &TxCore, host: &str, artifact_id: &str) -> PathBuf {
+    remote_artifact_directory(core, host, artifact_id).join("revs")
+}
+
+/// Advisory lock file for the per-host artifact watcher (`<cache>/remotes/<host>/.watch.lock`).
+pub fn watch_lock_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(WATCH_LOCK_FILE)
+}
+
+/// PID file for the per-host artifact watcher (`<cache>/remotes/<host>/.watch.pid`).
+pub fn watch_pid_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(WATCH_PID_FILE)
+}
+
+/// Marker file present while the per-host artifact watcher has completed initial catch-up.
+pub fn watch_connected_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(WATCH_CONNECTED_FILE)
+}
+
+/// Advisory lock file coalescing concurrent one-shot artifact syncs per host.
+pub fn artifacts_sync_lock_path(core: &TxCore, host: &str) -> PathBuf {
+    host_directory(core, host).join(ARTIFACTS_SYNC_LOCK_FILE)
 }
 
 /// Short-lived cache file for `tx remote artifacts <host>:<agent> --json` so opening the popup
@@ -303,11 +413,539 @@ pub fn write_host_timeline_cache(
     std::fs::rename(&temporary, &destination)
 }
 
-/// Removes `<directory>/<host>.json` and `<directory>/<host>-timeline.json` when a host is
-/// disabled or removed.
+/// Removes `<directory>/<host>.json`, `<directory>/<host>-timeline.json`, and the per-host
+/// artifact mirror directory `<directory>/<host>/` when a host is disabled or removed.
 pub fn remove_host_cache(directory: &Path, host: &str) {
     let _ = std::fs::remove_file(host_cache_path(directory, host));
     let _ = std::fs::remove_file(host_timeline_cache_path(directory, host));
+    let _ = std::fs::remove_dir_all(directory.join(host));
+}
+
+fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = destination.with_file_name(format!(
+        ".{file_name}.{}.{sequence}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&temporary, bytes)?;
+    if let Err(error) = std::fs::rename(&temporary, destination) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Reads `<cache>/remotes/<host>.json` if present and valid.
+pub fn read_host_cache(core: &TxCore, host: &str) -> Option<HostCache> {
+    let path = host_cache_path(&cache_directory(core), host);
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Upserts one live remote agent into `<cache>/remotes/<host>.json` atomically.
+pub fn upsert_host_cache_agent(
+    core: &TxCore,
+    host_name: &str,
+    ssh: &str,
+    remote_tag: &str,
+    agent: Agent,
+) -> io::Result<()> {
+    let directory = cache_directory(core);
+    let mut cache = read_host_cache(core, host_name).unwrap_or_else(|| HostCache {
+        host: host_name.to_owned(),
+        ssh: ssh.to_owned(),
+        fetched_at: tx_core::events::now(),
+        agents: Vec::new(),
+    });
+    cache.fetched_at = tx_core::events::now();
+    let entry = CachedRemoteAgent {
+        host: host_name.to_owned(),
+        target: format!("{host_name}:{}", agent.name),
+        remote_tag: remote_tag.to_owned(),
+        agent,
+    };
+    if let Some(existing) = cache
+        .agents
+        .iter_mut()
+        .find(|candidate| candidate.agent.id == entry.agent.id)
+    {
+        *existing = entry;
+    } else {
+        cache.agents.push(entry);
+    }
+    write_host_cache(&directory, &cache)
+}
+
+/// Reads `<cache>/remotes/<host>/artifacts-state.json` if present and valid.
+pub fn read_artifacts_mirror_state(core: &TxCore, host: &str) -> Option<RemoteArtifactsMirrorState> {
+    let path = remote_artifacts_state_path(core, host);
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Atomically writes `<cache>/remotes/<host>/artifacts-state.json`.
+pub fn write_artifacts_mirror_state(
+    core: &TxCore,
+    host: &str,
+    state: &RemoteArtifactsMirrorState,
+) -> io::Result<()> {
+    let encoded = serde_json::to_vec_pretty(state)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    atomic_write_bytes(&remote_artifacts_state_path(core, host), &encoded)
+}
+
+/// Extracts a [`RemoteArtifactSummary`] from a raw artifact record JSON value.
+pub fn parse_artifact_summary(
+    value: &serde_json::Value,
+    names: &BTreeMap<String, String>,
+) -> Option<RemoteArtifactSummary> {
+    let id = value.get("id")?.as_str()?.to_owned();
+    let filename = value.get("filename")?.as_str()?.to_owned();
+    let title = value
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let kind = value
+        .get("kind")
+        .and_then(|kind| kind.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("document")
+        .to_owned();
+    let archived = value
+        .get("archived")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let history = value.get("history")?.as_array()?;
+    let updated_at = history
+        .last()
+        .and_then(|touch| touch.get("at"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let mut authors = Vec::new();
+    for touch in history {
+        let Some(session_id) = touch.get("session_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let label = if session_id == "user" {
+            "user".to_owned()
+        } else {
+            names
+                .get(session_id)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| session_id.chars().take(8).collect())
+        };
+        if !authors.contains(&label) {
+            authors.push(label);
+        }
+    }
+    Some(RemoteArtifactSummary {
+        id,
+        kind,
+        title,
+        filename,
+        updated_at,
+        archived,
+        authors,
+    })
+}
+
+fn revision_number_from_filename(filename: &str) -> Option<u64> {
+    if filename.starts_with('.') {
+        return None;
+    }
+    let digits_end = filename
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits_end == 0 {
+        return None;
+    }
+    filename[..digits_end].parse().ok()
+}
+
+/// Scans `<cache>/remotes/<host>/artifacts/` and returns the local mirror manifest of every
+/// mirrored artifact (record stamp, current stamp, and held revision numbers).
+pub fn scan_mirrored_artifacts_manifest(
+    core: &TxCore,
+    host: &str,
+) -> Vec<MirroredArtifactManifestEntry> {
+    let root = remote_artifacts_cache_directory(core, host);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut ids = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(".json") {
+            if is_valid_artifact_id(stem) {
+                ids.insert(stem.to_owned());
+            }
+        } else if entry.path().is_dir() && is_valid_artifact_id(&name) {
+            ids.insert(name.into_owned());
+        }
+    }
+    let mut manifest = Vec::with_capacity(ids.len());
+    for id in ids {
+        let directory = root.join(&id);
+        let record_path = root.join(format!("{id}.json"));
+        let record_stamp = if record_path.is_file() {
+            std::fs::read_to_string(directory.join(".record-stamp"))
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let has_current = std::fs::read_dir(&directory)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with("current")
+                    && item.path().is_file()
+            });
+        let current_stamp = if has_current {
+            std::fs::read_to_string(directory.join(".stamp"))
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut held_revisions = Vec::new();
+        if let Ok(revs) = std::fs::read_dir(directory.join("revs")) {
+            for rev_entry in revs.flatten() {
+                if !rev_entry.path().is_file() {
+                    continue;
+                }
+                let file_name = rev_entry.file_name();
+                if let Some(rev) = revision_number_from_filename(&file_name.to_string_lossy()) {
+                    held_revisions.push(rev);
+                }
+            }
+        }
+        held_revisions.sort_unstable();
+        held_revisions.dedup();
+        manifest.push(MirroredArtifactManifestEntry {
+            id,
+            record_stamp,
+            current_stamp,
+            held_revisions,
+        });
+    }
+    manifest
+}
+
+/// Writes one immutable revision into `<cache>/remotes/<host>/artifacts/<id>/revs/<filename>`
+/// unless a revision file with that number already exists.
+pub fn write_mirrored_revision(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+    revision: u64,
+    filename: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if !is_valid_artifact_id(artifact_id) || !is_safe_mirror_filename(filename) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mirrored artifact revision path",
+        ));
+    }
+    let revs_directory = remote_artifact_revs_directory(core, host, artifact_id);
+    if let Ok(entries) = std::fs::read_dir(&revs_directory) {
+        for entry in entries.flatten() {
+            if entry.path().is_file()
+                && revision_number_from_filename(&entry.file_name().to_string_lossy())
+                    == Some(revision)
+            {
+                return Ok(());
+            }
+        }
+    }
+    atomic_write_bytes(&revs_directory.join(filename), bytes)
+}
+
+/// Atomically writes `<cache>/remotes/<host>/artifacts/<id>/<filename>` (working copy) and its
+/// `.stamp` file.
+pub fn write_mirrored_current(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+    filename: &str,
+    stamp: &str,
+    bytes: &[u8],
+) -> io::Result<PathBuf> {
+    if !is_valid_artifact_id(artifact_id)
+        || !is_safe_mirror_filename(filename)
+        || !filename.starts_with("current")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mirrored artifact current path",
+        ));
+    }
+    let directory = remote_artifact_directory(core, host, artifact_id);
+    let destination = directory.join(filename);
+    atomic_write_bytes(&destination, bytes)?;
+    atomic_write_bytes(&directory.join(".stamp"), stamp.as_bytes())?;
+    Ok(destination)
+}
+
+/// Copies an already-mirrored uncompressed revision `revs/<revision><ext>` into `current<ext>`
+/// atomically and updates `.stamp`.
+pub fn copy_mirrored_revision_to_current(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+    revision: u64,
+    current_filename: &str,
+    stamp: &str,
+) -> io::Result<PathBuf> {
+    if !is_valid_artifact_id(artifact_id)
+        || !is_safe_mirror_filename(current_filename)
+        || !current_filename.starts_with("current")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid mirrored artifact current path",
+        ));
+    }
+    let revs_directory = remote_artifact_revs_directory(core, host, artifact_id);
+    let source = std::fs::read_dir(&revs_directory)?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_file()
+                && path.file_name().is_some_and(|name| {
+                    let text = name.to_string_lossy();
+                    !text.ends_with(".gz") && revision_number_from_filename(&text) == Some(revision)
+                })
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("mirrored revision {revision} not found for {artifact_id}"),
+            )
+        })?;
+    let bytes = std::fs::read(&source)?;
+    write_mirrored_current(core, host, artifact_id, current_filename, stamp, &bytes)
+}
+
+/// Atomically writes `.meta.json`, `.record-stamp`, and `<id>.json` (last!) for one mirrored
+/// artifact. Returns the refreshed [`FetchedRemoteArtifact`] when `current<ext>` exists on disk.
+pub fn write_mirrored_record(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+    record_stamp: &str,
+    raw_json: &[u8],
+) -> io::Result<Option<FetchedRemoteArtifact>> {
+    if !is_valid_artifact_id(artifact_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid remote artifact id {artifact_id:?}"),
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(raw_json)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let directory = remote_artifact_directory(core, host, artifact_id);
+    let fetched = fetched_from_record_value(host, artifact_id, &directory, &parsed);
+    if let Some(meta) = &fetched {
+        let encoded_meta = serde_json::to_vec(meta)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        atomic_write_bytes(&directory.join(".meta.json"), &encoded_meta)?;
+    }
+    atomic_write_bytes(&directory.join(".record-stamp"), record_stamp.as_bytes())?;
+    atomic_write_bytes(&remote_artifact_record_path(core, host, artifact_id), raw_json)?;
+    Ok(fetched)
+}
+
+/// Removes a purged artifact from the local mirror (`<id>.json` and `<id>/`).
+pub fn remove_mirrored_artifact(core: &TxCore, host: &str, artifact_id: &str) {
+    if !is_valid_artifact_id(artifact_id) {
+        return;
+    }
+    let _ = std::fs::remove_file(remote_artifact_record_path(core, host, artifact_id));
+    let _ = std::fs::remove_dir_all(remote_artifact_directory(core, host, artifact_id));
+}
+
+fn fetched_from_record_value(
+    host: &str,
+    artifact_id: &str,
+    directory: &Path,
+    record: &serde_json::Value,
+) -> Option<FetchedRemoteArtifact> {
+    let id = record
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(artifact_id)
+        .to_owned();
+    let filename = record
+        .get("filename")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("artifact")
+        .to_owned();
+    let title = record
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let kind = record
+        .get("kind")
+        .and_then(|kind| kind.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("document")
+        .to_owned();
+    let extension = extension_of(&filename);
+    let expected = directory.join(format!("current{extension}"));
+    let local_path = if expected.is_file() {
+        expected
+    } else {
+        std::fs::read_dir(directory)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("current"))
+            })?
+    };
+    Some(FetchedRemoteArtifact {
+        host: host.to_owned(),
+        id,
+        kind,
+        title,
+        filename,
+        local_path,
+        changed: false,
+    })
+}
+
+/// Reads one mirrored remote artifact purely from local disk (zero SSH).
+pub fn read_mirrored_artifact(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+) -> Option<FetchedRemoteArtifact> {
+    validate_remote_name(host).ok()?;
+    if !is_valid_artifact_id(artifact_id) {
+        return None;
+    }
+    let directory = remote_artifact_directory(core, host, artifact_id);
+    let meta_path = directory.join(".meta.json");
+    if let Ok(bytes) = std::fs::read(&meta_path)
+        && let Ok(mut meta) = serde_json::from_slice::<FetchedRemoteArtifact>(&bytes)
+        && meta.local_path.is_file()
+    {
+        meta.changed = false;
+        return Some(meta);
+    }
+    let record_path = remote_artifact_record_path(core, host, artifact_id);
+    let record_bytes = std::fs::read(&record_path).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&record_bytes).ok()?;
+    fetched_from_record_value(host, artifact_id, &directory, &record)
+}
+
+/// Reads a remote agent's artifacts listing and host peers purely from the local mirror (zero SSH).
+/// Returns `None` only when the mirror is cold for `(host, agent)`.
+pub fn read_mirrored_agent_artifacts(
+    core: &TxCore,
+    host: &str,
+    agent_token: &str,
+) -> Option<RemoteAgentArtifacts> {
+    let remote_host = core.config().remotes.get(host)?;
+    if !remote_host.enabled {
+        return None;
+    }
+    let remote_tag = remote_host.effective_tag(host);
+    if let Some(host_cache) = read_host_cache(core, host)
+        && let Some(state) = read_artifacts_mirror_state(core, host)
+    {
+        let live_agents: Vec<Agent> = host_cache
+            .agents
+            .iter()
+            .map(|entry| entry.agent.clone())
+            .collect();
+        if let Some(target_agent) = live_agents
+            .iter()
+            .find(|candidate| {
+                candidate.name == agent_token || candidate.id.as_str() == agent_token
+            })
+            .cloned()
+            && (state.full_synced || state.synced_agents.contains(&target_agent.name))
+        {
+            let mut names = state.agent_names;
+            for live in &live_agents {
+                names.insert(live.id.to_string(), live.name.clone());
+            }
+            let mut artifacts = Vec::new();
+            let root = remote_artifacts_cache_directory(core, host);
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                        continue;
+                    };
+                    if name.starts_with('.') || !name.ends_with(".json") {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                        continue;
+                    };
+                    let touched = value
+                        .get("history")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|history| {
+                            history.iter().any(|touch| {
+                                touch
+                                    .get("session_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some(target_agent.id.as_str())
+                            })
+                        });
+                    if !touched {
+                        continue;
+                    }
+                    if let Some(summary) = parse_artifact_summary(&value, &names)
+                        && !summary.archived
+                    {
+                        artifacts.push(summary);
+                    }
+                }
+            }
+            artifacts.sort_by(|left, right| right.updated_at.total_cmp(&left.updated_at));
+            return Some(RemoteAgentArtifacts {
+                host: host.to_owned(),
+                remote_tag,
+                agent: target_agent,
+                artifacts,
+                live_agents,
+            });
+        }
+    }
+    let fallback_path = remote_agent_artifacts_cache_path(core, host, agent_token);
+    let bytes = std::fs::read(&fallback_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Whether the `remote` plugin is active and at least one remote host is enabled in `config.yaml`.
@@ -420,6 +1058,175 @@ pub fn resolve_target(core: &TxCore, token: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// Whether the singleton per-host artifact watcher (`tx _remote-artifact-watch <host>`) currently
+/// holds its advisory lock. Pure local check (< 0.1ms).
+pub fn is_artifact_watcher_running(core: &TxCore, host: &str) -> bool {
+    let lock_path = watch_lock_path(core, host);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    try_lock_nonblocking(&file) == LockProbe::HeldByOther
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockProbe {
+    Acquired,
+    HeldByOther,
+    Error,
+}
+
+fn try_lock_nonblocking(file: &File) -> LockProbe {
+    // SAFETY: `flock` on a valid open file descriptor with LOCK_EX | LOCK_NB.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result == 0 {
+        // SAFETY: immediately release our probe lock on the same fd.
+        unsafe {
+            let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        LockProbe::Acquired
+    } else {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            LockProbe::HeldByOther
+        } else {
+            LockProbe::Error
+        }
+    }
+}
+
+/// Ensures the per-host real-time artifact watcher (`tx _remote-artifact-watch <host>`) is
+/// running in the background. No-op (< 0.1ms) when already running, disabled, or unavailable.
+pub fn ensure_artifact_watcher(core: &TxCore, host: &str) {
+    if !available(core) || core.verb(REMOTE_ARTIFACT_WATCH_VERB).is_none() {
+        return;
+    }
+    let Some(remote_host) = core.config().remotes.get(host) else {
+        return;
+    };
+    if !remote_host.enabled || is_artifact_watcher_running(core, host) {
+        return;
+    }
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .arg(REMOTE_ARTIFACT_WATCH_VERB)
+        .arg(host)
+        .env_remove("TX_SESSION_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches the watcher from any tmux popup session.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let _ = command.spawn();
+}
+
+/// Stops the per-host artifact watcher if it is currently running.
+pub fn stop_artifact_watcher(core: &TxCore, host: &str) {
+    if !is_artifact_watcher_running(core, host) {
+        let _ = std::fs::remove_file(watch_pid_path(core, host));
+        let _ = std::fs::remove_file(watch_connected_path(core, host));
+        return;
+    }
+    let pid_path = watch_pid_path(core, host);
+    if let Ok(text) = std::fs::read_to_string(&pid_path)
+        && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+        && pid > 0
+    {
+        // SAFETY: sends SIGTERM only while the watcher lock proves the watcher is alive.
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
+/// Ensures the real-time watcher is running and triggers a throttled non-blocking background
+/// incremental artifact sync (`tx _remote-sync --host <host> [--agent <agent>] --artifacts-only`)
+/// to catch up any un-snapshotted edits or cold state without blocking the caller.
+pub fn trigger_artifacts_refresh(core: &TxCore, host: &str, agent: Option<&str>) {
+    if !available(core) {
+        return;
+    }
+    let Some(remote_host) = core.config().remotes.get(host) else {
+        return;
+    };
+    if !remote_host.enabled {
+        return;
+    }
+    ensure_artifact_watcher(core, host);
+    if core.verb(REMOTE_SYNC_VERB).is_none() {
+        return;
+    }
+    let directory = host_directory(core, host);
+    let stamp = directory.join(ARTIFACTS_REFRESH_STAMP_FILE);
+    if let Ok(metadata) = std::fs::metadata(&stamp)
+        && let Ok(modified) = metadata.modified()
+        && SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|elapsed| elapsed < ARTIFACTS_REFRESH_MIN_INTERVAL)
+    {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = std::fs::write(&stamp, b"");
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args([REMOTE_SYNC_VERB, "--host", host, "--artifacts-only"]);
+    if let Some(agent) = agent {
+        command.args(["--agent", agent]);
+    }
+    command
+        .env_remove("TX_SESSION_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches the background sync from popup SIGHUP.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let _ = command.spawn();
+}
+
+/// Synchronously warms the mirror for `<host>:<agent>` via `tx _remote-sync --artifacts-only`
+/// (cold-cache fallback), returning the mirrored [`RemoteAgentArtifacts`] or falling back to
+/// [`list_agent_artifacts`].
+pub fn sync_agent_artifacts(
+    core: &TxCore,
+    target: &str,
+) -> Result<RemoteAgentArtifacts, String> {
+    let (host, agent) = parse_target(target)?;
+    if core.verb(REMOTE_SYNC_VERB).is_some() {
+        let output = Command::new(tx_core::sdk::tx_bin())
+            .args(core.config().cli_arguments())
+            .args([
+                REMOTE_SYNC_VERB,
+                "--host",
+                host,
+                "--agent",
+                agent,
+                "--artifacts-only",
+            ])
+            .env_remove("TX_SESSION_ID")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("tx {REMOTE_SYNC_VERB}: {error}"))?;
+        if output.status.success()
+            && let Some(mirrored) = read_mirrored_agent_artifacts(core, host, agent)
+        {
+            return Ok(mirrored);
+        }
+    }
+    list_agent_artifacts(core, target)
 }
 
 /// Fetches the remote agent's artifacts and live host peers via `tx remote artifacts <target> --json`.
@@ -648,5 +1455,137 @@ mod tests {
             parse_remote_artifact_bound("remote-artifact:vps-wiktor:../etc/passwd"),
             None
         );
+    }
+
+    fn test_core(temporary: &tempfile::TempDir, host: &str) -> TxCore {
+        let directories = tx_core::Directories {
+            config: temporary.path().join("config"),
+            data: temporary.path().join("data"),
+            state: temporary.path().join("state"),
+            cache: temporary.path().join("cache"),
+            run: temporary.path().join("run"),
+        };
+        let mut config = tx_core::CoreConfig::new(directories);
+        config
+            .remotes
+            .insert(host.to_owned(), tx_core::RemoteHost::new("example.host"));
+        TxCore::open(config).unwrap()
+    }
+
+    #[test]
+    fn mirror_round_trip_handles_revisions_manifest_warm_empty_and_archiving() {
+        let temporary = tempfile::tempdir().unwrap();
+        let core = test_core(&temporary, "vps");
+        let agent = sample_agent("agent-1", "worker", &["dev"]);
+        let peer = sample_agent("agent-2", "boss", &[]);
+
+        // Cold mirror returns None.
+        assert!(read_mirrored_agent_artifacts(&core, "vps", "worker").is_none());
+
+        // Populate host cache + warm mirror state with zero artifacts yet.
+        let host_cache = HostCache {
+            host: "vps".to_owned(),
+            ssh: "example.host".to_owned(),
+            fetched_at: 100.0,
+            agents: vec![
+                CachedRemoteAgent {
+                    host: "vps".to_owned(),
+                    target: "vps:worker".to_owned(),
+                    remote_tag: "remote:vps".to_owned(),
+                    agent: agent.clone(),
+                },
+                CachedRemoteAgent {
+                    host: "vps".to_owned(),
+                    target: "vps:boss".to_owned(),
+                    remote_tag: "remote:vps".to_owned(),
+                    agent: peer,
+                },
+            ],
+        };
+        write_host_cache(&cache_directory(&core), &host_cache).unwrap();
+        let mut state = RemoteArtifactsMirrorState {
+            synced_at: 100.0,
+            agent_names: BTreeMap::from([("agent-old".to_owned(), "planner".to_owned())]),
+            full_synced: true,
+            synced_agents: BTreeSet::new(),
+        };
+        write_artifacts_mirror_state(&core, "vps", &state).unwrap();
+
+        // Warm mirror with 0 artifacts returns Some with empty list (not cold miss!).
+        let warm_empty = read_mirrored_agent_artifacts(&core, "vps", "worker").unwrap();
+        assert!(warm_empty.artifacts.is_empty());
+        assert_eq!(warm_empty.live_agents.len(), 2);
+
+        // Mirror rev 0 (immutable), copy to current, write record last.
+        write_mirrored_revision(&core, "vps", "art-1", 0, "0.md", b"# Rev 0\n").unwrap();
+        // Attempting to overwrite immutable rev 0 is a no-op.
+        write_mirrored_revision(&core, "vps", "art-1", 0, "0.md", b"# Corrupted\n").unwrap();
+        assert_eq!(
+            std::fs::read(remote_artifact_revs_directory(&core, "vps", "art-1").join("0.md"))
+                .unwrap(),
+            b"# Rev 0\n"
+        );
+        copy_mirrored_revision_to_current(&core, "vps", "art-1", 0, "current.md", "111:8").unwrap();
+        let record_v0 = serde_json::json!({
+            "artifact_schema_version": 2,
+            "id": "art-1",
+            "title": "Sync Plan",
+            "filename": "plan.md",
+            "created_at": 10.0,
+            "group": null,
+            "kind": { "kind": "document", "file": "plan.md" },
+            "archived": false,
+            "history": [
+                { "session_id": "agent-old", "at": 10.0, "rev": 0, "changes": null },
+                { "session_id": "agent-1", "at": 20.0, "rev": 1, "changes": "revise" }
+            ]
+        });
+        write_mirrored_record(
+            &core,
+            "vps",
+            "art-1",
+            "222:300",
+            &serde_json::to_vec(&record_v0).unwrap(),
+        )
+        .unwrap();
+
+        // Add compressed rev 1 as well and check manifest scan.
+        write_mirrored_revision(&core, "vps", "art-1", 1, "1.md.gz", b"gzbytes").unwrap();
+        let manifest = scan_mirrored_artifacts_manifest(&core, "vps");
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].id, "art-1");
+        assert_eq!(manifest[0].record_stamp, "222:300");
+        assert_eq!(manifest[0].current_stamp, "111:8");
+        assert_eq!(manifest[0].held_revisions, vec![0, 1]);
+
+        // Instant local mirror reads work with author name resolution.
+        let fetched = read_mirrored_artifact(&core, "vps", "art-1").unwrap();
+        assert_eq!(fetched.title.as_deref(), Some("Sync Plan"));
+        assert_eq!(std::fs::read(&fetched.local_path).unwrap(), b"# Rev 0\n");
+
+        let listing = read_mirrored_agent_artifacts(&core, "vps", "worker").unwrap();
+        assert_eq!(listing.artifacts.len(), 1);
+        assert_eq!(listing.artifacts[0].id, "art-1");
+        assert_eq!(listing.artifacts[0].authors, vec!["planner", "worker"]);
+
+        // Archiving updates record and hides artifact from listing.
+        let mut archived = record_v0;
+        archived["archived"] = serde_json::json!(true);
+        write_mirrored_record(
+            &core,
+            "vps",
+            "art-1",
+            "333:301",
+            &serde_json::to_vec(&archived).unwrap(),
+        )
+        .unwrap();
+        let after_archive = read_mirrored_agent_artifacts(&core, "vps", "worker").unwrap();
+        assert!(after_archive.artifacts.is_empty());
+
+        // Removing host cache cleans up the entire per-host mirror directory.
+        state.synced_agents.insert("worker".to_owned());
+        write_artifacts_mirror_state(&core, "vps", &state).unwrap();
+        remove_host_cache(&cache_directory(&core), "vps");
+        assert!(!host_directory(&core, "vps").exists());
     }
 }

@@ -6,16 +6,15 @@
 //! restores the `input-box` window with focus on the composer pane, and clears the banner.
 
 use crate::launch::{
-    BOX_WINDOW_OPTION, COMPOSER_PANE_OPTION, DIRECT_BANNER_OPTION, RAW_WINDOW_OPTION,
-    clear_direct_status_on_server,
+    BOX_WINDOW_OPTION, COMPOSER_PANE_OPTION, clear_direct_status_on_server, raw_window_for,
 };
 use crate::tmux_cmd::TmuxServer;
 
 const PULL_WINDOW_SECONDS: f64 = 4.0;
 
-pub fn run(outer_socket: &str, session_id: &str) -> i32 {
+pub fn run(outer_socket: &str, session_id: &str, toggle_key: &str) -> i32 {
     let server = TmuxServer::by_path(outer_socket);
-    let Some(raw_window) = session_option(&server, session_id, RAW_WINDOW_OPTION) else {
+    let Some(raw_window) = raw_window_for(&server, session_id) else {
         return 0;
     };
     let Some(box_window) = session_option(&server, session_id, BOX_WINDOW_OPTION) else {
@@ -38,8 +37,7 @@ pub fn run(outer_socket: &str, session_id: &str) -> i32 {
                 libc::kill(pid, libc::SIGUSR2);
             }
         }
-        let banner = session_option(&server, session_id, DIRECT_BANNER_OPTION)
-            .unwrap_or_else(|| " #[fg=colour214,bold]DIRECT#[default] C-] back ".to_owned());
+        let banner = format!(" #[fg=colour214,bold]DIRECT#[default] {toggle_key} back ");
         let _ = server.status(&[
             "set-option",
             "-w",

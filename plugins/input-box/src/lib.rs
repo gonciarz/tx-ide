@@ -111,7 +111,7 @@ impl Plugin for InputBoxPlugin {
         registry.verb(Arc::new(HookVerb(Arc::clone(&shared))));
         registry.verb(Arc::new(EditorVerb(Arc::clone(&shared))));
         registry.verb(Arc::new(ViewerVerb(Arc::clone(&shared))));
-        registry.verb(Arc::new(ToggleVerb));
+        registry.verb(Arc::new(ToggleVerb(shared)));
         Ok(())
     }
 }
@@ -355,7 +355,7 @@ impl Verb for ViewerVerb {
     }
 }
 
-struct ToggleVerb;
+struct ToggleVerb(Arc<Settings>);
 
 impl Verb for ToggleVerb {
     fn name(&self) -> &'static str {
@@ -371,6 +371,6 @@ impl Verb for ToggleVerb {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
             return Ok(2);
         };
-        Ok(toggle::run(outer_socket, session_id))
+        Ok(toggle::run(outer_socket, session_id, &self.0.toggle_key))
     }
 }

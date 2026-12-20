@@ -13,12 +13,21 @@ use crate::{Position, Settings};
 
 pub const INPUT_BOX_WINDOW_OPTION: &str = "@tx-input-box";
 pub const BOX_WINDOW_OPTION: &str = "@tx-input-box-win";
-pub const RAW_WINDOW_OPTION: &str = "@tx-input-box-raw";
 pub const COMPOSER_PANE_OPTION: &str = "@tx-input-box-composer";
-pub const VIEWER_PANE_OPTION: &str = "@tx-input-box-viewer";
-pub const DIRECT_BANNER_OPTION: &str = "@tx-input-box-banner";
 
 const BOX_WINDOW_NAME: &str = "input-box";
+
+/// Derives the agent's raw window ID from `@tx-agent-pane` on `session_id`.
+pub fn raw_window_for(server: &TmuxServer, session_id: &str) -> Option<String> {
+    let agent_pane = server
+        .output(&["show-options", "-vqt", session_id, AGENT_PANE_OPTION])
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())?;
+    server
+        .output(&["display-message", "-p", "-t", &agent_pane, "#{window_id}"])
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
 
 /// Returns `(session_id, raw_window_id, raw_pane_id, is_inline)` for a running agent.
 pub fn agent_pane_and_inline(ui: &Ui, agent: &Agent) -> Option<(String, String, String, bool)> {
@@ -191,16 +200,9 @@ pub fn open_view(
         .trim()
         .to_owned();
 
-    let direct_banner = format!(
-        " #[fg=colour214,bold]DIRECT#[default] {} back ",
-        settings.toggle_key
-    );
     for (option, value) in [
         (BOX_WINDOW_OPTION, box_window.as_str()),
-        (RAW_WINDOW_OPTION, raw_window.as_str()),
         (COMPOSER_PANE_OPTION, composer_pane.as_str()),
-        (VIEWER_PANE_OPTION, view_pane.as_str()),
-        (DIRECT_BANNER_OPTION, direct_banner.as_str()),
     ] {
         server.run(&["set-option", "-t", &session_id, option, value])?;
     }
@@ -226,7 +228,9 @@ pub fn close_view(ui: &Ui, session_name: &str) -> Result<(), String> {
         return Ok(());
     };
     let box_window = ui.session_option(session_name, BOX_WINDOW_OPTION);
-    let raw_window = ui.session_option(session_name, RAW_WINDOW_OPTION);
+    let raw_window = ui
+        .session_option(session_name, AGENT_PANE_OPTION)
+        .and_then(|pane| ui.display_message("#{window_id}", Some(&pane)));
 
     let _ = ui.quiet(&["set-hook", "-u", "-t", &session_id, "window-unlinked"]);
     if let Some(raw_window) = raw_window.as_deref() {
@@ -243,10 +247,7 @@ pub fn close_view(ui: &Ui, session_name: &str) -> Result<(), String> {
     clear_direct_status(ui, &session_id);
     for option in [
         BOX_WINDOW_OPTION,
-        RAW_WINDOW_OPTION,
         COMPOSER_PANE_OPTION,
-        VIEWER_PANE_OPTION,
-        DIRECT_BANNER_OPTION,
         "@tx_status",
         "@tx_engine_stale",
         "@tx_pull_until",

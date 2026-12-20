@@ -228,8 +228,11 @@ lands on the home screen and warms `tx-assistant` in the background.
 ## Keys
 
 The default prefix is `Ctrl+a`. Press it twice to send it to the program or nested tmux session.
-Press it once and then plain `a` for artifacts. The stock `%` and `"` splits remain available.
-See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move or drop a key or add your own.
+Press it once and then plain `a` for artifacts. The stock `%` and `"` splits remain available;
+`prefix+M-1..M-7` (`select-layout`), `prefix+C-o` (`rotate-window`) and `prefix+$`
+(`rename-session`) are unbound by default so stray prefixes cannot wreck layouts or desync tx
+records. See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move, drop or
+re-bind keys.
 
 | keys | does |
 |---|---|

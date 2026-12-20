@@ -434,7 +434,19 @@ fn update_fragment_loads() {
         assert!(bound("prefix", key).contains("split-window"));
     }
     assert!(bound("prefix", "l").contains("last-window"));
-    assert!(bound("prefix", "M-1").contains("select-layout"));
+    for key in ["M-1", "M-2", "M-3", "M-4", "M-5", "M-6", "M-7", "C-o", "$"] {
+        assert!(
+            bound("prefix", key).is_empty(),
+            "{key}: {:?}",
+            bound("prefix", key)
+        );
+    }
+    assert!(bound("prefix", "E").contains("select-layout -E"));
+    assert!(bound("prefix", "M-o").contains("rotate-window -D"));
+    assert!(bound("prefix", "{").contains("swap-pane -U"));
+    assert!(bound("prefix", "}").contains("swap-pane -D"));
+    assert!(bound("prefix", "!").contains("break-pane"));
+    assert!(bound("prefix", "C-z").contains("suspend-client"));
     assert_eq!(
         cli.tmux_out(&["show-option", "-gv", "@tx-key-picker-open"]),
         "t"
@@ -1492,7 +1504,12 @@ fn the_users_tmux_conf_is_sourced_last_and_wins() {
 
     std::fs::write(
         config.join("tmux.conf"),
-        "set -g prefix C-s\nbind t display-message mine\nbind | display-message custom-split\n",
+        "set -g prefix C-s\n\
+         bind t display-message mine\n\
+         bind | display-message custom-split\n\
+         bind -T prefix M-1 select-layout even-horizontal\n\
+         bind -T prefix C-o rotate-window\n\
+         bind -T prefix '$' rename-session custom\n",
     )
     .unwrap();
     assert!(
@@ -1508,6 +1525,15 @@ fn the_users_tmux_conf_is_sourced_last_and_wins() {
             && cli
                 .tmux_out(&["list-keys", "-T", "prefix", "|"])
                 .contains("custom-split")
+            && cli
+                .tmux_out(&["list-keys", "-T", "prefix", "M-1"])
+                .contains("select-layout even-horizontal")
+            && cli
+                .tmux_out(&["list-keys", "-T", "prefix", "C-o"])
+                .contains("rotate-window")
+            && cli
+                .tmux_out(&["list-keys", "-T", "prefix", "$"])
+                .contains("rename-session custom")
     };
     assert!(cli.wait_for(5, mine), "the user's file lost on start");
     assert!(update().contains("reloaded"));

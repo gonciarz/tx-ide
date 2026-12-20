@@ -1446,13 +1446,10 @@ mod tests {
         assert_eq!(artifacts[1].location, "—");
         assert_eq!(artifacts[1].chips, ["worker"]);
         assert_eq!(out.sections[1].1[0].name, "boss");
-        assert_eq!(out.sections[1].1[0].location, "at-remote--vps-wiktor--boss");
+        assert_eq!(out.sections[1].1[0].location, "at-boss@vps-wiktor");
         assert_eq!(out.sections[1].1[0].chips, ["remote:vps-wiktor", "core"]);
         assert_eq!(out.sections[2].1[0].name, "helper");
-        assert_eq!(
-            out.sections[2].1[0].location,
-            "at-remote--vps-wiktor--helper"
-        );
+        assert_eq!(out.sections[2].1[0].location, "at-helper@vps-wiktor");
         let kinds: Vec<(&str, &str)> = out
             .targets
             .iter()

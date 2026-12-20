@@ -1,12 +1,17 @@
-//! Opens and closes the in-session `input-box` window inside an agent's own tmux session.
+//! Opens and closes the in-session `input-box` window inside an agent's own tmux session
+//! (local agent or remote proxy `<agent>@<host>`).
 //!
 //! No wrapper session and no private tmux server are created: Window 1 holds the untouched agent
 //! pane (`@tx-agent-pane`), and Window 2 (`input-box`) holds `_input-box-viewer` and
 //! `_input-box-editor` talking directly to Window 1 on tx's own tmux server.
 
+use std::path::PathBuf;
+
+use tx_client::remote::{cached_agents, proxy_session_name, split_target};
 use tx_client::tmux::Ui;
+use tx_client::views::{REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION};
 use tx_core::tmux::AGENT_PANE_OPTION;
-use tx_core::{Agent, TxCore};
+use tx_core::{Agent, ListFilter, TxCore};
 
 use crate::tmux_cmd::{TmuxServer, shell_quote};
 use crate::{Position, Settings};
@@ -16,6 +21,78 @@ pub const BOX_WINDOW_OPTION: &str = "@tx-input-box-win";
 pub const COMPOSER_PANE_OPTION: &str = "@tx-input-box-composer";
 
 const BOX_WINDOW_NAME: &str = "input-box";
+
+/// Resolved target session (local agent or remote proxy `<agent>@<host>`) that can host an
+/// in-session `input-box` window.
+pub struct BoxTarget {
+    pub session_name: String,
+    pub agent_id: String,
+    pub engine: String,
+    pub working_directory: PathBuf,
+}
+
+impl BoxTarget {
+    pub fn from_agent(agent: &Agent) -> Self {
+        Self {
+            session_name: agent.name.clone(),
+            agent_id: agent.id.as_str().to_owned(),
+            engine: agent.engine.as_str().to_owned(),
+            working_directory: agent.working_directory.clone(),
+        }
+    }
+}
+
+/// Resolves a live remote proxy tmux session (`@tx-remote-host` + `@tx-remote-agent`) into a
+/// [`BoxTarget`], enriching engine and id from the local remote cache when available.
+fn remote_target_for_session(core: &TxCore, ui: &Ui, session_name: &str) -> Option<BoxTarget> {
+    let host = ui.session_option(session_name, REMOTE_HOST_OPTION)?;
+    let remote_agent = ui.session_option(session_name, REMOTE_AGENT_OPTION)?;
+    let cached = cached_agents(core)
+        .into_iter()
+        .find(|entry| entry.host == host && entry.agent.name == remote_agent);
+    let (agent_id, engine) = match cached {
+        Some(entry) => {
+            let display = entry.to_display_agent();
+            (
+                display.id.as_str().to_owned(),
+                display.engine.as_str().to_owned(),
+            )
+        }
+        None => (format!("{host}--{remote_agent}"), "claude".to_owned()),
+    };
+    Some(BoxTarget {
+        session_name: session_name.to_owned(),
+        agent_id,
+        engine,
+        working_directory: core.config().directories.data.clone(),
+    })
+}
+
+/// Resolves a live tmux `session_name` into a [`BoxTarget`] (local running agent or remote proxy).
+pub fn resolve_session(core: &TxCore, ui: &Ui, session_name: &str) -> Option<BoxTarget> {
+    if let Ok(running) = core.list_agents_full(&ListFilter::new().running())
+        && let Some(agent) = running.into_iter().find(|agent| agent.name == session_name)
+    {
+        return Some(BoxTarget::from_agent(&agent));
+    }
+    remote_target_for_session(core, ui, session_name)
+}
+
+/// Resolves a user token (local agent name/id, `<host>:<agent>`, or live `<agent>@<host>` proxy
+/// session name) into a [`BoxTarget`].
+pub fn resolve_token(core: &TxCore, ui: &Ui, token: &str) -> Result<BoxTarget, String> {
+    if let Ok(id) = core.resolve(token)
+        && let Ok(agent) = core.get_agent(&id)
+    {
+        return Ok(BoxTarget::from_agent(&agent));
+    }
+    let session_name = match split_target(token) {
+        Some((host, agent)) => proxy_session_name(host, agent),
+        None => token.to_owned(),
+    };
+    remote_target_for_session(core, ui, &session_name)
+        .ok_or_else(|| format!("agent or remote proxy '{token}' not found"))
+}
 
 /// Derives the agent's raw window ID from `@tx-agent-pane` on `session_id`.
 pub fn raw_window_for(server: &TmuxServer, session_id: &str) -> Option<String> {
@@ -29,11 +106,15 @@ pub fn raw_window_for(server: &TmuxServer, session_id: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Returns `(session_id, raw_window_id, raw_pane_id, is_inline)` for a running agent.
-pub fn agent_pane_and_inline(ui: &Ui, agent: &Agent) -> Option<(String, String, String, bool)> {
-    let session_id = ui.live_targets().get(&agent.name)?.clone();
+/// Returns `(session_id, raw_window_id, raw_pane_id, is_inline)` for a running agent or remote
+/// proxy session.
+pub fn agent_pane_and_inline(
+    ui: &Ui,
+    session_name: &str,
+) -> Option<(String, String, String, bool)> {
+    let session_id = ui.live_targets().get(session_name)?.clone();
     let pane_id = ui
-        .session_option(&agent.name, AGENT_PANE_OPTION)
+        .session_option(session_name, AGENT_PANE_OPTION)
         .or_else(|| ui.display_message("#{pane_id}", Some(&format!("{session_id}:"))))?;
     let info = ui.display_message("#{window_id}\t#{alternate_on}", Some(&pane_id))?;
     let (window_id, alternate) = info.split_once('\t')?;
@@ -52,41 +133,42 @@ pub fn open_box_window(ui: &Ui, session_name: &str) -> Option<String> {
     (exists.0 && exists.1.trim() == window_id).then_some(window_id)
 }
 
-/// Opens (or focuses) the `input-box` window inside `agent`'s own tmux session.
+/// Opens (or focuses) the `input-box` window inside `target`'s own tmux session.
 pub fn open_view(
     core: &TxCore,
     ui: &Ui,
     settings: &Settings,
-    agent: &Agent,
+    target: &BoxTarget,
 ) -> Result<String, String> {
     let outer_socket = core.config().socket_path().to_string_lossy().into_owned();
-    let (session_id, raw_window, raw_pane, is_inline) = agent_pane_and_inline(ui, agent)
-        .ok_or_else(|| format!("agent '{}' is not running in tmux", agent.name))?;
+    let (session_id, raw_window, raw_pane, is_inline) =
+        agent_pane_and_inline(ui, &target.session_name)
+            .ok_or_else(|| format!("session '{}' is not running in tmux", target.session_name))?;
     let server = TmuxServer::by_path(&outer_socket);
 
-    if let Some(existing_box_window) = open_box_window(ui, &agent.name) {
+    if let Some(existing_box_window) = open_box_window(ui, &target.session_name) {
         focus_box_window(
             &server,
             &session_id,
             &raw_window,
             &existing_box_window,
             ui,
-            &agent.name,
+            &target.session_name,
         );
-        return Ok(agent.name.clone());
+        return Ok(target.session_name.clone());
     }
 
     if !is_inline {
         return Err(format!(
-            "agent '{}' is running in full-screen mode (alternate screen); enable inline mode first",
-            agent.name
+            "session '{}' is running in full-screen mode (alternate screen); enable inline mode first",
+            target.session_name
         ));
     }
 
     let self_command = build_self_command(core)?;
 
-    // Ensure `@tx-agent-pane` is pinned before creating Window 2 (covers agents created before
-    // this build).
+    // Ensure `@tx-agent-pane` is pinned before creating Window 2 (covers remote proxies and agents
+    // created before this build).
     server.run(&[
         "set-option",
         "-t",
@@ -134,10 +216,10 @@ pub fn open_view(
         shell_quote(&session_id),
         shell_quote(&raw_window),
         shell_quote(&raw_pane),
-        shell_quote(agent.id.as_str()),
-        shell_quote(agent.engine.as_str()),
+        shell_quote(&target.agent_id),
+        shell_quote(&target.engine),
     );
-    let working_directory = agent.working_directory.to_string_lossy().into_owned();
+    let working_directory = target.working_directory.to_string_lossy().into_owned();
     let created = server
         .output(&[
             "new-window",
@@ -152,7 +234,7 @@ pub fn open_view(
             "#{window_id}\t#{pane_id}",
             &viewer_command,
         ])
-        .ok_or_else(|| format!("create input-box window in '{}'", agent.name))?;
+        .ok_or_else(|| format!("create input-box window in '{}'", target.session_name))?;
     let (box_window, view_pane) = created
         .trim()
         .split_once('\t')
@@ -174,9 +256,9 @@ pub fn open_view(
         shell_quote(&outer_socket),
         shell_quote(&session_id),
         shell_quote(&raw_pane),
-        shell_quote(agent.engine.as_str()),
+        shell_quote(&target.engine),
         shell_quote(&view_pane),
-        shell_quote(agent.id.as_str()),
+        shell_quote(&target.agent_id),
     );
     let mut split_arguments = vec!["split-window", "-v"];
     if settings.position == Position::Top {
@@ -196,7 +278,7 @@ pub fn open_view(
     ]);
     let composer_pane = server
         .output(&split_arguments)
-        .ok_or_else(|| format!("split input-box composer pane in '{}'", agent.name))?
+        .ok_or_else(|| format!("split input-box composer pane in '{}'", target.session_name))?
         .trim()
         .to_owned();
 
@@ -214,12 +296,12 @@ pub fn open_view(
     {
         let _ = server.status(&["kill-window", "-t", &box_window]);
         return Err(format!(
-            "agent '{}' exited while opening input-box",
-            agent.name
+            "session '{}' exited while opening input-box",
+            target.session_name
         ));
     }
 
-    Ok(agent.name.clone())
+    Ok(target.session_name.clone())
 }
 
 /// Closes the `input-box` window inside `session_name`, leaving the agent running in Window 1.

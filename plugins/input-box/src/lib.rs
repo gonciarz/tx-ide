@@ -17,11 +17,12 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tx_client::remote::{proxy_session_name, split_target};
 use tx_client::tmux::Ui;
-use tx_core::{ListFilter, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 use crate::editor::EditorConfig;
-use crate::launch::{close_view, open_box_window, open_view};
+use crate::launch::{close_view, open_box_window, open_view, resolve_token};
 use crate::viewer::ViewerConfig;
 
 pub const PLUGIN_ID: &str = "input-box";
@@ -165,9 +166,18 @@ impl Verb for CliVerb {
                     let _ = writeln!(io.stderr, "tx input-box open: specify an agent name");
                     return Ok(2);
                 };
-                let id = core.resolve(&token)?;
-                let agent = core.get_agent(&id)?;
-                if let Err(error) = open_view(core, &ui, &self.0, &agent) {
+                let target = match resolve_token(core, &ui, &token) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        if let Some(client_name) = client.as_deref() {
+                            ui.display_status(client_name, &format!("input-box: {error}"));
+                        } else {
+                            let _ = writeln!(io.stderr, "tx input-box open: {error}");
+                        }
+                        return Ok(1);
+                    }
+                };
+                if let Err(error) = open_view(core, &ui, &self.0, &target) {
                     if let Some(client_name) = client.as_deref() {
                         ui.display_status(client_name, &format!("input-box: {error}"));
                     } else {
@@ -175,18 +185,26 @@ impl Verb for CliVerb {
                     }
                     return Ok(1);
                 }
-                if let Some(client_name) = client.as_deref().filter(|name| !name.is_empty()) {
+                let hosted_in_pane = pane
+                    .as_deref()
+                    .and_then(|pane_id| ui.inner_for_pane(pane_id))
+                    .is_some_and(|inner| inner == target.session_name);
+                if hosted_in_pane {
+                    // Already visible in the pane that invoked `input-box open` (e.g. a `home` tile).
+                } else if let Some(client_name) =
+                    client.as_deref().filter(|name| !name.is_empty())
+                {
                     let current = ui.display_message("#{client_session}", Some(client_name));
-                    if current.as_deref() != Some(agent.name.as_str()) {
-                        let target = format!("={}", agent.name);
-                        let _ = ui.run(&["switch-client", "-c", client_name, "-t", &target]);
+                    if current.as_deref() != Some(target.session_name.as_str()) {
+                        let session_target = format!("={}", target.session_name);
+                        let _ = ui.run(&["switch-client", "-c", client_name, "-t", &session_target]);
                     }
                 } else if ui.inside() {
-                    if ui.current_session_name().as_deref() != Some(agent.name.as_str()) {
-                        let _ = ui.switch_client(&agent.name);
+                    if ui.current_session_name().as_deref() != Some(target.session_name.as_str()) {
+                        let _ = ui.switch_client(&target.session_name);
                     }
                 } else {
-                    let _ = writeln!(io.stdout, "{}", agent.name);
+                    let _ = writeln!(io.stdout, "{}", target.session_name);
                 }
                 Ok(0)
             }
@@ -198,7 +216,10 @@ impl Verb for CliVerb {
                     .ok_or_else(|| VerbError::Failed("specify an agent name".into()))?;
                 let target = match core.resolve(&token).and_then(|id| core.get_agent(&id)) {
                     Ok(agent) => agent.name,
-                    Err(_) => token,
+                    Err(_) => match split_target(&token) {
+                        Some((host, agent)) => proxy_session_name(host, agent),
+                        None => token,
+                    },
                 };
                 close_view(&ui, &target).map_err(VerbError::Failed)?;
                 Ok(0)
@@ -215,10 +236,11 @@ impl Verb for CliVerb {
                     self.0.background_tasks,
                     self.0.sticky_message,
                 );
-                let running = core.list_agents_full(&ListFilter::new().running())?;
-                for agent in running {
-                    if let Some(box_window) = open_box_window(&ui, &agent.name) {
-                        let _ = writeln!(io.stdout, "open: {} ({box_window})", agent.name);
+                let mut sessions: Vec<String> = ui.live_targets().into_keys().collect();
+                sessions.sort();
+                for session_name in sessions {
+                    if let Some(box_window) = open_box_window(&ui, &session_name) {
+                        let _ = writeln!(io.stdout, "open: {session_name} ({box_window})");
                     }
                 }
                 Ok(0)

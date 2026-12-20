@@ -7,7 +7,7 @@ needs: [ssh, tmux]
 
 verbs:
   - name: remote
-    usage: "remote [ls|enable|disable|toggle|agents|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
+    usage: "remote [ls|enable|disable|toggle|agents|artifacts|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
     bin: tx-remote
     args: [remote]
   - name: _remote-proxy
@@ -18,6 +18,10 @@ verbs:
     usage: "_remote-sync [--host <host>]   refresh local cache of remote agents (internal)"
     bin: tx-remote
     args: [_remote-sync]
+  - name: _remote-artifact-fetch
+    usage: "_remote-artifact-fetch <host> <artifact_id> [--if-changed]   fetch a remote artifact into local cache (internal)"
+    bin: tx-remote
+    args: [_remote-artifact-fetch]
 
 resources:
   - harness/roles/COMMON.d/remote.md

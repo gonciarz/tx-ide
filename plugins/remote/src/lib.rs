@@ -26,6 +26,7 @@ impl Plugin for RemotePlugin {
         registry.verb(Arc::new(verbs::RemoteVerb));
         registry.verb(Arc::new(verbs::RemoteProxyVerb));
         registry.verb(Arc::new(verbs::RemoteSyncVerb));
+        registry.verb(Arc::new(verbs::RemoteArtifactFetchVerb));
         Ok(())
     }
 }

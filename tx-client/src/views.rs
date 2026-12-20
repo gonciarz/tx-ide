@@ -21,6 +21,8 @@ pub const REMOTE_AGENT_OPTION: &str = "@tx-remote-agent";
 pub const REMOTE_STATE_OPTION: &str = "@tx-remote-state";
 /// Display tag (e.g. `remote:studio`) on a remote proxy session.
 pub const REMOTE_TAG_OPTION: &str = "@tx-remote-tag";
+/// Controlling remote agent (`<host>:<agent>`) on a local view displaying a remote artifact.
+pub const REMOTE_ARTIFACT_OWNER_OPTION: &str = "@tx-remote-artifact-owner";
 
 /// The home screen and tutor offer a pane that the picker can replace.
 /// Saved layouts keep their programs when a user selects another process.

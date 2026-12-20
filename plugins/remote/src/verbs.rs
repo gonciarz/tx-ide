@@ -1,9 +1,12 @@
 //! `tx remote` and `tx _remote-proxy` CLI verbs.
 
+use std::path::Path;
+
 use serde_json::json;
 use tx_client::remote::{
-    CachedRemoteAgent, HostCache, cache_directory, remove_host_cache, write_host_cache,
-    write_host_timeline_cache,
+    CachedRemoteAgent, FetchedRemoteArtifact, HostCache, REMOTE_ARTIFACT_FETCH_VERB,
+    cache_directory, is_valid_artifact_id, remote_artifacts_cache_directory, remove_host_cache,
+    write_host_cache, write_host_timeline_cache, write_remote_agent_artifacts_cache,
 };
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -23,6 +26,7 @@ subcommands:
   ls                                             list configured remote hosts and status
   enable <host> | disable <host> | toggle <host> switch a remote host on or off in config.yaml
   agents [<host>] [--ended] [--json]             list agents on enabled remote host(s)
+  artifacts <host>:<agent> [--json]              list artifacts touched by a remote agent
   open <host>:<agent> [--show focus|attach-to|popup] [--detach]
                                                  open or focus local tmux proxy for a remote agent
   attach <host>:<agent>                          open and attach terminal to a remote agent
@@ -41,7 +45,7 @@ impl Verb for RemoteVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "remote [ls|enable|disable|toggle|agents|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
+        "remote [ls|enable|disable|toggle|agents|artifacts|open|attach|create|send|interrupt|stop|disconnect]   manage and open remote agents"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -54,6 +58,7 @@ impl Verb for RemoteVerb {
             "disable" => set_host_enabled(core, io, rest, Some(false)),
             "toggle" => set_host_enabled(core, io, rest, None),
             "agents" => list_remote_agents(core, io, rest),
+            "artifacts" => list_remote_artifacts(core, io, rest),
             "open" => open_remote_agent(core, io, rest, false),
             "attach" => open_remote_agent(core, io, rest, true),
             "create" => create_remote_agent(core, io, rest),
@@ -158,6 +163,168 @@ impl Verb for RemoteSyncVerb {
             }
         }
         Ok(if had_error { 1 } else { 0 })
+    }
+}
+
+pub struct RemoteArtifactFetchVerb;
+
+impl Verb for RemoteArtifactFetchVerb {
+    fn name(&self) -> &'static str {
+        REMOTE_ARTIFACT_FETCH_VERB
+    }
+
+    fn usage(&self) -> &'static str {
+        "_remote-artifact-fetch <host> <artifact_id> [--if-changed]   fetch a remote artifact into local cache (internal)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        let mut host_name: Option<&str> = None;
+        let mut artifact_id: Option<&str> = None;
+        let mut if_changed = false;
+        for argument in argv {
+            match argument.as_str() {
+                "--if-changed" => if_changed = true,
+                flag if flag.starts_with('-') => {
+                    let _ = writeln!(io.stderr, "tx {REMOTE_ARTIFACT_FETCH_VERB}: unknown flag {flag:?}");
+                    return Ok(2);
+                }
+                value => {
+                    if host_name.is_none() {
+                        host_name = Some(value);
+                    } else if artifact_id.is_none() {
+                        artifact_id = Some(value);
+                    } else {
+                        let _ = writeln!(
+                            io.stderr,
+                            "usage: tx {REMOTE_ARTIFACT_FETCH_VERB} <host> <artifact_id> [--if-changed]"
+                        );
+                        return Ok(2);
+                    }
+                }
+            }
+        }
+        let (Some(host_name), Some(artifact_id)) = (host_name, artifact_id) else {
+            let _ = writeln!(
+                io.stderr,
+                "usage: tx {REMOTE_ARTIFACT_FETCH_VERB} <host> <artifact_id> [--if-changed]"
+            );
+            return Ok(2);
+        };
+        if !is_valid_artifact_id(artifact_id) {
+            return Err(VerbError::Failed(format!(
+                "invalid remote artifact id {artifact_id:?}"
+            )));
+        }
+        let host = resolve_enabled_host(core, host_name)?;
+        let artifact_directory = remote_artifacts_cache_directory(core, host_name).join(artifact_id);
+        let stamp_path = artifact_directory.join(".stamp");
+        let meta_path = artifact_directory.join(".meta.json");
+
+        let cached_meta = if if_changed {
+            read_cached_meta(&meta_path)
+                .filter(|meta| meta.local_path.is_file())
+        } else {
+            None
+        };
+        let held_stamp = if cached_meta.is_some() {
+            std::fs::read_to_string(&stamp_path)
+                .ok()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        } else {
+            None
+        };
+
+        let transfer = ssh::fetch_artifact(host_name, &host, artifact_id, held_stamp.as_deref())
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+        let fetched = match transfer {
+            ssh::RemoteArtifactTransfer::Unchanged { .. } => {
+                let mut meta = cached_meta.ok_or_else(|| {
+                    VerbError::Failed("remote reported unchanged without local cache".to_owned())
+                })?;
+                meta.changed = false;
+                meta
+            }
+            ssh::RemoteArtifactTransfer::Changed {
+                stamp,
+                record,
+                content,
+            } => {
+                let id = record
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(artifact_id)
+                    .to_owned();
+                let filename = record
+                    .get("filename")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("artifact")
+                    .to_owned();
+                let title = record
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let kind = record
+                    .get("kind")
+                    .and_then(|kind| kind.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("document")
+                    .to_owned();
+                let extension = extension_of(&filename);
+                let local_path = artifact_directory.join(format!("current{extension}"));
+                atomic_write(&local_path, &content)
+                    .map_err(|error| VerbError::Failed(format!("write cache: {error}")))?;
+                let fetched = FetchedRemoteArtifact {
+                    host: host_name.to_owned(),
+                    id,
+                    kind,
+                    title,
+                    filename,
+                    local_path,
+                    changed: true,
+                };
+                let encoded_meta = serde_json::to_vec(&fetched)
+                    .map_err(|error| VerbError::Failed(error.to_string()))?;
+                atomic_write(&meta_path, &encoded_meta)
+                    .map_err(|error| VerbError::Failed(format!("write meta: {error}")))?;
+                atomic_write(&stamp_path, stamp.as_bytes())
+                    .map_err(|error| VerbError::Failed(format!("write stamp: {error}")))?;
+                fetched
+            }
+        };
+        let encoded = serde_json::to_string(&fetched)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+        let _ = writeln!(io.stdout, "{encoded}");
+        Ok(0)
+    }
+}
+
+fn read_cached_meta(path: &Path) -> Option<FetchedRemoteArtifact> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn atomic_write(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = destination
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let temporary = destination.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, destination)
+}
+
+fn extension_of(filename: &str) -> &str {
+    let base = filename
+        .rsplit('/')
+        .find(|part| !part.is_empty() && *part != ".")
+        .unwrap_or("");
+    match base.rfind('.') {
+        Some(index) if !base[..index].trim_start_matches('.').is_empty() => &base[index..],
+        _ => "",
     }
 }
 
@@ -318,6 +485,64 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
         let _ = writeln!(io.stdout, "{serialized}");
     }
     Ok(if had_error { 1 } else { 0 })
+}
+
+fn list_remote_artifacts(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    argv: &[String],
+) -> Result<i32, VerbError> {
+    let mut target_token: Option<&str> = None;
+    let mut as_json = false;
+    for argument in argv {
+        match argument.as_str() {
+            "--json" => as_json = true,
+            value if value.starts_with('-') => {
+                let _ = writeln!(io.stderr, "tx remote artifacts: unknown flag {value:?}");
+                return Ok(2);
+            }
+            value => {
+                if target_token.replace(value).is_some() {
+                    let _ = writeln!(
+                        io.stderr,
+                        "usage: tx remote artifacts <host>:<agent> [--json]"
+                    );
+                    return Ok(2);
+                }
+            }
+        }
+    }
+    let Some(target_token) = target_token else {
+        let _ = writeln!(
+            io.stderr,
+            "usage: tx remote artifacts <host>:<agent> [--json]"
+        );
+        return Ok(2);
+    };
+    let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
+    let host = resolve_enabled_host(core, host_name)?;
+    let payload = ssh::list_agent_artifacts(host_name, &host, agent)
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
+    let _ = write_remote_agent_artifacts_cache(core, host_name, agent, &payload);
+    if as_json {
+        let serialized = serde_json::to_string_pretty(&payload)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+        let _ = writeln!(io.stdout, "{serialized}");
+    } else if payload.artifacts.is_empty() {
+        let _ = writeln!(io.stdout, "no artifacts of {agent} on {host_name}");
+    } else {
+        for artifact in &payload.artifacts {
+            let short_id: String = artifact.id.chars().take(8).collect();
+            let _ = writeln!(
+                io.stdout,
+                "{short_id}\t{}\t{}\t{}",
+                artifact.kind,
+                artifact.display_name(),
+                artifact.authors.join(",")
+            );
+        }
+    }
+    Ok(0)
 }
 
 fn open_remote_agent(

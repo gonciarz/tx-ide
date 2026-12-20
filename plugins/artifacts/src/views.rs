@@ -7,9 +7,16 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use tx_client::remote::{
+    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, remote_artifact_bound,
+};
 use tx_client::tmux::Ui;
-use tx_client::views::{self, View, ViewKind, ViewRequest, sanitize};
-use tx_core::{Agent, AgentId, VerbError};
+use tx_client::views::{
+    self, REMOTE_ARTIFACT_OWNER_OPTION, View, ViewKind, ViewRequest, sanitize,
+};
+use tx_core::{Agent, AgentId, TxCore, VerbError};
+
+const REMOTE_REFRESH_INTERVAL_MS: u64 = 5_000;
 
 use crate::artifact::{Artifact, USER_ACTOR};
 use crate::kinds::view_suffix;
@@ -155,5 +162,128 @@ pub fn open(
             .map_err(failed)?;
     }
     artifacts.opened(&artifact.id, &actor).map_err(failed)?;
+    Ok(view)
+}
+
+/// The local view name for a remote artifact: `<host>--<title>` (plus `-diff` / `-tour`), with
+/// the id's first 8 chars appended on collision.
+pub fn remote_view_name(ui: &Ui, host: &str, artifact: &FetchedRemoteArtifact) -> String {
+    let suffix = match artifact.kind.as_str() {
+        "diff" => "-diff",
+        "tour" => "-tour",
+        _ => "",
+    };
+    let base = sanitize(&format!("{host}--{}{suffix}", artifact.display_name()));
+    if ui.has_session(&base) {
+        let short: String = artifact.id.chars().take(8).collect();
+        return format!("{base}-{}", sanitize(&short));
+    }
+    base
+}
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Neovim `-c` command that polls `tx _remote-artifact-fetch --if-changed` asynchronously on a
+/// `vim.uv` timer and reloads the read-only buffer via `checktime` when the remote file changes.
+pub fn remote_refresh_lua(core: &TxCore, host: &str, artifact_id: &str) -> String {
+    let mut command_words = vec![tx_core::sdk::tx_bin().to_string_lossy().into_owned()];
+    command_words.extend(core.config().cli_arguments());
+    command_words.extend([
+        REMOTE_ARTIFACT_FETCH_VERB.to_owned(),
+        host.to_owned(),
+        artifact_id.to_owned(),
+        "--if-changed".to_owned(),
+    ]);
+    let lua_words = command_words
+        .iter()
+        .map(|word| lua_string(word))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "lua local uv = vim.uv or vim.loop; \
+         if uv and vim.system then \
+           local cmd = {{ {lua_words} }}; \
+           local busy = false; \
+           local timer = uv.new_timer(); \
+           _G.tx_remote_artifact_timer = timer; \
+           vim.api.nvim_create_autocmd('VimLeavePre', {{ callback = function() timer:stop(); timer:close() end }}); \
+           timer:start({REMOTE_REFRESH_INTERVAL_MS}, {REMOTE_REFRESH_INTERVAL_MS}, vim.schedule_wrap(function() \
+             if busy then return end; \
+             busy = true; \
+             vim.system(cmd, {{ text = true }}, function(result) \
+               vim.schedule(function() \
+                 busy = false; \
+                 if result.code == 0 then pcall(vim.cmd, 'silent! checktime') end \
+               end) \
+             end) \
+           end)) \
+         end"
+    )
+}
+
+/// Opens a read-only local editor view on a cached remote artifact copy, with live background
+/// refresh when running Neovim.
+pub fn open_remote(
+    core: &TxCore,
+    ui: &Ui,
+    host: &str,
+    owner_agent: &str,
+    artifact: &FetchedRemoteArtifact,
+    remote_tag: &str,
+    editor: &str,
+) -> Result<View, VerbError> {
+    let name = remote_view_name(ui, host, artifact);
+    let bound = remote_artifact_bound(host, &artifact.id);
+    let tags = vec![remote_tag.to_owned()];
+    let local_path = artifact.local_path.to_string_lossy().into_owned();
+    let working_directory = artifact
+        .local_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"));
+    let arguments = if views::is_nvim(editor) {
+        vec![
+            "-R".to_owned(),
+            "-c".to_owned(),
+            "set autoread".to_owned(),
+            "-c".to_owned(),
+            remote_refresh_lua(core, host, &artifact.id),
+            local_path,
+        ]
+    } else {
+        vec![local_path]
+    };
+    let view = views::open(
+        ui,
+        &ViewRequest {
+            name: &name,
+            kind: ViewKind::Editor,
+            program: editor,
+            arguments: &arguments,
+            working_directory,
+            tags: &tags,
+            parent_id: None,
+            bound: Some(&bound),
+        },
+    )
+    .map_err(failed)?;
+    let owner = format!("{host}:{owner_agent}");
+    ui.set_session_option(&view.name, REMOTE_ARTIFACT_OWNER_OPTION, &owner)
+        .map_err(failed)?;
     Ok(view)
 }

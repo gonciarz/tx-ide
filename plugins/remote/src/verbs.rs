@@ -348,9 +348,15 @@ fn should_keep_watching(core: &TxCore, host_name: &str, host: &RemoteHost) -> bo
     let Ok(open_views) = views::list(&ui) else {
         return false;
     };
-    let proxy_prefix = format!("remote--{host_name}--");
+    let proxy_suffix = format!("@{host_name}");
     open_views.iter().any(|view| {
-        (view.kind == ViewKind::Remote && view.name.starts_with(&proxy_prefix))
+        (view.kind == ViewKind::Remote
+            && (view.name.ends_with(&proxy_suffix)
+                || view
+                    .bound
+                    .as_deref()
+                    .and_then(tx_client::remote::split_target)
+                    .is_some_and(|(bound_host, _)| bound_host == host_name)))
             || view
                 .bound
                 .as_deref()

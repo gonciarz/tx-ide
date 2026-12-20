@@ -11,17 +11,15 @@
 -- for. Sending is the ONLY thing that empties the queue, so a mistyped or
 -- abandoned prompt can never cost the operator questions they had banked.
 --
--- Delivery goes through `tx send --via <label> <id> -- <body>` for local agents and
--- `tx remote send --via <label> <host>:<agent> -- <body>` for remote agents, both of
--- which wrap the body in the <from-user session="<label>"> operator envelope. The
--- label is the tmux session hosting this nvim when it is a tx-client view (@tx-view),
--- else the remote artifact reference or the buffer's file name. The argv form of
--- vim.system runs no shell, so a question containing quotes or $ reaches the target
--- verbatim.
+-- Delivery goes through `tx send --via <label> <target> -- <body>`, which handles
+-- both local agents and `<host>:<agent>` remote targets and wraps the body in the
+-- <from-user session="<label>"> operator envelope. The label is the tmux session
+-- hosting this nvim when it is a tx-client view (@tx-view), else the remote artifact
+-- reference or the buffer's file name. The argv form of vim.system runs no shell, so
+-- a question containing quotes or $ reaches the target verbatim.
 --
--- Agent discovery merges local live agents (`tx ls --json`) with cached remote agents
--- (`<TX_CACHE_DIR>/remotes/<host>.json`) and, in a remote artifact view, its owner
--- (`@tx-remote-artifact-owner`) without blocking on SSH.
+-- Agent discovery is `tx ls --all --json`: live local agents plus cached agents on
+-- enabled remote hosts, with a cold-cache owner fallback in remote artifact views.
 
 local MAX_QUOTED_LINE_WIDTH = 200
 
@@ -83,11 +81,11 @@ local function truncate_text(text, width)
   return truncated .. "…"
 end
 
--- the live local agents, as tx lists them
+-- the live local and cached remote agents, as tx lists them
 local function live_agents()
-  local result = vim.system({ tx_binary(), "ls", "--json" }, { text = true }):wait()
+  local result = vim.system({ tx_binary(), "ls", "--all", "--json" }, { text = true }):wait()
   if result.code ~= 0 then
-    vim.notify("tx ls --json failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
+    vim.notify("tx ls --all --json failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
     return {}
   end
   local ok, decoded = pcall(vim.json.decode, result.stdout or "")
@@ -100,116 +98,11 @@ end
 -- the agent this nvim runs in, when it runs in one
 local function me(agents)
   for _, agent in ipairs(agents) do
-    if agent.id == vim.env.TX_SESSION_ID then
+    if not agent.remote and agent.id == vim.env.TX_SESSION_ID then
       return agent
     end
   end
   return nil
-end
-
-local function make_remote_target(host, agent_name, remote_tag, agent_tags, working_directory)
-  local qualified = host .. ":" .. agent_name
-  local effective_tag = non_empty_string(remote_tag) or ("remote:" .. host)
-  local tags = { effective_tag }
-  if type(agent_tags) == "table" then
-    for _, tag in ipairs(agent_tags) do
-      if type(tag) == "string" and tag ~= "" and tag ~= effective_tag then
-        tags[#tags + 1] = tag
-      end
-    end
-  end
-  return {
-    id = "remote:" .. qualified,
-    name = qualified,
-    target = qualified,
-    host = host,
-    agent_name = agent_name,
-    tags = tags,
-    working_directory = non_empty_string(working_directory),
-    sibling = false,
-    remote = true,
-  }
-end
-
--- Pure local-disk read of cached remote agents under <TX_CACHE_DIR>/remotes/<host>.json.
-local function cached_remote_agents(remote_context)
-  local remotes_directory = tx_cache_directory():gsub("/+$", "") .. "/remotes"
-  local list = {}
-  local seen = {}
-  local loaded_hosts = {}
-
-  local function add_target(target)
-    if not seen[target.target] then
-      seen[target.target] = true
-      list[#list + 1] = target
-    end
-  end
-
-  if vim.fn.isdirectory(remotes_directory) == 1 then
-    for _, path in ipairs(vim.fn.globpath(remotes_directory, "*.json", false, true)) do
-      if not path:match("%-timeline%.json$") then
-        local cache = read_json_file(path)
-        local host = cache and non_empty_string(cache.host)
-        if host and type(cache.agents) == "table" then
-          loaded_hosts[host] = true
-          for _, entry in ipairs(cache.agents) do
-            local agent = type(entry) == "table" and entry.agent or nil
-            local agent_name = type(agent) == "table" and non_empty_string(agent.name) or nil
-            if agent_name and agent.state ~= "ended" then
-              local entry_host = non_empty_string(entry.host) or host
-              add_target(make_remote_target(
-                entry_host,
-                agent_name,
-                entry.remote_tag,
-                agent.tags,
-                agent.working_directory
-              ))
-            end
-          end
-        end
-      end
-    end
-  end
-
-  -- Cold-cache fallback for a remote artifact's host: read live_agents from any
-  -- artifacts-menu-*.json cache written by `prefix+a` and kick off an async sync.
-  if remote_context and remote_context.host then
-    local host = remote_context.host
-    if not loaded_hosts[host] then
-      local host_directory = remotes_directory .. "/" .. host
-      if vim.fn.isdirectory(host_directory) == 1 then
-        for _, menu_path in ipairs(vim.fn.globpath(host_directory, "artifacts-menu-*.json", false, true)) do
-          local menu_cache = read_json_file(menu_path)
-          if menu_cache and type(menu_cache.live_agents) == "table" then
-            for _, agent in ipairs(menu_cache.live_agents) do
-              local agent_name = type(agent) == "table" and non_empty_string(agent.name) or nil
-              if agent_name and agent.state ~= "ended" then
-                add_target(make_remote_target(
-                  host,
-                  agent_name,
-                  menu_cache.remote_tag,
-                  agent.tags,
-                  agent.working_directory
-                ))
-              end
-            end
-          end
-        end
-      end
-    end
-    local owner_was_missing = remote_context.owner and not seen[remote_context.owner] or false
-    if owner_was_missing then
-      local owner_host, owner_agent = remote_context.owner:match("^([^:]+):(.+)$")
-      if owner_host and owner_agent then
-        add_target(make_remote_target(owner_host, owner_agent))
-      end
-    end
-    if not loaded_hosts[host] or owner_was_missing then
-      vim.system({ tx_binary(), "_remote-sync", "--host", host }, { text = true })
-    end
-  end
-
-  return list
 end
 
 local function target_rank(target, remote_context)
@@ -243,27 +136,66 @@ local function targets(remote_context)
   local self_agent = me(agents) or {}
   local my_tags = self_agent.tags or {}
   local list = {}
+  local seen_remote = {}
+  local seen_host = {}
+
   for _, agent in ipairs(agents) do
-    if agent.id ~= self_agent.id then
+    local is_remote = agent.remote == true
+    if is_remote or agent.id ~= self_agent.id then
       local shared = false
-      for _, tag in ipairs(agent.tags or {}) do
-        if vim.tbl_contains(my_tags, tag) then
-          shared = true
+      if not is_remote then
+        for _, tag in ipairs(agent.tags or {}) do
+          if vim.tbl_contains(my_tags, tag) then
+            shared = true
+          end
+        end
+      end
+      local target_address = non_empty_string(agent.target) or agent.id
+      local host = is_remote and non_empty_string(agent.host) or nil
+      if is_remote then
+        seen_remote[target_address] = true
+        if host then
+          seen_host[host] = true
         end
       end
       list[#list + 1] = {
         id = agent.id,
         name = agent.name,
+        target = target_address,
+        host = host,
         tags = agent.tags or {},
-        working_directory = agent.working_directory,
+        working_directory = non_empty_string(agent.working_directory),
         sibling = shared,
-        remote = false,
+        remote = is_remote,
       }
     end
   end
-  for _, remote_target in ipairs(cached_remote_agents(remote_context)) do
-    list[#list + 1] = remote_target
+
+  -- Cold-cache fallback for a remote artifact view: guarantee the owner is selectable
+  -- immediately and warm the host's cache asynchronously for subsequent opens.
+  if remote_context and remote_context.host then
+    local host = remote_context.host
+    local owner_was_missing = remote_context.owner and not seen_remote[remote_context.owner] or false
+    if owner_was_missing then
+      local owner_host, owner_agent = remote_context.owner:match("^([^:]+):(.+)$")
+      if owner_host and owner_agent then
+        list[#list + 1] = {
+          id = "remote:" .. remote_context.owner,
+          name = remote_context.owner,
+          target = remote_context.owner,
+          host = owner_host,
+          tags = { "remote:" .. owner_host },
+          working_directory = nil,
+          sibling = false,
+          remote = true,
+        }
+      end
+    end
+    if not seen_host[host] or owner_was_missing then
+      vim.system({ tx_binary(), "_remote-sync", "--host", host }, { text = true })
+    end
   end
+
   table.sort(list, function(left, right)
     local left_rank = target_rank(left, remote_context)
     local right_rank = target_rank(right, remote_context)
@@ -455,23 +387,14 @@ local function default_chat_index(target_list, first_context, metadata)
   return 1
 end
 
-local function build_send_command(target, label, body)
-  if target.remote then
-    return { tx_binary(), "remote", "send", "--via", label, target.target, "--", body }
-  end
-  return { tx_binary(), "send", "--via", label, target.id, "--", body }
-end
-
 -- on_sent runs only when tx accepted the message, so a failed send leaves the
 -- queue intact rather than swallowing questions the operator has to retype
 local function send(target, label, body, on_sent)
-  local command = build_send_command(target, label, body)
-  local error_prefix = target.remote and "tx remote send failed: " or "tx send failed: "
-  vim.system(command, { text = true }, function(result)
+  vim.system({ tx_binary(), "send", "--via", label, target.target, "--", body }, { text = true }, function(result)
     vim.schedule(function()
       if result.code ~= 0 then
         local why = vim.trim(result.stderr or "")
-        vim.notify(error_prefix .. why, vim.log.levels.ERROR)
+        vim.notify("tx send failed: " .. why, vim.log.levels.ERROR)
         return
       end
       on_sent()

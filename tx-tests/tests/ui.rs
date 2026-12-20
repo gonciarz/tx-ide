@@ -55,6 +55,7 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-edit-edit 'e'\n\
      set -g @tx-key-graph-open 'g'\n\
      set -g @tx-key-home-open 'm'\n\
+     set -g @tx-key-input-box-open ''\n\
      set -g @tx-key-keymap-open '?'\n\
      set -g @tx-key-kill-kill 'X'\n\
      set -g @tx-key-labels-sessions 'S'\n\
@@ -92,6 +93,7 @@ fn expected_conf(cli: &Cli) -> String {
          run-shell \"/usr/bin/env bash {state}/keys/edit.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/graph.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/home.tmux\"\n\
+         run-shell \"/usr/bin/env bash {state}/keys/input-box.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/keymap.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/kill.tmux\"\n\
          run-shell \"/usr/bin/env bash {state}/keys/labels.tmux\"\n\
@@ -351,11 +353,14 @@ fn update_materialises_resources() {
             .split_once(' ')
             .unwrap();
         let key = key.trim_matches('\'');
-        let (id, _) = option.split_once('-').unwrap();
+        let (id, _) = option.rsplit_once('-').unwrap();
         let record = installed
             .lines()
             .find(|line| line.starts_with(&format!("{id}\t")))
             .unwrap();
+        if key.is_empty() {
+            continue;
+        }
         let bound: Vec<&str> = record
             .split('\t')
             .filter_map(|field| field.strip_prefix("keys=").or(field.strip_prefix("root=")))

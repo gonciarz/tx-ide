@@ -468,7 +468,7 @@ fn an_install_with_data_runs_the_steps_once_and_asks_for_a_respawn() {
         );
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "5\n"
+            format!("{}\n", tx_core::updates::latest())
         );
         let again = stdout(&sandbox.update(&["--link"]));
         assert!(
@@ -513,7 +513,7 @@ fn an_older_install_leaves_the_users_tmux_conf_alone() {
         }
         assert_eq!(
             std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-            "5\n"
+            format!("{}\n", tx_core::updates::latest())
         );
     }
 }
@@ -542,10 +542,13 @@ fn a_synced_config_on_a_new_machine_gets_no_tmux_conf() {
 fn a_verb_warns_of_the_pending_steps_until_tx_update_has_run_it() {
     let sandbox = Sandbox::new();
     std::fs::create_dir_all(sandbox.data().join("agents")).unwrap();
-    let warning = "tx: 5 update steps pending: run tx update";
-    assert!(stderr(&sandbox.run(&["plugins"])).contains(warning));
+    let warning = format!(
+        "tx: {} update steps pending: run tx update",
+        tx_core::updates::latest()
+    );
+    assert!(stderr(&sandbox.run(&["plugins"])).contains(&warning));
     assert!(sandbox.run(&["update"]).status.success());
-    assert!(!stderr(&sandbox.run(&["plugins"])).contains(warning));
+    assert!(!stderr(&sandbox.run(&["plugins"])).contains(&warning));
 }
 
 #[test]
@@ -913,7 +916,7 @@ fn step_five_migrates_config_yaml_and_polarity_file_on_tx_update() {
     assert!(!old_polarity.exists());
     assert_eq!(
         std::fs::read_to_string(sandbox.data().join("update-version")).unwrap(),
-        "5\n"
+        format!("{}\n", tx_core::updates::latest())
     );
 
     let again = stdout(&sandbox.update(&["--link"]));

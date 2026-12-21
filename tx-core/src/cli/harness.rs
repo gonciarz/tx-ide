@@ -85,7 +85,8 @@ pub fn list(
     notes: &[String],
     out: &mut dyn Write,
 ) -> Result<(), HarnessError> {
-    let harness = config.harness(None);
+    let cwd = std::env::current_dir().ok();
+    let harness = config.harness(cwd.as_deref());
     let kinds = match kind {
         Some(kind) => vec![kind],
         None => HarnessKind::ALL.to_vec(),
@@ -123,7 +124,8 @@ pub fn show(
     request: &tx_harness::cli::ShowRequest,
     out: &mut dyn Write,
 ) -> Result<(), HarnessError> {
-    let harness = config.harness(None);
+    let cwd = std::env::current_dir().ok();
+    let harness = config.harness(cwd.as_deref());
     tx_harness::cli::write_show(&harness, request, out)
 }
 
@@ -144,7 +146,8 @@ pub fn check(
     names: &[String],
     out: &mut dyn Write,
 ) -> Result<Checked, HarnessError> {
-    let harness = config.harness(None);
+    let cwd = std::env::current_dir().ok();
+    let harness = config.harness(cwd.as_deref());
     let report = harness.check(names)?;
     for problem in &report.problems {
         writeln!(out, "{problem}").ok();

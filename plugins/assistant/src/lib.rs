@@ -3,8 +3,8 @@
 //! the assistant. `assistant ask` delivers one line to it as the operator: prefix+/ (the
 //! `keys/assistant.tmux` fragment) parks the typed line in a paste buffer and runs
 //! `assistant ask --from-buffer --pane <firing pane>`; the line goes out as typed in that pane's
-//! session, behind the focus envelope (`focus`). Ships the TX-ASSISTANT role as an `agents/`
-//! resource.
+//! session, behind the focus envelope (`focus`). Ships the `tx-assistant` agent definition as a
+//! `harness/` resource.
 //!
 //! Every agent runs in a worktree of a git checkout, so the assistant has a small repository of
 //! its own under the plugin's data directory (`home/`), made on first use. A stopped assistant
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tx_client::tmux::Ui;
+use tx_core::harness::DefinitionChoice;
 use tx_core::{
     Agent, AgentId, CoreError, CreateOptions, EngineKind, LaunchOptions, ListFilter,
     LlmEngineState, Plugin, PluginError, Registry, SendOptions, Sender, TxCore, Verb, VerbError,
@@ -36,7 +37,7 @@ use tx_engine_claude::trust::trust_project;
 
 pub const PLUGIN_ID: &str = "assistant";
 pub const SESSION_NAME: &str = "tx-assistant";
-pub const ROLE: &str = "TX-ASSISTANT";
+pub const AGENT_DEFINITION: &str = "tx-assistant";
 pub const COMMON_ROLE: &str = "COMMON";
 pub const TAG: &str = "tx-system";
 pub const ENGINE: EngineKind = EngineKind::CLAUDE;
@@ -173,21 +174,24 @@ fn io_error(path: &Path, source: std::io::Error) -> CoreError {
     .into()
 }
 
-/// The assistant session: COMMON + TX-ASSISTANT on claude, greeted with `GREETING`, tagged
-/// `tx-system`, in a worktree of its own repository (so the engine's skill links land there, not
-/// in `$HOME`).
+/// The assistant session: `tx-assistant` agent definition (which carries COMMON) on claude,
+/// greeted with `GREETING`, tagged `tx-system`, in a worktree of its own repository (so the
+/// engine's skill links land there, not in `$HOME`).
 pub fn create_options(core: &TxCore, settings: &Settings) -> Result<CreateOptions, CoreError> {
     let launch = LaunchOptions::agent(ENGINE)
-        .profile([COMMON_ROLE, ROLE])
+        .definition(DefinitionChoice::new(AGENT_DEFINITION))
         .option("model", settings.model.as_str())
         .option("effort", settings.effort.as_str())
         .initial_prompt(GREETING);
     Ok(CreateOptions::new(SESSION_NAME, ensure_home(core)?, launch).tags([TAG]))
 }
 
-/// An agent launched with the TX-ASSISTANT role, whatever its name ended up as.
+/// An agent launched with the `tx-assistant` agent definition, whatever its name ended up as.
 fn is_assistant(session: &Agent) -> bool {
-    session.roles.iter().any(|role| role == ROLE)
+    session
+        .definition
+        .as_ref()
+        .is_some_and(|choice| choice.agent == AGENT_DEFINITION)
 }
 
 /// The running assistant's id, after a liveness check; `None` when there is none. Found by its

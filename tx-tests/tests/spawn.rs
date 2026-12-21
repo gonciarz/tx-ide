@@ -155,7 +155,7 @@ fn disabled_spawn_hides_the_verb_and_the_key() {
     cli.fails(&["_new-agent", "%0", "c"], 2);
     cli.ok(&["update"]);
     assert!(!cli.state().join("keys/spawn.tmux").exists());
-    // The roles are published under `<data>/harness/roles`: still installed.
+    // The harness files are published under `<data>/harness`: still installed.
     assert!(cli.state().join("harness/roles/COMMON.md").exists());
-    assert!(cli.state().join("harness/roles/TX-ASSISTANT.md").exists());
+    assert!(cli.state().join("harness/agents/tx-assistant.md").exists());
 }

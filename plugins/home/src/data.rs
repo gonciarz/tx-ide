@@ -70,7 +70,7 @@ pub fn key_hint(plugin: &str, text: &str, table: Option<&serde_json::Value>) -> 
 }
 
 const ASSISTANT_TAG: &str = "tx-system";
-const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
+const ASSISTANT_DEFINITION: &str = "tx-assistant";
 const ASSISTANT_PLUGIN: &str = "assistant";
 const ASSISTANT_FAILURE_FILE: &str = "warm.failed";
 
@@ -350,7 +350,10 @@ fn records(core: &TxCore, filter: &ListFilter, live: bool) -> Result<Vec<Agent>,
 
 fn is_assistant(agent: &Agent) -> bool {
     agent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
-        && agent.roles.iter().any(|role| role == ASSISTANT_ROLE)
+        && agent
+            .definition
+            .as_ref()
+            .is_some_and(|choice| choice.agent == ASSISTANT_DEFINITION)
 }
 
 /// The assistant's state from the records of tag `tx-system` (or more) and the failure file

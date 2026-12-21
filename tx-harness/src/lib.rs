@@ -1,5 +1,6 @@
-//! Standalone agent harness: agents (`agents/<name>.md`), roles (`roles/<name>.md`,
-//! `roles/<name>.d/*.md`, `roles/<name>.local.md`), skills (`skills/<name>/SKILL.md`), and MCP
+//! Standalone agent harness: agents (`agents/<name>.md`, `agents/<name>.d/*.md`,
+//! `agents/<name>.local.md`), roles (`roles/<name>.md`, `roles/<name>.d/*.md`,
+//! `roles/<name>.local.md`), skills (`skills/<name>/SKILL.md`), and MCP
 //! servers (`mcp.json`), read from layered roots with optional per-project `.harness` discovery,
 //! untrusted-project `stdio` MCP filtering, validation, and upstream import/sync.
 
@@ -27,6 +28,7 @@ pub use model::{
 
 pub const AGENTS_DIR: &str = "agents";
 pub const AGENT_SUFFIX: &str = ".md";
+pub const AGENT_DROPIN_SUFFIX: &str = ".d";
 pub const ROLES_DIR: &str = "roles";
 pub const ROLE_SUFFIX: &str = ".md";
 pub const LOCAL_SUFFIX: &str = ".local.md";
@@ -134,6 +136,51 @@ struct AgentFrontmatter {
     roles: model::NameList,
     #[serde(default)]
     env: BTreeMap<String, String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AgentFragmentFrontmatter {
+    #[serde(default)]
+    tools: model::NameList,
+    #[serde(default)]
+    mcp_servers: model::NameList,
+    #[serde(default)]
+    disallowed_tools: model::NameList,
+    #[serde(default)]
+    skills: model::NameList,
+    #[serde(default)]
+    roles: model::NameList,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+/// One parsed agent extension file (`agents/<name>.d/*.md` or `agents/<name>.local.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentFragment {
+    pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub disallowed_tools: Vec<String>,
+    pub skills: Vec<String>,
+    pub roles: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub prompt: String,
+    pub path: PathBuf,
+    pub(crate) frontmatter: Option<String>,
+}
+
+impl AgentFragment {
+    pub fn line_of(&self, key: &str) -> Option<usize> {
+        self.frontmatter.as_deref().and_then(|frontmatter| {
+            frontmatter
+                .lines()
+                .position(|line| {
+                    line.strip_prefix(key)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                })
+                .map(|index| index + 2)
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -283,6 +330,8 @@ pub fn read_agent(path: &Path) -> Result<AgentDefinition, HarnessError> {
         env: parsed.env,
         prompt: body.trim().to_owned(),
         path: path.to_owned(),
+        fragment_paths: Vec::new(),
+        local_paths: Vec::new(),
         frontmatter: frontmatter.to_owned(),
     };
     let stem = stem_of(path);
@@ -297,6 +346,62 @@ pub fn read_agent(path: &Path) -> Result<AgentDefinition, HarnessError> {
         ));
     }
     Ok(agent)
+}
+
+/// Reads an agent extension file (`agents/<name>.d/*.md` or `agents/<name>.local.md`).
+/// Frontmatter is optional; any present keys extend the base agent additively.
+pub fn read_agent_fragment(path: &Path) -> Result<AgentFragment, HarnessError> {
+    let raw = std::fs::read_to_string(path).map_err(|error| HarnessError::io(path, error))?;
+    let (frontmatter, body) = split_optional_frontmatter(path, &raw)?;
+    let parsed = match frontmatter.as_deref() {
+        Some(fm)
+            if !fm
+                .lines()
+                .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#')) =>
+        {
+            parse_frontmatter::<AgentFragmentFrontmatter>(path, fm)?
+        }
+        _ => AgentFragmentFrontmatter::default(),
+    };
+    Ok(AgentFragment {
+        tools: parsed.tools.0,
+        mcp_servers: parsed.mcp_servers.0,
+        disallowed_tools: parsed.disallowed_tools.0,
+        skills: parsed.skills.0,
+        roles: parsed.roles.0,
+        env: parsed.env,
+        prompt: body.trim().to_owned(),
+        path: path.to_owned(),
+        frontmatter,
+    })
+}
+
+fn push_unique(target: &mut Vec<String>, values: Vec<String>) {
+    for value in values {
+        if !target.contains(&value) {
+            target.push(value);
+        }
+    }
+}
+
+fn merge_agent_fragment(agent: &mut AgentDefinition, fragment: AgentFragment, is_local: bool) {
+    push_unique(&mut agent.tools, fragment.tools);
+    push_unique(&mut agent.mcp_servers, fragment.mcp_servers);
+    push_unique(&mut agent.disallowed_tools, fragment.disallowed_tools);
+    push_unique(&mut agent.skills, fragment.skills);
+    push_unique(&mut agent.roles, fragment.roles);
+    agent.env.extend(fragment.env);
+    if !fragment.prompt.is_empty() {
+        if !agent.prompt.is_empty() {
+            agent.prompt.push_str("\n\n");
+        }
+        agent.prompt.push_str(&fragment.prompt);
+    }
+    if is_local {
+        agent.local_paths.push(fragment.path);
+    } else {
+        agent.fragment_paths.push(fragment.path);
+    }
 }
 
 /// Parsed parts of one role markdown file (base, `.d/` fragment, or `.local.md`).
@@ -643,14 +748,24 @@ impl Harness {
         }
     }
 
-    /// Every agent name with all files defining it across roots (lowest to highest priority;
-    /// last entry wins, length > 1 means an override).
+    /// Every agent name with all base `<name>.md` files across roots (lowest to highest priority;
+    /// last entry wins, length > 1 means an override). `.local.md` and `.d/` are extensions, not
+    /// standalone agents.
     pub fn agent_origins(&self) -> Result<BTreeMap<String, Vec<PathBuf>>, HarnessError> {
         let mut origins: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for root in &self.roots {
             for path in entries(&root.path.join(AGENTS_DIR))? {
-                if path.is_file() && path.extension().is_some_and(|extension| extension == "md") {
-                    origins.entry(stem_of(&path)).or_default().push(path);
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if file_name.ends_with(LOCAL_SUFFIX) {
+                    continue;
+                }
+                if let Some(stem) = file_name.strip_suffix(AGENT_SUFFIX) {
+                    origins.entry(stem.to_owned()).or_default().push(path);
                 }
             }
         }
@@ -736,13 +851,23 @@ impl Harness {
         ))
     }
 
-    /// Every agent name with the file that wins for it.
+    /// Every agent name with the base file (`<name>.md`) that wins for it; `.local.md` and `.d/`
+    /// are extensions, not standalone agents.
     pub fn agent_files(&self) -> Result<BTreeMap<String, PathBuf>, HarnessError> {
         let mut files = BTreeMap::new();
         for root in &self.roots {
             for path in entries(&root.path.join(AGENTS_DIR))? {
-                if path.is_file() && path.extension().is_some_and(|extension| extension == "md") {
-                    files.insert(stem_of(&path), path);
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if file_name.ends_with(LOCAL_SUFFIX) {
+                    continue;
+                }
+                if let Some(stem) = file_name.strip_suffix(AGENT_SUFFIX) {
+                    files.insert(stem.to_owned(), path);
                 }
             }
         }
@@ -807,11 +932,52 @@ impl Harness {
             .collect())
     }
 
+    /// Resolves one agent across all roots: base `agents/<name>.md` from the highest-priority root
+    /// holding it, extended in root order by every `agents/<name>.d/*.md` (sorted by filename) and
+    /// `agents/<name>.local.md`.
     pub fn agent(&self, name: &str) -> Result<AgentDefinition, HarnessError> {
-        match self.agent_files()?.get(name) {
-            Some(path) => read_agent(path),
-            None => Err(self.unknown("agent", name, AGENTS_DIR)),
+        let (base_path, extensions) = self.agent_extension_paths(name)?;
+        let mut agent = read_agent(&base_path)?;
+        for (is_local, path) in extensions {
+            let fragment = read_agent_fragment(&path)?;
+            merge_agent_fragment(&mut agent, fragment, is_local);
         }
+        Ok(agent)
+    }
+
+    /// Returns `(base_path, extensions)` for agent `name`, where each extension is `(is_local,
+    /// path)` in root order (`agents/<name>.d/*.md` sorted by filename, then
+    /// `agents/<name>.local.md`).
+    pub(crate) fn agent_extension_paths(
+        &self,
+        name: &str,
+    ) -> Result<(PathBuf, Vec<(bool, PathBuf)>), HarnessError> {
+        let Some(base) = self.agent_files()?.remove(name) else {
+            return Err(self.unknown("agent", name, AGENTS_DIR));
+        };
+        let dropin_dir_name = format!("{name}{AGENT_DROPIN_SUFFIX}");
+        let local_name = format!("{name}{LOCAL_SUFFIX}");
+        let mut extensions = Vec::new();
+        for root in &self.roots {
+            let agents_dir = root.path.join(AGENTS_DIR);
+            let dropin_dir = agents_dir.join(&dropin_dir_name);
+            if dropin_dir.is_dir() {
+                for fragment in entries(&dropin_dir)? {
+                    if fragment.is_file()
+                        && fragment
+                            .extension()
+                            .is_some_and(|extension| extension == "md")
+                    {
+                        extensions.push((false, fragment));
+                    }
+                }
+            }
+            let local_path = agents_dir.join(&local_name);
+            if local_path.is_file() {
+                extensions.push((true, local_path));
+            }
+        }
+        Ok((base, extensions))
     }
 
     /// Whether a role of that name resolves: a bare name with `<name>.md` in some role directory.
@@ -1199,7 +1365,7 @@ impl Harness {
             }
         }
 
-        // Agents
+        // Agents (base, .d/*.md fragments, and .local.md)
         for (name, path) in agent_files.iter().filter(|(name, _)| wanted(name)) {
             report.agents += 1;
             if !is_bare_name(name) {
@@ -1210,15 +1376,53 @@ impl Harness {
                 ));
             }
             match read_agent(path) {
-                Ok(agent) => {
-                    check_agent(
-                        &agent,
+                Ok(mut agent) => {
+                    let mut parsed_fragments = Vec::new();
+                    if let Ok((_, extensions)) = self.agent_extension_paths(name) {
+                        for (is_local, fragment_path) in extensions {
+                            match read_agent_fragment(&fragment_path) {
+                                Ok(fragment) => parsed_fragments.push((is_local, fragment)),
+                                Err(error) => report.problems.push(error),
+                            }
+                        }
+                    }
+                    let mut all_mcp_servers = agent.mcp_servers.clone();
+                    for (_, fragment) in &parsed_fragments {
+                        push_unique(&mut all_mcp_servers, fragment.mcp_servers.clone());
+                    }
+                    check_agent_fields(
+                        &agent.path,
+                        |key| agent.line_of(key),
+                        &agent.skills,
+                        &agent.roles,
+                        &agent.mcp_servers,
+                        &agent.tools,
+                        &agent.disallowed_tools,
+                        &all_mcp_servers,
                         &skill_directories,
                         &servers,
                         &blocked_servers,
                         self,
                         &mut report,
                     );
+                    for (is_local, fragment) in parsed_fragments {
+                        check_agent_fields(
+                            &fragment.path,
+                            |key| fragment.line_of(key),
+                            &fragment.skills,
+                            &fragment.roles,
+                            &fragment.mcp_servers,
+                            &fragment.tools,
+                            &fragment.disallowed_tools,
+                            &all_mcp_servers,
+                            &skill_directories,
+                            &servers,
+                            &blocked_servers,
+                            self,
+                            &mut report,
+                        );
+                        merge_agent_fragment(&mut agent, fragment, is_local);
+                    }
                     report.agent_definitions.push(agent);
                 }
                 Err(error) => report.problems.push(error),
@@ -1310,28 +1514,35 @@ fn format_dirs(searched: &[PathBuf]) -> String {
         .join(", ")
 }
 
-fn check_agent(
-    agent: &AgentDefinition,
+#[allow(clippy::too_many_arguments)]
+fn check_agent_fields(
+    path: &Path,
+    line_of: impl Fn(&str) -> Option<usize>,
+    skills: &[String],
+    roles: &[String],
+    mcp_servers: &[String],
+    tools: &[String],
+    disallowed_tools: &[String],
+    all_mcp_servers: &[String],
     skill_directories: &BTreeMap<String, PathBuf>,
     servers: &BTreeMap<String, PathBuf>,
     blocked_servers: &BTreeMap<String, PathBuf>,
     harness: &Harness,
     report: &mut CheckReport,
 ) {
-    let problem =
-        |key: &str, message: String| HarnessError::new(&agent.path, agent.line_of(key), message);
+    let problem = |key: &str, message: String| HarnessError::new(path, line_of(key), message);
     let problems = &mut report.problems;
-    for skill in &agent.skills {
+    for skill in skills {
         if !skill_directories.contains_key(skill) {
             problems.push(problem("skills", format!("unknown skill {skill:?}")));
         }
     }
-    for role in &agent.roles {
+    for role in roles {
         if !harness.has_role(role) {
             problems.push(problem("roles", format!("unknown role {role:?}")));
         }
     }
-    for server in &agent.mcp_servers {
+    for server in mcp_servers {
         if !servers.contains_key(server) {
             if blocked_servers.contains_key(server) {
                 problems.push(problem(
@@ -1348,7 +1559,7 @@ fn check_agent(
             }
         }
     }
-    for tool in &agent.tools {
+    for tool in tools {
         if tool.starts_with(MCP_TOOL_PREFIX) {
             problems.push(problem(
                 "tools",
@@ -1359,12 +1570,12 @@ fn check_agent(
             ));
         }
     }
-    for tool in &agent.disallowed_tools {
+    for tool in disallowed_tools {
         let Some(rest) = tool.strip_prefix(MCP_TOOL_PREFIX) else {
             continue;
         };
         let server = rest.split("__").next().unwrap_or_default();
-        if !agent.mcp_servers.iter().any(|listed| listed == server) {
+        if !all_mcp_servers.iter().any(|listed| listed == server) {
             problems.push(problem(
                 "disallowedTools",
                 format!("{tool:?} cuts from {server:?}, which is not in `mcpServers`"),
@@ -1502,6 +1713,142 @@ mod tests {
                 low.join("skills/s3"),
                 low.join("skills/s2"),
             ]
+        );
+    }
+
+    #[test]
+    fn agents_layer_base_dropins_and_local_in_root_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (low, high) = (dir.path().join("low"), dir.path().join("high"));
+        write(&low.join("roles/COMMON.md"), "Common.\n");
+        write(&low.join("roles/EXTRA.md"), "Extra.\n");
+        for skill in ["s1", "s2", "s3"] {
+            write(
+                &low.join(format!("skills/{skill}/SKILL.md")),
+                &format!("---\nname: {skill}\ndescription: {skill}\n---\n"),
+            );
+        }
+        write(
+            &low.join("mcp.json"),
+            r#"{"mcpServers":{"docs":{"type":"http","url":"https://docs.example/mcp"}}}"#,
+        );
+        write(
+            &low.join("agents/developer.md"),
+            "---\nname: developer\ndescription: Base dev\ntools: [Read]\nroles: [COMMON]\nskills: [s1]\nenv:\n  FOO: low\n  KEEP: base\n---\nBase prompt.\n",
+        );
+        write(
+            &low.join("agents/developer.d/20-b.md"),
+            "---\nskills: [s2]\ntools: [Edit]\n---\nFrag B.\n",
+        );
+        write(
+            &low.join("agents/developer.d/10-a.md"),
+            "---\nskills: [s1, s3]\nroles: [EXTRA]\nenv:\n  FOO: frag-a\n---\nFrag A.\n",
+        );
+        write(
+            &low.join("agents/developer.local.md"),
+            "Low local.\n",
+        );
+        write(
+            &high.join("agents/developer.d/05-high.md"),
+            "---\nmcpServers: [docs]\ndisallowedTools: [mcp__docs__write]\nenv:\n  FOO: high\n---\nHigh frag.\n",
+        );
+        write(
+            &high.join("agents/developer.local.md"),
+            "High local.\n",
+        );
+        // Orphan drop-in without a base agent does not register as a standalone agent or fail check.
+        write(
+            &high.join("agents/orphan.d/10-extra.md"),
+            "Orphan prompt.\n",
+        );
+
+        let harness = Harness::new([low.clone(), high.clone()]);
+        assert_eq!(
+            harness.agent_files().unwrap().keys().collect::<Vec<_>>(),
+            vec!["developer"]
+        );
+        assert_eq!(
+            harness.agent_origins().unwrap().keys().collect::<Vec<_>>(),
+            vec!["developer"]
+        );
+
+        let agent = harness.agent("developer").unwrap();
+        assert_eq!(agent.path, low.join("agents/developer.md"));
+        assert_eq!(
+            agent.fragment_paths,
+            [
+                low.join("agents/developer.d/10-a.md"),
+                low.join("agents/developer.d/20-b.md"),
+                high.join("agents/developer.d/05-high.md"),
+            ]
+        );
+        assert_eq!(
+            agent.local_paths,
+            [
+                low.join("agents/developer.local.md"),
+                high.join("agents/developer.local.md"),
+            ]
+        );
+        assert_eq!(agent.roles, ["COMMON", "EXTRA"]);
+        assert_eq!(agent.skills, ["s1", "s3", "s2"]);
+        assert_eq!(agent.tools, ["Read", "Edit"]);
+        assert_eq!(agent.mcp_servers, ["docs"]);
+        assert_eq!(agent.disallowed_tools, ["mcp__docs__write"]);
+        assert_eq!(agent.env["FOO"], "high");
+        assert_eq!(agent.env["KEEP"], "base");
+        assert_eq!(
+            agent.prompt,
+            "Base prompt.\n\nFrag A.\n\nFrag B.\n\nLow local.\n\nHigh frag.\n\nHigh local."
+        );
+
+        let report = harness.check(&[]).unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.agents, 1);
+
+        let resolved = harness
+            .resolve_agent(&DefinitionChoice::new("developer"), &[])
+            .unwrap();
+        assert!(resolved.text.contains("Common."));
+        assert!(resolved.text.contains("Extra."));
+        assert!(resolved.text.contains("High local."));
+        assert_eq!(resolved.tools.as_deref(), Some(&["Read".to_owned(), "Edit".to_owned()][..]));
+        assert!(resolved.mcp_servers.contains_key("docs"));
+    }
+
+    #[test]
+    fn check_reports_invalid_agent_fragment_keys_and_unknown_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        write(
+            &root.join("agents/developer.md"),
+            "---\nname: developer\ndescription: Dev\ntools: [Read]\n---\nBase.\n",
+        );
+        write(
+            &root.join("agents/developer.d/10-bad-skill.md"),
+            "---\nskills: [missing-skill]\n---\nExtra.\n",
+        );
+        write(
+            &root.join("agents/developer.d/20-bad-key.md"),
+            "---\nname: nope\n---\nExtra.\n",
+        );
+
+        let report = Harness::new([root.clone()]).check(&[]).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.path == root.join("agents/developer.d/10-bad-skill.md")
+                    && problem.message.contains("missing-skill")),
+            "{:?}",
+            report.problems
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.path == root.join("agents/developer.d/20-bad-key.md")),
+            "{:?}",
+            report.problems
         );
     }
 

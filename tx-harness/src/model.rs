@@ -87,7 +87,8 @@ pub struct AgentSummary {
     pub lines: BTreeMap<String, usize>,
 }
 
-/// An agent: its frontmatter and the prompt after it.
+/// An agent: its base frontmatter and prompt, plus any drop-in fragments (`agents/<name>.d/*.md`)
+/// and local extensions (`agents/<name>.local.md`) merged across roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentDefinition {
     pub name: String,
@@ -104,6 +105,8 @@ pub struct AgentDefinition {
     pub env: BTreeMap<String, String>,
     pub prompt: String,
     pub path: PathBuf,
+    pub fragment_paths: Vec<PathBuf>,
+    pub local_paths: Vec<PathBuf>,
     /// The frontmatter text, for `line_of`; its line 1 is the file's line 2.
     pub(crate) frontmatter: String,
 }

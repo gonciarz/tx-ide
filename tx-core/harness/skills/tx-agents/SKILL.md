@@ -16,7 +16,7 @@ same directory layout:
 
 | Item | Path inside a harness root |
 |---|---|
-| agents | `agents/<name>.md` |
+| agents | `agents/<name>.md`, `agents/<name>.d/*.md`, `agents/<name>.local.md` |
 | roles | `roles/<name>.md`, `roles/<name>.d/*.md`, `roles/<name>.local.md` |
 | skills | `skills/<name>/SKILL.md` |
 | MCP servers | `mcp.json` |
@@ -29,10 +29,13 @@ Inside `tx`, roots layer from lowest to highest priority:
 3. `<repo>/.harness/` — discovered for the launch `--cwd` (`stdio` MCP servers are blocked unless the repository is listed under `trusted_projects:` in `config.yaml`)
 4. `$TX_CONFIG_DIR/harness/` — your personal overrides (tx never writes here on its own; `tx tune apply` writes here when you apply changes)
 
-A later root wins by name for agents, skills, base roles (`roles/<name>.md`), and `mcp.json`
-server keys. Every root's `roles/<name>.d/*.md` (sorted by filename) and `roles/<name>.local.md`
-extend the role in root order. To change a shipped definition, **copy it to the same relative path
-under `$TX_CONFIG_DIR/harness/`** and edit the copy.
+A later root wins by name for base agents (`agents/<name>.md`), skills, base roles (`roles/<name>.md`), and `mcp.json`
+server keys. Every root's `agents/<name>.d/*.md` (sorted by filename) and `agents/<name>.local.md`
+extend the agent in root order, just as `roles/<name>.d/*.md` and `roles/<name>.local.md` extend a
+role. To replace a shipped definition outright, **copy it to the same relative path under
+`$TX_CONFIG_DIR/harness/`** and edit the copy; to layer extra prompt instructions, roles, skills,
+tools, disallowed tools, MCP servers, or env onto an existing agent, add a fragment under
+`agents/<name>.d/*.md` or `agents/<name>.local.md`.
 
 ## Formats
 
@@ -55,6 +58,10 @@ Templates are next to this file: `templates/agent.md`, `templates/SKILL.md`, `te
   - Tools and MCP servers come only from the definition, never from its roles.
   - A list key takes a YAML list or a comma string.
   - Model and effort are not part of it; they are `tx create` flags.
+- **Agent extension**, `agents/<name>.d/*.md` and `agents/<name>.local.md`: optional YAML
+  frontmatter (`roles`, `skills`, `tools`, `disallowedTools`, `mcpServers`, `env` — additive only,
+  no `name` or `description`) followed by markdown instructions appended to the agent's prompt in
+  root order.
 - **Role**, `roles/<name>.md` (extended by `roles/<name>.d/*.md` and `roles/<name>.local.md`):
   optional YAML frontmatter (`skills: [...]` or `tx:\n  skills: [...]`) followed by markdown
   instructions. Optional plugins contribute their skill and prompt instructions via

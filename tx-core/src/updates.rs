@@ -67,6 +67,11 @@ pub const UPDATE_STEPS: &[UpdateStep] = &[
         description: "the ide plugin was renamed to ui: rename plugins.ide to plugins.ui in config.yaml",
         run: ide_to_ui,
     },
+    UpdateStep {
+        version: 6,
+        description: "tx-assistant is an agent definition: move TX-ASSISTANT extensions and migrate assistant records",
+        run: assistant_role_to_agent,
+    },
 ];
 
 /// What a step that has nothing else to say reports when running agents must be respawned.
@@ -84,6 +89,137 @@ const ROLES_DIR: &str = "roles";
 /// The terminal background polarity file before and after step 5.
 const OLD_POLARITY_FILE: &str = "plugins/ide/terminal-background";
 const NEW_POLARITY_FILE: &str = "plugins/ui/terminal-background";
+
+/// Step 6: `tx-assistant` became a standalone agent definition (`agents/tx-assistant.md`) and
+/// the `TX-ASSISTANT` role was retired. Moves `<config>/harness/roles/TX-ASSISTANT.d/*` and
+/// `TX-ASSISTANT.local.md` under `<config>/harness/agents/tx-assistant.d/` and
+/// `tx-assistant.local.md`, and migrates stored assistant records (`roles` holding
+/// `TX-ASSISTANT`) to `definition: { "agent": "tx-assistant" }`.
+fn assistant_role_to_agent(directories: &Directories) -> io::Result<Done> {
+    let harness = directories.config.join(USER_HARNESS_DIR);
+    let old_dropins = harness.join("roles/TX-ASSISTANT.d");
+    let new_dropins = harness.join("agents/tx-assistant.d");
+    let mut moved_files = 0usize;
+
+    if old_dropins.is_dir() {
+        std::fs::create_dir_all(&new_dropins)?;
+        for entry in std::fs::read_dir(&old_dropins)? {
+            let entry = entry?;
+            let destination = new_dropins.join(entry.file_name());
+            if destination.symlink_metadata().is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "both {} and {} exist: merge them by hand, then remove the old file",
+                        entry.path().display(),
+                        destination.display()
+                    ),
+                ));
+            }
+            std::fs::rename(entry.path(), &destination)?;
+            moved_files += 1;
+        }
+        let _ = std::fs::remove_dir(&old_dropins);
+    }
+
+    let old_local = harness.join("roles/TX-ASSISTANT.local.md");
+    let new_local = harness.join("agents/tx-assistant.local.md");
+    if old_local.symlink_metadata().is_ok() {
+        if new_local.symlink_metadata().is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "both {} and {} exist: merge them by hand, then remove the old file",
+                    old_local.display(),
+                    new_local.display()
+                ),
+            ));
+        }
+        if let Some(parent) = new_local.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(&old_local, &new_local)?;
+        moved_files += 1;
+    }
+
+    let migrated_records = migrate_assistant_records(directories)?;
+    let mut parts = Vec::new();
+    if moved_files > 0 {
+        parts.push(format!("moved {moved_files} extension file(s)"));
+    }
+    if migrated_records > 0 {
+        parts.push(format!("migrated {migrated_records} assistant record(s)"));
+    }
+    let did = if parts.is_empty() {
+        Some("nothing to migrate".to_owned())
+    } else {
+        Some(parts.join(", "))
+    };
+    Ok(Done {
+        outcome: Outcome {
+            respawn_agents: moved_files > 0 || migrated_records > 0,
+        },
+        did,
+    })
+}
+
+fn migrate_assistant_records(directories: &Directories) -> io::Result<usize> {
+    let agents_dir = directories.data.join("agents");
+    let entries = match std::fs::read_dir(&agents_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut migrated = 0usize;
+    for entry in entries {
+        let record_path = entry?.path().join("agent.json");
+        let text = match std::fs::read_to_string(&record_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(mut record) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let has_assistant_role = record
+            .get("roles")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|roles| {
+                roles
+                    .iter()
+                    .any(|role| role.as_str() == Some("TX-ASSISTANT"))
+            });
+        if !has_assistant_role {
+            continue;
+        }
+        if let Some(object) = record.as_object_mut() {
+            let remaining: Vec<serde_json::Value> = object
+                .get("roles")
+                .and_then(serde_json::Value::as_array)
+                .map(|roles| {
+                    roles
+                        .iter()
+                        .filter(|role| {
+                            !matches!(role.as_str(), Some("TX-ASSISTANT") | Some("COMMON"))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            object.insert("roles".to_owned(), serde_json::Value::Array(remaining));
+            object.insert(
+                "definition".to_owned(),
+                serde_json::json!({ "agent": "tx-assistant" }),
+            );
+        }
+        let mut serialized = serde_json::to_string_pretty(&record)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        serialized.push('\n');
+        std::fs::write(&record_path, serialized)?;
+        migrated += 1;
+    }
+    Ok(migrated)
+}
 
 /// Step 5: the `ide` plugin was renamed to `ui`. Moves `<data>/plugins/ide/terminal-background`
 /// to `<data>/plugins/ui/terminal-background` when present, and renames `plugins.ide` to
@@ -646,14 +782,14 @@ mod tests {
         let (_root, directories) = used_layout();
         let before = entries(&directories.data).unwrap();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 5);
+        assert_eq!(applied.len(), UPDATE_STEPS.len());
         assert_eq!(applied[1].version, 2);
         assert_eq!(applied[1].description, "plugins run as their own programs");
         assert!(applied[1].outcome.respawn_agents);
         let mut after = entries(&directories.data).unwrap();
         after.retain(|path| !path.ends_with(STAMP_FILE));
         assert_eq!(after, before);
-        assert_eq!(stamp(&directories), "5\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
     }
 
     #[test]
@@ -805,7 +941,7 @@ mod tests {
     fn step_one_moves_the_users_definitions_and_drops_the_shipped_ones() {
         let (_root, directories) = old_layout();
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 5);
+        assert_eq!(applied.len(), UPDATE_STEPS.len());
         assert_eq!(applied[0].version, 1);
         assert!(applied[0].outcome.respawn_agents);
         assert_eq!(
@@ -814,7 +950,7 @@ mod tests {
         );
         assert!(!directories.config.join("definitions").exists());
         assert!(!directories.data.join("definitions").exists());
-        assert_eq!(stamp(&directories), "5\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
         assert!(
             collect(&directories, UPDATE_STEPS).is_empty(),
             "a rerun does nothing"
@@ -827,7 +963,7 @@ mod tests {
         collect(&directories, UPDATE_STEPS);
         std::fs::remove_file(stamp_path(&directories)).unwrap();
         std::fs::create_dir_all(directories.data.join("harness")).unwrap();
-        assert_eq!(collect(&directories, UPDATE_STEPS).len(), 5);
+        assert_eq!(collect(&directories, UPDATE_STEPS).len(), UPDATE_STEPS.len());
         assert!(directories.config.join("harness/agents/x.md").exists());
         assert!(directories.data.join("harness").exists());
     }
@@ -899,7 +1035,7 @@ mod tests {
         std::fs::write(stamp_path(&directories), "3\n").unwrap();
 
         let applied = collect(&directories, UPDATE_STEPS);
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), UPDATE_STEPS.len() - 3);
         assert_eq!(applied[0].version, 4);
         assert_eq!(applied[1].version, 5);
         assert_eq!(
@@ -909,7 +1045,7 @@ mod tests {
         );
         assert!(!directories.config.join("roles").exists());
         assert!(!directories.data.join("roles").exists());
-        assert_eq!(stamp(&directories), "5\n");
+        assert_eq!(stamp(&directories), format!("{}\n", latest()));
         assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
 
@@ -970,7 +1106,7 @@ mod tests {
         std::fs::write(&old_polarity, "dark").unwrap();
         std::fs::write(stamp_path(&directories), "4\n").unwrap();
 
-        let applied = collect(&directories, UPDATE_STEPS);
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].version, 5);
         assert_eq!(
@@ -988,7 +1124,7 @@ mod tests {
         assert!(!old_polarity.exists());
         assert!(!old_polarity.parent().unwrap().exists());
         assert_eq!(stamp(&directories), "5\n");
-        assert!(collect(&directories, UPDATE_STEPS).is_empty());
+        assert!(collect(&directories, &UPDATE_STEPS[..5]).is_empty());
     }
 
     #[test]
@@ -1048,7 +1184,7 @@ mod tests {
         std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o444)).unwrap();
         std::fs::write(stamp_path(&directories), "4\n").unwrap();
 
-        let applied = collect(&directories, UPDATE_STEPS);
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].version, 5);
         assert!(
@@ -1072,12 +1208,78 @@ mod tests {
         std::fs::write(&config_path, original).unwrap();
         std::fs::write(stamp_path(&directories), "4\n").unwrap();
 
-        let applied = collect(&directories, UPDATE_STEPS);
+        let applied = collect(&directories, &UPDATE_STEPS[..5]);
         assert_eq!(applied.len(), 1);
         assert_eq!(
             applied[0].did.as_deref(),
             Some("no plugins.ide entry in config.yaml")
         );
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    }
+
+    #[test]
+    fn step_six_migrates_tx_assistant_extensions_and_records() {
+        let (_root, directories) = used_layout();
+        let old_fragment = directories
+            .config
+            .join("harness/roles/TX-ASSISTANT.d/worker-engines.md");
+        std::fs::create_dir_all(old_fragment.parent().unwrap()).unwrap();
+        std::fs::write(&old_fragment, "Use neon.\n").unwrap();
+        let old_local = directories
+            .config
+            .join("harness/roles/TX-ASSISTANT.local.md");
+        std::fs::write(&old_local, "Local note.\n").unwrap();
+
+        let assistant_record = directories
+            .data
+            .join("agents/00000000-0000-4000-8000-000000000001/agent.json");
+        std::fs::create_dir_all(assistant_record.parent().unwrap()).unwrap();
+        std::fs::write(
+            &assistant_record,
+            r#"{"version":2,"id":"00000000-0000-4000-8000-000000000001","name":"tx-assistant","roles":["COMMON","TX-ASSISTANT"],"definition":{"agent":"developer"}}"#,
+        )
+        .unwrap();
+        let worker_record = directories
+            .data
+            .join("agents/00000000-0000-4000-8000-000000000002/agent.json");
+        std::fs::create_dir_all(worker_record.parent().unwrap()).unwrap();
+        let original_worker = r#"{"version":2,"id":"00000000-0000-4000-8000-000000000002","name":"dev","roles":[],"definition":{"agent":"developer"}}"#;
+        std::fs::write(&worker_record, original_worker).unwrap();
+        std::fs::write(stamp_path(&directories), "5\n").unwrap();
+
+        let applied = collect(&directories, UPDATE_STEPS);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].version, 6);
+        assert!(applied[0].outcome.respawn_agents);
+        assert!(!old_fragment.exists());
+        assert!(!old_local.exists());
+        assert_eq!(
+            std::fs::read_to_string(
+                directories
+                    .config
+                    .join("harness/agents/tx-assistant.d/worker-engines.md")
+            )
+            .unwrap(),
+            "Use neon.\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                directories
+                    .config
+                    .join("harness/agents/tx-assistant.local.md")
+            )
+            .unwrap(),
+            "Local note.\n"
+        );
+
+        let migrated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&assistant_record).unwrap()).unwrap();
+        assert_eq!(migrated["roles"], serde_json::json!([]));
+        assert_eq!(migrated["definition"]["agent"], "tx-assistant");
+        assert_eq!(
+            std::fs::read_to_string(&worker_record).unwrap(),
+            original_worker
+        );
+        assert!(collect(&directories, UPDATE_STEPS).is_empty());
     }
 }

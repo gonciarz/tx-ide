@@ -26,10 +26,10 @@ use crate::settings::{Desktop, Finished, Settings};
 
 pub const PLUGIN_ID: &str = "attention";
 
-/// What marks the assistant's session: `tx_assistant::TAG` and `ROLE`, repeated here as the
-/// home does, so that this plugin does not link the assistant.
+/// What marks the assistant's session: `tx_assistant::TAG` and `AGENT_DEFINITION`, repeated here
+/// as the home does, so that this plugin does not link the assistant.
 const ASSISTANT_TAG: &str = "tx-system";
-const ASSISTANT_ROLE: &str = "TX-ASSISTANT";
+const ASSISTANT_DEFINITION: &str = "tx-assistant";
 
 const USAGE: &str = "attention [ls [--json] | next <client> | clear]   the agents that need the operator; next shows the first (prefix+Space)";
 const NOBODY: &str = "no agent needs you";
@@ -62,7 +62,10 @@ fn failed(error: impl std::fmt::Display) -> VerbError {
 
 fn is_assistant(agent: &Agent) -> bool {
     agent.tags.iter().any(|tag| tag == ASSISTANT_TAG)
-        && agent.roles.iter().any(|role| role == ASSISTANT_ROLE)
+        && agent
+            .definition
+            .as_ref()
+            .is_some_and(|choice| choice.agent == ASSISTANT_DEFINITION)
 }
 
 /// Whether the operator started `agent`: nobody did it for them, or the assistant did.

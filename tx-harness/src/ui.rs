@@ -26,8 +26,8 @@ use crate::edit::{self, AgentListField};
 use crate::ui_preview::{NvimBridge, render_markdown};
 use crate::{
     DefinitionChoice, Harness, HarnessError, MCP_FILE, McpServer, ROLES_DIR, ROLE_SUFFIX,
-    SKILLS_DIR, SKILL_FILE, SkillProvider, is_bare_name, read_agent, read_mcp, read_role,
-    read_skill,
+    SKILLS_DIR, SKILL_FILE, SkillProvider, is_bare_name, read_agent, read_agent_fragment,
+    read_mcp, read_role, read_skill,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -119,13 +119,21 @@ struct AgentColumn {
     name: String,
     description: String,
     path: PathBuf,
+    fragment_paths: Vec<PathBuf>,
+    local_paths: Vec<PathBuf>,
     in_writable: bool,
     has_lower: bool,
     roles: Vec<String>,
     tools: Vec<String>,
     mcp_servers: Vec<String>,
     skills: Vec<String>,
-    /// Skill name -> role name that grants it.
+    /// Role name -> agent fragment label that grants it.
+    inherited_roles: BTreeMap<String, String>,
+    /// Tool name -> agent fragment label that grants it.
+    inherited_tools: BTreeMap<String, String>,
+    /// MCP server name -> agent fragment label that grants it.
+    inherited_mcp_servers: BTreeMap<String, String>,
+    /// Skill name -> role name or agent fragment label that grants it.
     inherited_skills: BTreeMap<String, String>,
     parse_error: Option<String>,
 }
@@ -139,6 +147,50 @@ impl AgentColumn {
         } else {
             "default"
         }
+    }
+
+    fn has_extensions(&self) -> bool {
+        !self.fragment_paths.is_empty() || !self.local_paths.is_empty()
+    }
+
+    fn has_role(&self, name: &str) -> bool {
+        self.roles.iter().any(|role| role == name) || self.inherited_roles.contains_key(name)
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool == name) || self.inherited_tools.contains_key(name)
+    }
+
+    fn has_mcp(&self, name: &str) -> bool {
+        self.mcp_servers.iter().any(|server| server == name)
+            || self.inherited_mcp_servers.contains_key(name)
+    }
+
+    fn inherited_source(&self, section: SectionKind, name: &str) -> Option<&str> {
+        match section {
+            SectionKind::Roles => self.inherited_roles.get(name).map(String::as_str),
+            SectionKind::Tools => self.inherited_tools.get(name).map(String::as_str),
+            SectionKind::Mcp => self.inherited_mcp_servers.get(name).map(String::as_str),
+            SectionKind::Skills => self.inherited_skills.get(name).map(String::as_str),
+        }
+    }
+}
+
+fn fragment_label(path: &Path, is_local: bool) -> String {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if is_local {
+        return file_name;
+    }
+    match path
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy())
+    {
+        Some(directory) => format!("{directory}/{file_name}"),
+        None => file_name,
     }
 }
 
@@ -335,7 +387,10 @@ impl App {
     /// for initial `nvim` startup before `preview_dir` exists).
     fn resolve_direct_preview_path(&self, target: PreviewTarget) -> Option<PathBuf> {
         match target {
-            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Agent => self
+                .focused_agent()
+                .filter(|agent| !agent.has_extensions())
+                .map(|agent| agent.path.clone()),
             PreviewTarget::Row => {
                 let item = self.focused_item()?;
                 match item.section {
@@ -368,7 +423,19 @@ impl App {
         }
         let target = self.preview_target;
         let path = match target {
-            PreviewTarget::Agent => self.focused_agent().map(|agent| agent.path.clone()),
+            PreviewTarget::Agent => {
+                let Some(agent) = self.focused_agent() else {
+                    return;
+                };
+                if !agent.has_extensions() {
+                    Some(agent.path.clone())
+                } else {
+                    let (_, markdown) = self.build_agent_markdown();
+                    self.nvim.as_ref().and_then(|bridge| {
+                        bridge.write_preview_file(&format!("agent-{}.md", agent.name), &markdown)
+                    })
+                }
+            }
             PreviewTarget::Row => {
                 let Some(item) = self.focused_item().cloned() else {
                     return;
@@ -454,7 +521,7 @@ impl App {
                         .snapshot
                         .agents
                         .iter()
-                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .filter(|agent| agent.has_role(&item.name))
                         .map(|agent| agent.name.as_str())
                         .collect();
                     out.push_str(&format!(
@@ -512,7 +579,7 @@ impl App {
                             .snapshot
                             .agents
                             .iter()
-                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .filter(|agent| agent.has_mcp(&item.name))
                             .map(|agent| agent.name.as_str())
                             .collect();
                         out.push_str(&format!(
@@ -602,7 +669,7 @@ impl App {
                         .snapshot
                         .agents
                         .iter()
-                        .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                        .filter(|agent| agent.has_tool(&item.name))
                         .map(|agent| agent.name.as_str())
                         .collect();
                     let engine_label = item.engine.as_deref().unwrap_or(CLAUDE_ENGINE);
@@ -629,6 +696,64 @@ impl App {
         let mut out = String::new();
         if let Some(error) = &agent.parse_error {
             out.push_str(&format!("# Agent: {}\n\nError: {error}\n", agent.name));
+        } else if agent.has_extensions() {
+            match self.options.harness.agent(&agent.name) {
+                Ok(merged) => {
+                    out.push_str(&format!("# Agent: {}\n\n", merged.name));
+                    out.push_str(&format!("- **Source:** `{}`\n", merged.path.display()));
+                    if !merged.fragment_paths.is_empty() {
+                        let fragments: Vec<String> = merged
+                            .fragment_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Drop-in fragments:** {}\n", fragments.join(", ")));
+                    }
+                    if !merged.local_paths.is_empty() {
+                        let locals: Vec<String> = merged
+                            .local_paths
+                            .iter()
+                            .map(|path| format!("`{}`", compact_path(path)))
+                            .collect();
+                        out.push_str(&format!("- **Local extensions:** {}\n", locals.join(", ")));
+                    }
+                    out.push_str(&format!(
+                        "- **Roles:** {}\n",
+                        if merged.roles.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            merged.roles.join(", ")
+                        }
+                    ));
+                    out.push_str(&format!(
+                        "- **Skills:** {}\n",
+                        if merged.skills.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            merged.skills.join(", ")
+                        }
+                    ));
+                    out.push_str(&format!(
+                        "- **Tools:** {}\n",
+                        if merged.tools.is_empty() {
+                            "(none)".to_owned()
+                        } else {
+                            merged.tools.join(", ")
+                        }
+                    ));
+                    if !merged.mcp_servers.is_empty() {
+                        out.push_str(&format!("- **MCP:** {}\n", merged.mcp_servers.join(", ")));
+                    }
+                    out.push_str("\n---\n\n");
+                    out.push_str(&merged.prompt);
+                    if !merged.prompt.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                Err(error) => {
+                    out.push_str(&format!("# Agent: {}\n\nError: {error}\n", agent.name));
+                }
+            }
         } else {
             match fs::read_to_string(&agent.path) {
                 Ok(raw) => out.push_str(&raw),
@@ -702,7 +827,11 @@ impl App {
                 self.snapshot.live_claude_tools = discovery.claude_tools.clone();
                 let mut merged = discovery.claude_tools;
                 for agent in &self.snapshot.agents {
-                    for tool in &agent.tools {
+                    for tool in agent
+                        .tools
+                        .iter()
+                        .chain(agent.inherited_tools.keys())
+                    {
                         merged.entry(tool.clone()).or_insert_with(|| {
                             known_claude_tool_description(tool)
                                 .unwrap_or("Tool referenced by agent definition")
@@ -727,7 +856,7 @@ impl App {
         let mut enabled = Vec::new();
         let mut disabled = Vec::new();
         for (name, description) in &self.snapshot.discovered_tools {
-            if agent.tools.iter().any(|tool| tool == name) {
+            if agent.has_tool(name) {
                 enabled.push((name.as_str(), description.as_str()));
             } else {
                 disabled.push((name.as_str(), description.as_str()));
@@ -953,6 +1082,8 @@ impl App {
             RowKind::Role => {
                 if agent.roles.iter().any(|name| name == &item.name) {
                     CellState::Direct
+                } else if agent.inherited_roles.contains_key(&item.name) {
+                    CellState::Inherited
                 } else {
                     CellState::Off
                 }
@@ -966,7 +1097,7 @@ impl App {
                     .snapshot
                     .discovered_tools
                     .keys()
-                    .filter(|tool| agent.tools.iter().any(|name| name == *tool))
+                    .filter(|tool| agent.has_tool(tool))
                     .count();
                 if enabled_count == 0 {
                     CellState::Off
@@ -979,6 +1110,8 @@ impl App {
             RowKind::Tool => {
                 if agent.tools.iter().any(|name| name == &item.name) {
                     CellState::Direct
+                } else if agent.inherited_tools.contains_key(&item.name) {
+                    CellState::Inherited
                 } else {
                     CellState::Off
                 }
@@ -986,6 +1119,8 @@ impl App {
             RowKind::Mcp => {
                 if agent.mcp_servers.iter().any(|name| name == &item.name) {
                     CellState::Direct
+                } else if agent.inherited_mcp_servers.contains_key(&item.name) {
+                    CellState::Inherited
                 } else {
                     CellState::Off
                 }
@@ -1170,17 +1305,27 @@ impl App {
             return;
         }
 
-        if item.section == SectionKind::Skills
-            && !agent.skills.iter().any(|name| name == &item.name)
-            && let Some(role) = agent.inherited_skills.get(&item.name)
+        let is_direct = match item.section {
+            SectionKind::Roles => agent.roles.iter().any(|name| name == &item.name),
+            SectionKind::Tools => agent.tools.iter().any(|name| name == &item.name),
+            SectionKind::Mcp => agent.mcp_servers.iter().any(|name| name == &item.name),
+            SectionKind::Skills => agent.skills.iter().any(|name| name == &item.name),
+        };
+        if !is_direct
+            && let Some(source) = agent.inherited_source(item.section, &item.name)
         {
-            self.set_status(
+            let hint = if item.section == SectionKind::Skills && !source.ends_with(".md") {
                 format!(
-                    "{} is inherited from role {role} — toggle {role} above to change it",
+                    "{} is inherited from role {source} — toggle {source} above to change it",
                     item.name
-                ),
-                false,
-            );
+                )
+            } else {
+                format!(
+                    "{} is added by drop-in extension {source} — edit that fragment to change it",
+                    item.label
+                )
+            };
+            self.set_status(hint, false);
             return;
         }
 
@@ -1269,7 +1414,7 @@ impl App {
                         .snapshot
                         .agents
                         .iter()
-                        .filter(|agent| agent.roles.iter().any(|name| name == &item.name))
+                        .filter(|agent| agent.has_role(&item.name))
                         .map(|agent| agent.name.as_str())
                         .collect();
                     lines.push(format!(
@@ -1369,7 +1514,7 @@ impl App {
                             .snapshot
                             .agents
                             .iter()
-                            .filter(|agent| agent.mcp_servers.iter().any(|name| name == &item.name))
+                            .filter(|agent| agent.has_mcp(&item.name))
                             .map(|agent| agent.name.as_str())
                             .collect();
                         lines.push(format!(
@@ -1467,7 +1612,7 @@ impl App {
                         .snapshot
                         .agents
                         .iter()
-                        .filter(|agent| agent.tools.iter().any(|name| name == &item.name))
+                        .filter(|agent| agent.has_tool(&item.name))
                         .map(|agent| agent.name.as_str())
                         .collect();
                     lines.push(format!(
@@ -1513,6 +1658,22 @@ impl App {
         };
         let mut lines = Vec::new();
         lines.push(format!("source:  {} ({})", agent.path.display(), agent.origin_tag()));
+        if !agent.fragment_paths.is_empty() {
+            let fragments: Vec<String> = agent
+                .fragment_paths
+                .iter()
+                .map(|path| compact_path(path))
+                .collect();
+            lines.push(format!("fragments: {}", fragments.join(", ")));
+        }
+        if !agent.local_paths.is_empty() {
+            let locals: Vec<String> = agent
+                .local_paths
+                .iter()
+                .map(|path| compact_path(path))
+                .collect();
+            lines.push(format!("local:   {}", locals.join(", ")));
+        }
         lines.push(format!("desc:    {}", agent.description));
         lines.push(String::new());
         if let Some(error) = &agent.parse_error {
@@ -1521,12 +1682,18 @@ impl App {
             let choice = DefinitionChoice::new(&agent.name);
             match self.options.harness.resolve_agent(&choice, &[]) {
                 Ok(resolved) => {
+                    let all_roles: Vec<&str> = agent
+                        .roles
+                        .iter()
+                        .map(String::as_str)
+                        .chain(agent.inherited_roles.keys().map(String::as_str))
+                        .collect();
                     lines.push(format!(
                         "roles:   {}",
-                        if agent.roles.is_empty() {
+                        if all_roles.is_empty() {
                             "(none)".to_owned()
                         } else {
-                            agent.roles.join(", ")
+                            all_roles.join(", ")
                         }
                     ));
                     lines.push(format!(
@@ -2364,8 +2531,12 @@ impl App {
                     let is_selected = *index == self.selected_agent;
                     let marker = if agent.parse_error.is_some() {
                         " !"
+                    } else if agent.in_writable && agent.has_extensions() {
+                        " *+"
                     } else if agent.in_writable {
                         " *"
+                    } else if agent.has_extensions() {
+                        " +"
                     } else {
                         ""
                     };
@@ -2571,7 +2742,7 @@ impl App {
                 .snapshot
                 .discovered_tools
                 .keys()
-                .filter(|tool| agent.tools.iter().any(|name| name == *tool))
+                .filter(|tool| agent.has_tool(tool))
                 .count();
             return format!(
                 "[{enabled}/{}] {}",
@@ -2579,10 +2750,8 @@ impl App {
                 item.description
             );
         }
-        if item.section == SectionKind::Skills
-            && let Some(role) = agent.inherited_skills.get(&item.name)
-        {
-            return format!("[from {role}] {}", item.description);
+        if let Some(source) = agent.inherited_source(item.section, &item.name) {
+            return format!("[from {source}] {}", item.description);
         }
         if item.section == SectionKind::Mcp
             && let Some(tools) = self.snapshot.mcp_tools.get(&item.name)
@@ -3019,6 +3188,63 @@ fn load_snapshot(
         let has_lower = paths.iter().any(|path| path != &expected_writable);
         match read_agent(&winning) {
             Ok(definition) => {
+                let mut fragment_paths = Vec::new();
+                let mut local_paths = Vec::new();
+                let mut inherited_roles = BTreeMap::new();
+                let mut inherited_tools = BTreeMap::new();
+                let mut inherited_mcp_servers = BTreeMap::new();
+                let mut inherited_skills = BTreeMap::new();
+                let mut parse_error = None;
+
+                if let Ok((_, extensions)) = harness.agent_extension_paths(&name) {
+                    for (is_local, ext_path) in extensions {
+                        let label = fragment_label(&ext_path, is_local);
+                        if is_local {
+                            local_paths.push(ext_path.clone());
+                        } else {
+                            fragment_paths.push(ext_path.clone());
+                        }
+                        match read_agent_fragment(&ext_path) {
+                            Ok(fragment) => {
+                                for role in fragment.roles {
+                                    if !definition.roles.contains(&role) {
+                                        inherited_roles.entry(role).or_insert_with(|| label.clone());
+                                    }
+                                }
+                                for tool in fragment.tools {
+                                    discovered_tools.entry(tool.clone()).or_insert_with(|| {
+                                        known_claude_tool_description(&tool)
+                                            .unwrap_or("Tool referenced by agent definition")
+                                            .to_owned()
+                                    });
+                                    if !definition.tools.contains(&tool) {
+                                        inherited_tools.entry(tool).or_insert_with(|| label.clone());
+                                    }
+                                }
+                                for server in fragment.mcp_servers {
+                                    if !definition.mcp_servers.contains(&server) {
+                                        inherited_mcp_servers
+                                            .entry(server)
+                                            .or_insert_with(|| label.clone());
+                                    }
+                                }
+                                for skill in fragment.skills {
+                                    if !definition.skills.contains(&skill) {
+                                        inherited_skills
+                                            .entry(skill)
+                                            .or_insert_with(|| label.clone());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if parse_error.is_none() {
+                                    parse_error = Some(error.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
                 for tool in &definition.tools {
                     discovered_tools.entry(tool.clone()).or_insert_with(|| {
                         known_claude_tool_description(tool)
@@ -3026,8 +3252,7 @@ fn load_snapshot(
                             .to_owned()
                     });
                 }
-                let mut inherited_skills = BTreeMap::new();
-                for role_name in &definition.roles {
+                for role_name in definition.roles.iter().chain(inherited_roles.keys()) {
                     if let Some(granted) = role_skills_cache.get(role_name) {
                         for skill in granted {
                             inherited_skills
@@ -3040,14 +3265,19 @@ fn load_snapshot(
                     name,
                     description: definition.description,
                     path: winning,
+                    fragment_paths,
+                    local_paths,
                     in_writable,
                     has_lower,
                     roles: definition.roles,
                     tools: definition.tools,
                     mcp_servers: definition.mcp_servers,
                     skills: definition.skills,
+                    inherited_roles,
+                    inherited_tools,
+                    inherited_mcp_servers,
                     inherited_skills,
-                    parse_error: None,
+                    parse_error,
                 });
             }
             Err(error) => {
@@ -3055,12 +3285,17 @@ fn load_snapshot(
                     name,
                     description: "(invalid — press e to fix)".to_owned(),
                     path: winning,
+                    fragment_paths: Vec::new(),
+                    local_paths: Vec::new(),
                     in_writable,
                     has_lower,
                     roles: Vec::new(),
                     tools: Vec::new(),
                     mcp_servers: Vec::new(),
                     skills: Vec::new(),
+                    inherited_roles: BTreeMap::new(),
+                    inherited_tools: BTreeMap::new(),
+                    inherited_mcp_servers: BTreeMap::new(),
                     inherited_skills: BTreeMap::new(),
                     parse_error: Some(error.message),
                 });
@@ -3528,5 +3763,73 @@ mcp locked:
         assert!(matches!(app.mode, Mode::Overlay { ref title, .. } if title.contains("Help")));
         app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn agent_dropin_capabilities_render_as_inherited_and_compose_preview() {
+        let shipped = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        write_file(&shipped.path().join("roles/COMMON.md"), "Common.\n");
+        write_file(
+            &shipped.path().join("skills/tx-tune/SKILL.md"),
+            "---\nname: tx-tune\ndescription: Tune skill\n---\nTune instructions.\n",
+        );
+        write_file(
+            &shipped.path().join("agents/developer.md"),
+            "---\nname: developer\ndescription: Dev\ntools: [Read]\nroles: [COMMON]\n---\nBase prompt.\n",
+        );
+        write_file(
+            &project.path().join("agents/developer.d/tx-ide.md"),
+            "---\nskills: [tx-tune]\ntools: [Bash]\n---\nRepo conventions.\n",
+        );
+
+        let harness = Harness::new([shipped.path().to_path_buf(), project.path().to_path_buf()]);
+        let mut app = App::new(UiOptions {
+            harness,
+            writable_root: project.path().to_path_buf(),
+            tools_command: None,
+            nvim_server: None,
+            nvim_pane: false,
+            nvim_args: Vec::new(),
+        })
+        .unwrap();
+
+        let agent = &app.snapshot.agents[0];
+        assert!(agent.has_extensions());
+        assert_eq!(
+            agent.inherited_skills.get("tx-tune").map(String::as_str),
+            Some("developer.d/tx-ide.md")
+        );
+        assert_eq!(
+            agent.inherited_tools.get("Bash").map(String::as_str),
+            Some("developer.d/tx-ide.md")
+        );
+
+        let skill_index = app
+            .rows
+            .iter()
+            .position(|row| matches!(row, MatrixRow::Item(item) if item.section == SectionKind::Skills && item.name == "tx-tune"))
+            .unwrap();
+        app.focus = FocusPane::Capabilities;
+        app.selected_row = skill_index;
+        assert_eq!(
+            app.cell_state(&app.snapshot.agents[0], app.focused_item().unwrap()),
+            CellState::Inherited
+        );
+
+        // Toggling a drop-in capability explains its source instead of writing to the base file.
+        app.toggle_focused_cell();
+        assert!(!project.path().join("agents/developer.md").exists());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|status| status.text.contains("developer.d/tx-ide.md"))
+        );
+
+        // Agent markdown preview composes base + fragment paths + merged prompt.
+        let (_, markdown) = app.build_agent_markdown();
+        assert!(markdown.contains("Drop-in fragments"), "{markdown}");
+        assert!(markdown.contains("Base prompt."), "{markdown}");
+        assert!(markdown.contains("Repo conventions."), "{markdown}");
     }
 }

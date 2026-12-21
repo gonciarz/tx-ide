@@ -304,8 +304,10 @@ fn update_materialises_resources() {
     for role in [
         "harness/roles/COMMON.md",
         "harness/agents/developer.md",
+        "harness/agents/developer.d/dev.md",
         "harness/agents/layout-author.md",
-        "harness/roles/TX-ASSISTANT.md",
+        "harness/agents/tx-assistant.md",
+        "harness/agents/tx-assistant.d/tune.md",
         "harness/skills/tx-sessions/SKILL.md",
         "harness/skills/tx-tune/SKILL.md",
         "harness/mcp.json",
@@ -1117,7 +1119,8 @@ fn ui_attach_lands_on_the_home_tui_and_the_assistant_comes_up_behind_it() {
     let cwd = std::path::PathBuf::from(json["working_directory"].as_str().unwrap());
     assert!(cwd.starts_with(cli.worktrees_dir()), "{cwd:?}");
     assert!(cwd.ends_with("home--tx-assistant"), "{cwd:?}");
-    assert_eq!(json["roles"], serde_json::json!(["COMMON", "TX-ASSISTANT"]));
+    assert_eq!(json["roles"], serde_json::json!([]));
+    assert_eq!(json["definition"]["agent"], "tx-assistant");
     assert_eq!(cli.ok(&["ls", "--tag", "tx-system"]).lines().count(), 1);
 }
 
@@ -1143,7 +1146,11 @@ fn ui_attach_without_the_roles_installed_shows_the_failed_assistant() {
         "the header never reported the failed warm:\n{}",
         home_pane(&cli)
     );
-    assert!(home_pane(&cli).contains("COMMON"), "{}", home_pane(&cli));
+    let failure = std::fs::read_to_string(cli.state().join("plugins/assistant/warm.failed")).unwrap();
+    assert!(
+        failure.contains("unknown agent \"tx-assistant\""),
+        "{failure:?}"
+    );
     assert_eq!(
         cli.run(&["show", "tx-assistant"], &[], "").status.code(),
         Some(1)

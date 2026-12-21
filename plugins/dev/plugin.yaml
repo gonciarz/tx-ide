@@ -11,5 +11,5 @@ verbs:
     args: [dev]
 
 resources:
-  - harness/roles/COMMON.d/dev.md
+  - harness/agents/developer.d/dev.md
   - harness/skills/tx-dev/SKILL.md

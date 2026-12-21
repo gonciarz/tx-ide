@@ -120,7 +120,7 @@ fn a_failed_warm_leaves_its_reason_in_the_plugin_dir() {
     assert_eq!(output.status.code(), Some(1));
     let reason = std::fs::read_to_string(&failure).unwrap();
     assert!(
-        reason.contains("unknown role \"TX-ASSISTANT\""),
+        reason.contains("unknown agent \"tx-assistant\""),
         "{reason:?}"
     );
     cli.ok(&["update"]);
@@ -145,7 +145,7 @@ fn a_failed_ask_leaves_its_reason_like_warm() {
     assert_eq!(output.status.code(), Some(1));
     let reason = std::fs::read_to_string(&failure).unwrap();
     assert!(
-        reason.contains("unknown role \"TX-ASSISTANT\""),
+        reason.contains("unknown agent \"tx-assistant\""),
         "{reason:?}"
     );
 }
@@ -188,7 +188,7 @@ fn warm_without_the_roles_installed_fails() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("unknown role \"TX-ASSISTANT\""),
+        stderr.contains("unknown agent \"tx-assistant\""),
         "{stderr:?}"
     );
     assert!(output.stdout.is_empty());

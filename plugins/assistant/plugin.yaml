@@ -18,4 +18,4 @@ verbs:
 
 resources:
   - keys/assistant.tmux
-  - harness/roles/TX-ASSISTANT.md
+  - harness/agents/tx-assistant.md

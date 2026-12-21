@@ -125,16 +125,18 @@ fn an_agent_waiting_on_the_operator_is_marked_until_it_works_again() {
 fn a_finished_turn_is_marked_for_the_agents_the_operator_started() {
     tx_tests::require_tmux!();
     let cli = Cli::new();
+    let assistant_def = cli.state().join("harness/agents/tx-assistant.md");
+    std::fs::create_dir_all(assistant_def.parent().unwrap()).unwrap();
     std::fs::write(
-        cli.dir.path().join("default-roles/TX-ASSISTANT.md"),
-        "stand-in role\n",
+        &assistant_def,
+        "---\nname: tx-assistant\ndescription: stand-in assistant\ntools: [Read]\n---\nStand-in.\n",
     )
     .unwrap();
     let own = cli.create("own");
     let worker = cli.create_with("worker", &["--parent", &own]);
     let assistant = cli.create_with(
         "assistant",
-        &["--role", "TX-ASSISTANT", "--tag", "tx-system"],
+        &["--agent", "tx-assistant", "--tag", "tx-system"],
     );
     let asked_for = cli.create_with("asked-for", &["--parent", &assistant]);
 

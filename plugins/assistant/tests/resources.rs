@@ -50,6 +50,7 @@ fn the_assistant_is_claude_with_common_and_its_role_in_its_own_repository() {
     let LaunchOptions::Agent {
         engine,
         profile,
+        definition,
         options,
         initial_prompt,
         ..
@@ -58,7 +59,11 @@ fn the_assistant_is_claude_with_common_and_its_role_in_its_own_repository() {
         panic!("an agent launch");
     };
     assert_eq!(engine, tx_core::EngineKind::CLAUDE);
-    assert_eq!(profile, ["COMMON", "TX-ASSISTANT"]);
+    assert!(profile.is_empty());
+    assert_eq!(
+        definition,
+        Some(tx_core::harness::DefinitionChoice::new("tx-assistant"))
+    );
     assert_eq!(options, serde_json::json!({"model": "opus", "effort": "2"}));
     assert_eq!(initial_prompt, tx_assistant::GREETING);
 }
@@ -71,17 +76,26 @@ fn a_disabled_plugin_has_no_verb() {
     assert!(core.verb("assistant").is_none());
 }
 
-fn plant_ended(core: &TxCore, id: &str, roles: &[&str], last_modified_at: f64) {
+fn plant_ended(
+    core: &TxCore,
+    id: &str,
+    roles: &[&str],
+    definition: Option<&str>,
+    last_modified_at: f64,
+) {
     let path = core
         .config()
         .agent_dir(&id.parse().unwrap())
         .join("agent.json");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let definition_json = definition
+        .map(|agent| serde_json::json!({ "agent": agent }))
+        .unwrap_or(serde_json::Value::Null);
     std::fs::write(
         path,
         serde_json::json!({
             "version": 2, "id": id, "name": id, "engine": "claude", "working_directory": "/",
-            "roles": roles, "state": "ended", "created_at": 1.0,
+            "roles": roles, "definition": definition_json, "state": "ended", "created_at": 1.0,
             "last_modified_at": last_modified_at,
             "tags": ["tx-system"], "parent_id": null,
         })
@@ -96,13 +110,14 @@ fn latest_ended_is_the_newest_ended_assistant() {
     assert_eq!(latest_ended(&core).unwrap(), None);
     let older = "00000000-0000-4000-8000-000000000001";
     let newer = "00000000-0000-4000-8000-000000000002";
-    plant_ended(&core, older, &["COMMON", "TX-ASSISTANT"], 10.0);
-    plant_ended(&core, newer, &["COMMON", "TX-ASSISTANT"], 20.0);
-    // Newer still, but not an assistant: no TX-ASSISTANT role.
+    plant_ended(&core, older, &[], Some("tx-assistant"), 10.0);
+    plant_ended(&core, newer, &[], Some("tx-assistant"), 20.0);
+    // Newer still, but not an assistant: developer definition.
     plant_ended(
         &core,
         "00000000-0000-4000-8000-000000000004",
         &["COMMON"],
+        Some("developer"),
         40.0,
     );
     assert_eq!(

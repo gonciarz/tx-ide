@@ -998,6 +998,8 @@ pub fn write_show(
                 "kind": "resolved",
                 "agent": agent.name,
                 "path": agent.path,
+                "fragment_paths": agent.fragment_paths,
+                "local_paths": agent.local_paths,
                 "roles": roles,
                 "tools": resolved.tools,
                 "disallowed_tools": resolved.disallowed_tools,
@@ -1016,6 +1018,12 @@ pub fn write_show(
         }
         let _ = writeln!(out, "agent: {}", agent.name);
         let _ = writeln!(out, "path: {}", agent.path.display());
+        for fragment in &agent.fragment_paths {
+            let _ = writeln!(out, "fragment: {}", fragment.display());
+        }
+        for local in &agent.local_paths {
+            let _ = writeln!(out, "local: {}", local.display());
+        }
         if !roles.is_empty() {
             let _ = writeln!(out, "roles: {}", roles.join(", "));
         }
@@ -1074,6 +1082,8 @@ pub fn write_show(
                 "name": agent.name,
                 "description": agent.description,
                 "path": agent.path,
+                "fragment_paths": agent.fragment_paths,
+                "local_paths": agent.local_paths,
                 "roles": agent.roles,
                 "tools": agent.tools,
                 "disallowed_tools": agent.disallowed_tools,
@@ -1092,6 +1102,12 @@ pub fn write_show(
             let _ = writeln!(out, "name: {}", agent.name);
             let _ = writeln!(out, "description: {}", agent.description);
             let _ = writeln!(out, "path: {}", agent.path.display());
+            for fragment in &agent.fragment_paths {
+                let _ = writeln!(out, "fragment: {}", fragment.display());
+            }
+            for local in &agent.local_paths {
+                let _ = writeln!(out, "local: {}", local.display());
+            }
             if !agent.roles.is_empty() {
                 let _ = writeln!(out, "roles: {}", agent.roles.join(", "));
             }

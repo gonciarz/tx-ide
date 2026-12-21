@@ -1,11 +1,10 @@
 //! Drawing the timeline: axis with activity legend, group bands, single-row swimlanes using
-//! solid continuous lines (`━` single track, `═` two overlapping tracks, `≡` all three tracks),
-//! message arrows, and the footer. The axis is anchored at now: the red `┃` carries the clock
-//! time, ticks to its left read as offsets from it (`-5m`, `-1h`, `-2d`). Active tracks are
-//! colored semantically: green working, cyan shell, blue subagent, amber needs-you, bright white
-//! 3-way overlap; idle draws dim dotted `╌`, ended draws `×`, now draws red `┃`; a working
-//! session has a `●` in a one-column gutter beyond the time axis. A message is a `•` on the
-//! sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
+//! solid semantic bars (`━` active, `╌` idle), message arrows, and the footer. The axis is
+//! anchored at now: the red `┃` carries the clock time, ticks to its left read as offsets from
+//! it (`-5m`, `-1h`, `-2d`). Active bars are colored by priority (`needs you` amber > `working`
+//! green > `subagent` blue > `shell` cyan); idle draws dim dotted `╌`, ended draws `×`, now
+//! draws red `┃`; a working session has a `●` in a one-column gutter beyond the time axis.
+//! A message is a `•` on the sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -187,8 +186,6 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
             ("-", theme.style(Role::Accent), "subagent"),
             ("-", operator_bar_style(theme, Modifier::empty()), "needs you"),
             (".", theme.style(Role::Muted), "idle"),
-            ("=", theme.style(Role::Muted), "2x"),
-            ("#", theme.style(Role::Text), "3x"),
         ]
     } else {
         [
@@ -197,8 +194,6 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
             ("━", theme.style(Role::Accent), "subagent"),
             ("━", operator_bar_style(theme, Modifier::empty()), "needs you"),
             ("╌", theme.style(Role::Muted), "idle"),
-            ("═", theme.style(Role::Muted), "2×"),
-            ("≡", theme.style(Role::Text), "3×"),
         ]
     };
     let mut x = app.geometry.axis.x;
@@ -401,24 +396,8 @@ fn span_overlaps(span: &ActivitySpan, minute: f64, next: f64) -> bool {
     span.end > minute && span.start < next
 }
 
-/// Returns `(glyph, role)` for the 3 collapsed activity tracks (`working`, `shell`, `subagent`)
-/// using solid continuous horizontal bars: `━` for 1 track, `═` for 2 overlapping tracks, `≡`
-/// for all 3 tracks (ASCII fallbacks `-`, `=`, `#`).
-fn solid_bar_cell(working: bool, shell: bool, subagent: bool, ascii: bool) -> (&'static str, Role) {
-    match (working, shell, subagent) {
-        (true, false, false) => (if ascii { "-" } else { "━" }, Role::Working),
-        (false, true, false) => (if ascii { "-" } else { "━" }, Role::Info),
-        (false, false, true) => (if ascii { "-" } else { "━" }, Role::Accent),
-        (true, true, false) => (if ascii { "=" } else { "═" }, Role::Info),
-        (true, false, true) => (if ascii { "=" } else { "═" }, Role::Accent),
-        (false, true, true) => (if ascii { "=" } else { "═" }, Role::Accent),
-        (true, true, true) => (if ascii { "#" } else { "≡" }, Role::Text),
-        (false, false, false) => unreachable!("caller checks at least one track is active"),
-    }
-}
-
 fn is_activity_bar(symbol: &str) -> bool {
-    matches!(symbol, "━" | "═" | "≡" | "-" | "=" | "#")
+    matches!(symbol, "━" | "-")
 }
 
 fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
@@ -506,13 +485,13 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         }
     }
 
-    // Single-row solid multi-track bar: `━` (1 track), `═` (2 overlapping), `≡` (all 3);
-    // amber `━` needs you; dim dotted `╌` idle.
+    // Single-row semantic bar by priority: needs you > working > subagent > shell > dotted idle.
     let segments = app.segments(lane);
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
+    let bar_glyph = if ascii { "-" } else { "━" };
     let idle_glyph = if ascii { "." } else { "╌" };
-    let operator_glyph = if ascii { "-" } else { "━" };
     let idle_style = theme.style(Role::Muted).add_modifier(dim);
+    let working_style = theme.style(Role::Working).add_modifier(dim);
     let tail = lane.kill.unwrap_or(app.now);
     let first_segment = segments.first().map_or(lane.a, |segment| segment.0);
     let first = lane
@@ -533,25 +512,40 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         let working = segments
             .iter()
             .any(|(begin, end)| *end > minute && *begin < next);
-        let shell_wait = lane
-            .activities
-            .iter()
-            .any(|span| span.kind == ActivityKind::Shell && span_overlaps(span, minute, next));
         let subagent_wait = lane
             .activities
             .iter()
             .any(|span| span.kind == ActivityKind::Subagent && span_overlaps(span, minute, next));
+        let shell_wait = lane
+            .activities
+            .iter()
+            .any(|span| span.kind == ActivityKind::Shell && span_overlaps(span, minute, next));
         if operator_wait {
             put(
                 buffer,
                 x,
                 y,
-                operator_glyph,
+                bar_glyph,
                 activity_style(theme, ActivityKind::Operator, dim),
             );
-        } else if working || shell_wait || subagent_wait {
-            let (glyph, role) = solid_bar_cell(working, shell_wait, subagent_wait, ascii);
-            put(buffer, x, y, glyph, theme.style(role).add_modifier(dim));
+        } else if working {
+            put(buffer, x, y, bar_glyph, working_style);
+        } else if subagent_wait {
+            put(
+                buffer,
+                x,
+                y,
+                bar_glyph,
+                activity_style(theme, ActivityKind::Subagent, dim),
+            );
+        } else if shell_wait {
+            put(
+                buffer,
+                x,
+                y,
+                bar_glyph,
+                activity_style(theme, ActivityKind::Shell, dim),
+            );
         } else {
             put(buffer, x, y, idle_glyph, idle_style);
         }
@@ -806,7 +800,7 @@ mod tests {
         let text = buffer_text(buffer);
 
         assert!(
-            text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ═ 2×  ≡ 3×"),
+            text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle"),
             "{text}"
         );
         assert!(text.contains("● ✦ agy-dev"), "{text}");
@@ -822,24 +816,14 @@ mod tests {
             .lines()
             .position(|line| line.contains("● ✦ agy-dev"))
             .unwrap() as u16;
-        // At t=12: working + shell -> `═` (Role::Info).
+        // At t=12: working overlaps shell -> working wins (`━`, Role::Working).
         let work_shell_col = app.geometry.canvas.x + app.column_of(12.0) as u16;
-        assert_eq!(buffer[(work_shell_col, agy_row)].symbol(), "═");
+        assert_eq!(buffer[(work_shell_col, agy_row)].symbol(), "━");
         assert_eq!(
             buffer[(work_shell_col, agy_row)].fg,
-            theme.style(Role::Info).fg.unwrap_or(Color::Reset)
+            theme.style(Role::Working).fg.unwrap_or(Color::Reset)
         );
-        // At t=16: working + shell + subagent -> `≡` (Role::Text).
-        let all_three_col = app.geometry.canvas.x + app.column_of(16.0) as u16;
-        assert_eq!(buffer[(all_three_col, agy_row)].symbol(), "≡");
-        // At t=19: working + subagent -> `═` (Role::Accent).
-        let work_sub_col = app.geometry.canvas.x + app.column_of(19.0) as u16;
-        assert_eq!(buffer[(work_sub_col, agy_row)].symbol(), "═");
-        assert_eq!(
-            buffer[(work_sub_col, agy_row)].fg,
-            theme.style(Role::Accent).fg.unwrap_or(Color::Reset)
-        );
-        // At t=23: subagent only -> `━` (Role::Accent).
+        // At t=23: main agent not working, subagent running -> subagent (`━`, Role::Accent).
         let sub_only_col = app.geometry.canvas.x + app.column_of(23.0) as u16;
         assert_eq!(buffer[(sub_only_col, agy_row)].symbol(), "━");
         assert_eq!(

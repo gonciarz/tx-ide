@@ -1,4 +1,4 @@
-━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ═ 2×  ≡ 3×                                                 now 12:00┃
+━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle                                                             now 12:00┃
                             -4h        -3h30      -3h         -2h30      -2h        -1h30       -1h        -30m       ┃
                             ┬──────────┬──────────┬───────────┬──────────┬──────────┬───────────┬──────────┬──────────┃
 BETA (1)                                                                                                              ┃

@@ -1,0 +1,15 @@
+api: 1
+id: dev
+description: "Developer toolkit for tx-ide: isolated TX_APPNAME dev instances with worktree binary overlays."
+tier: extra
+needs: [tmux, git]
+
+verbs:
+  - name: dev
+    usage: "dev create|ls|stop|rm ...   create and manage isolated TX_APPNAME dev instances"
+    bin: tx-dev
+    args: [dev]
+
+resources:
+  - harness/roles/COMMON.d/dev.md
+  - harness/skills/tx-dev/SKILL.md

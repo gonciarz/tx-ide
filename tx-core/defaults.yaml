@@ -27,3 +27,6 @@ trusted_projects: []
 # Each open remote pane is one session on a shared SSH connection: raise the host's sshd
 # `MaxSessions` (default 10) above the number of panes you keep open.
 remotes: {}
+
+# Base environment variables applied to plugin programs and agent sessions of this instance.
+env: {}

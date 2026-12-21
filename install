@@ -55,6 +55,10 @@ set -u -o pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd -P)"
 HOME_DIR="${HOME%/}"
+# If TX_APPNAME was changed away from the instance that exported TX_*_DIR, ignore inherited dirs.
+if [[ -n "${TX_ORIGIN_APPNAME:-}" && "${TX_APPNAME:-tx-ide}" != "$TX_ORIGIN_APPNAME" ]]; then
+  unset TX_CONFIG_DIR TX_DATA_DIR TX_STATE_DIR TX_CACHE_DIR TX_RUN_DIR TX_TMUX_SOCKET
+fi
 # tx's data dir (the five-directory rule of `tx help`): agent worktrees live under its worktrees/.
 TX_DATA="${TX_DATA_DIR:-${XDG_DATA_HOME:-$HOME_DIR/.local/share}/${TX_APPNAME:-tx-ide}}"
 # Physical, like $REPO, so a symlinked /tmp or home compares equal.

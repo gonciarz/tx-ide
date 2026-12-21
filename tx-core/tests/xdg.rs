@@ -49,7 +49,8 @@ impl Sandbox {
             .env_remove("TMUX")
             .env_remove("TX_SESSION_ID")
             .env_remove("TX_TMUX_SOCKET")
-            .env_remove("TX_APPNAME");
+            .env_remove("TX_APPNAME")
+            .env_remove("TX_ORIGIN_APPNAME");
         for key in [
             "TX_CONFIG_DIR",
             "TX_DATA_DIR",
@@ -275,6 +276,7 @@ fn a_session_carries_every_directory_and_the_application_name() {
         assert_eq!(PathBuf::from(get(key)), expected, "{key}");
     }
     assert_eq!(get("TX_APPNAME"), "tx-qa-13");
+    assert_eq!(get("TX_ORIGIN_APPNAME"), "tx-qa-13");
     // The `tx` that launched it, for the command lines its plugins build.
     assert_eq!(
         PathBuf::from(get("TX_BIN")),
@@ -440,4 +442,35 @@ fn the_plugin_roots_default_to_the_shipped_directory_then_the_users_own() {
         ),
         [pair("fourth", "shipped"), pair("third", "user")]
     );
+}
+
+#[test]
+fn changing_tx_appname_inside_a_session_ignores_inherited_live_directories() {
+    let sandbox = Sandbox::new();
+    let live_config = sandbox.home().join(".config/tx-ide");
+    let live_data = sandbox.home().join(".local/share/tx-ide");
+    let live_state = sandbox.home().join(".local/state/tx-ide");
+    let live_cache = sandbox.home().join(".cache/tx-ide");
+    let live_run = sandbox.path().join("tmp/tx-ide.u");
+    let live_socket = live_run.join("tmux.sock");
+    let test_config = sandbox.home().join(".config/tx-other");
+    std::fs::create_dir_all(&live_config).unwrap();
+    std::fs::create_dir_all(&test_config).unwrap();
+    let inherited = [
+        ("TX_ORIGIN_APPNAME", "tx-ide"),
+        ("TX_APPNAME", "tx-other"),
+        ("TX_CONFIG_DIR", live_config.to_str().unwrap()),
+        ("TX_DATA_DIR", live_data.to_str().unwrap()),
+        ("TX_STATE_DIR", live_state.to_str().unwrap()),
+        ("TX_CACHE_DIR", live_cache.to_str().unwrap()),
+        ("TX_RUN_DIR", live_run.to_str().unwrap()),
+        ("TX_TMUX_SOCKET", live_socket.to_str().unwrap()),
+        ("TX_SESSION_ID", "00000000-0000-4000-8000-000000000001"),
+    ];
+    let config_path = sandbox.ok(&["config", "--path"], &inherited);
+    assert_eq!(
+        PathBuf::from(config_path.trim()),
+        test_config.join("config.yaml")
+    );
+    assert!(!live_data.exists());
 }

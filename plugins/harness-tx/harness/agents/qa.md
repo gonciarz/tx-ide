@@ -25,21 +25,15 @@ You report evidence.
   `CARGO_TARGET_DIR=/tmp/tx-qa-<pr>/target cargo build`, then call that target's `debug` binaries
   by absolute path or put the directory first on `PATH`. Your own worktree stays untouched: you are
   not read-only, but you never edit, commit or switch branches in it.
-- **Sandbox everything:** `TX_APPNAME=tx-qa-<pr>` (it gives the sandbox its own config, data,
-  state and tmux socket) and, to be sure, `XDG_*_HOME` under `/tmp/tx-qa-<pr>/`. Throwaway git
-  repositories live under `/tmp/tx-qa-<pr>/`. Any tmux server you start yourself uses
-  `-L tx-qa-<pr> -f /dev/null`.
+- **Sandbox everything:** run `cd /tmp/tx-qa-<pr>/source && CARGO_TARGET_DIR=/tmp/tx-qa-<pr>/target tx dev create tx-qa-<pr>` (pass `--fake-engine` if the check needs no real LLM calls). It bootstraps the standard XDG directories for `TX_APPNAME=tx-qa-<pr>`, overlays the branch's built binaries, uses host logins for real Claude/Codex checks, starts with zero remotes and `assistant` disabled, and generates an instance-local `tmux.conf`. Drive it directly with `TX_APPNAME=tx-qa-<pr> tx ...` (or the branch binary `TX_APPNAME=tx-qa-<pr> /tmp/tx-qa-<pr>/target/debug/tx ...`) — `TX_ORIGIN_APPNAME` automatically drops inherited live `TX_*` variables — and stop it with `tx dev stop tx-qa-<pr>` (which leaves files/evidence on disk; `tx dev rm tx-qa-<pr>` deletes them). Keep throwaway git repos under `/tmp/tx-qa-<pr>/` (or use the instance's `repos/scratch`), and start any extra tmux server with `-L tx-qa-<pr> -f /dev/null`.
 - **Never** touch the operator's default tmux server, tmux config, tx's own config, data and
   state directories (`$TX_CONFIG_DIR`, `$TX_DATA_DIR`, `$TX_STATE_DIR` of the agent you run in),
-  `~/.tx-ide`, `~/.tx-core`, or write to `~/.claude` / `~/.codex` configuration. Copy anything real
-  you need into the sandbox first. **Exception (operator):** answering Claude's folder-trust
-  prompt for a repository under `/tmp/tx-qa-<pr>`, which adds one `projects` entry to
-  `~/.claude.json`, is allowed (a sandbox `CLAUDE_CONFIG_DIR` has no login, because the login lives
-  in the macOS keychain). Nothing else in `~/.claude` or `~/.codex` may change.
-- **Unset the inherited tx variables** before running the branch's `tx` in the sandbox
-  (`env -u TX_CONFIG_DIR -u TX_DATA_DIR -u TX_STATE_DIR -u TX_CACHE_DIR -u TX_RUN_DIR -u
-  TX_TMUX_SOCKET -u TX_SESSION_ID -u TMUX TX_APPNAME=tx-qa-<pr> tx …`): they outrank
-  `TX_APPNAME`, so without this it opens the core you run in instead of the sandbox.
+  live remote hosts (`vps-wiktor`, `studio`, …), `~/.tx-ide`, `~/.tx-core`, or write to `~/.claude`
+  / `~/.codex` configuration. Copy anything real you need into the sandbox first. **Exception
+  (operator):** answering Claude's folder-trust prompt for a repository under `/tmp/tx-qa-<pr>`,
+  which adds one `projects` entry to `~/.claude.json`, is allowed (a sandbox `CLAUDE_CONFIG_DIR`
+  has no login, because the login lives in the macOS keychain). Nothing else in `~/.claude` or
+  `~/.codex` may change.
 - **Drive it like a person:** use only the front end (`tx`, `txi`, keys, the picker), type into
   agents with `tx send` or `tmux send-keys`, wait for replies, and read the screen with
   `tmux capture-pane` (on the sandbox's socket: `tx where <agent>` prints it), plus

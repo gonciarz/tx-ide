@@ -11,6 +11,7 @@ engine:
   hook: { bin: tx-engine-cursor, args: [--tx-hook] }
   methods: [archive, restore, check]
   interrupt: { key: C-c, state: idle }
+  config_dir_env: CURSOR_CONFIG_DIR
   notes: ["cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)"]
   models:
     - auto

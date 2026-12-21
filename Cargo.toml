@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["tx-harness", "tx-core", "plugins/attention", "plugins/engine-claude", "plugins/engine-codex", "plugins/engine-cursor", "plugins/engine-antigravity", "plugins/chat", "plugins/ui", "plugins/labels", "plugins/kill", "plugins/nuke", "plugins/picker", "plugins/edit", "plugins/spawn", "plugins/assistant", "plugins/mockup", "plugins/tutor", "plugins/artifacts", "plugins/tour", "plugins/timeline", "plugins/board", "plugins/remote", "plugins/input-box", "plugins/switch", "plugins/keymap", "plugins/graph", "plugins/home", "plugins/home-backdrop", "plugins/home-themes", "plugins/layouts", "plugins/setup", "plugins/tune", "plugins/usage", "tx-client", "tx-tests"]
+members = ["tx-harness", "tx-core", "plugins/attention", "plugins/engine-claude", "plugins/engine-codex", "plugins/engine-cursor", "plugins/engine-antigravity", "plugins/chat", "plugins/ui", "plugins/labels", "plugins/kill", "plugins/nuke", "plugins/picker", "plugins/edit", "plugins/spawn", "plugins/assistant", "plugins/mockup", "plugins/tutor", "plugins/artifacts", "plugins/tour", "plugins/timeline", "plugins/board", "plugins/remote", "plugins/input-box", "plugins/switch", "plugins/keymap", "plugins/graph", "plugins/home", "plugins/home-backdrop", "plugins/home-themes", "plugins/layouts", "plugins/dev", "plugins/setup", "plugins/tune", "plugins/usage", "tx-client", "tx-tests"]
 
 [workspace.package]
 version = "0.3.1"

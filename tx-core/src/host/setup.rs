@@ -17,6 +17,10 @@ use crate::sdk::{self, TX_BIN_ENV};
 
 /// Renames all five directories at once, as `NVIM_APPNAME` does for nvim.
 pub const APPNAME_ENV: &str = "TX_APPNAME";
+/// The application name that exported the inherited `TX_*` variables into a session or plugin
+/// process. When `TX_APPNAME` no longer matches this value, inherited instance `TX_*` variables
+/// are ignored so switching `TX_APPNAME` inside an agent never hits the parent instance.
+pub const ORIGIN_APPNAME_ENV: &str = "TX_ORIGIN_APPNAME";
 pub const DEFAULT_APPNAME: &str = "tx-ide";
 /// Under the data dir the roles plugins ship (written by `tx update`); under the config dir
 /// the user's own.
@@ -270,6 +274,23 @@ pub fn core_config(global: &Global) -> Result<CoreConfig, Failure> {
     Ok(core_config_in(global, &process_environment)?.caller_env(std::env::vars()))
 }
 
+/// Whether `environment` carries `TX_ORIGIN_APPNAME` naming a different application than
+/// `application`: the inherited `TX_*` instance variables belong to another instance and must not
+/// shadow the requested `TX_APPNAME`.
+fn switched_instance(
+    application: &str,
+    environment: &dyn Fn(&str) -> Option<OsString>,
+) -> bool {
+    environment(ORIGIN_APPNAME_ENV)
+        .is_some_and(|origin| origin.as_os_str() != OsStr::new(application))
+}
+
+/// Every `TX_*` variable belongs to the originating instance except `TX_APPNAME` (the target),
+/// `TX_BIN` (the binary), and `TX_PLUGIN_TRACE` (diagnostic tracing).
+fn is_instance_var(key: &str) -> bool {
+    key.starts_with("TX_") && !matches!(key, APPNAME_ENV | TX_BIN_ENV | PLUGIN_TRACE_ENV)
+}
+
 /// Every global flag has a variable that stands for it when the flag is absent (flag, then
 /// variable, then default), so that a child `tx` or a plugin program opens the core its parent
 /// opened.
@@ -278,14 +299,24 @@ pub fn core_config_in(
     environment: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<CoreConfig, Failure> {
     let application = application_name(environment)?;
-    let directories = directories(global, &application, environment)?;
+    let switched = switched_instance(&application, environment);
+    let effective = |key: &str| {
+        if switched && is_instance_var(key) {
+            None
+        } else {
+            environment(key)
+        }
+    };
+    let directories = directories(global, &application, &effective)?;
     let mut config = CoreConfig::new(directories)
-        // Every session carries the application name next to the `TX_*_DIR` core exports.
-        .env(APPNAME_ENV, application);
-    if let Some(profile_dirs) = named_dirs(&global.profile_dirs, PROFILE_PATH_ENV, environment) {
+        // Every session carries the application name and origin tag next to the `TX_*_DIR` core
+        // exports, so changing `TX_APPNAME` inside a session drops the parent's inherited paths.
+        .env(APPNAME_ENV, &application)
+        .env(ORIGIN_APPNAME_ENV, &application);
+    if let Some(profile_dirs) = named_dirs(&global.profile_dirs, PROFILE_PATH_ENV, &effective) {
         config = config.profile_dirs(profile_dirs);
     }
-    if let Some(skill_dirs) = named_dirs(&global.skill_dirs, SKILL_PATH_ENV, environment) {
+    if let Some(skill_dirs) = named_dirs(&global.skill_dirs, SKILL_PATH_ENV, &effective) {
         config = config.skill_dirs(skill_dirs);
     }
     if let Some(tx) = sdk::try_tx_bin_in(environment) {
@@ -300,7 +331,7 @@ pub fn core_config_in(
             // A plugin's command line starts with `tx`: its sessions are told where it is.
             .env(TX_BIN_ENV, tx.to_string_lossy());
     }
-    if let Some(roots) = named_dirs(&global.plugin_dirs, PLUGIN_PATH_ENV, environment) {
+    if let Some(roots) = named_dirs(&global.plugin_dirs, PLUGIN_PATH_ENV, &effective) {
         // Absolute: they reach tmux and sessions, which run elsewhere.
         let roots: Vec<PathBuf> = roots.into_iter().map(absolute).collect();
         config = config
@@ -311,7 +342,7 @@ pub fn core_config_in(
         // The sessions a traced command launches are traced too.
         config = config.env(PLUGIN_TRACE_ENV, trace.to_string_lossy());
     }
-    let session = match environment(SESSION_ENV_ENV) {
+    let session = match effective(SESSION_ENV_ENV) {
         Some(text) if global.env.is_empty() => session_environment(&text)?,
         _ => global.env.clone(),
     };
@@ -326,7 +357,7 @@ pub fn core_config_in(
         if names_a_directory(global) {
             return None;
         }
-        environment(crate::core::TMUX_SOCKET_ENV).map(PathBuf::from)
+        effective(crate::core::TMUX_SOCKET_ENV).map(PathBuf::from)
     });
     if let Some(socket) = socket.filter(|socket| *socket != config.socket_path()) {
         config = config.tmux_socket(socket);
@@ -362,10 +393,19 @@ fn config_file_in(
     config: &CoreConfig,
     environment: &dyn Fn(&str) -> Option<OsString>,
 ) -> PathBuf {
+    let switched = application_name(environment)
+        .ok()
+        .is_some_and(|application| switched_instance(&application, environment));
     global
         .config
         .clone()
-        .or_else(|| environment(CONFIG_FILE_ENV).map(PathBuf::from))
+        .or_else(|| {
+            if switched {
+                None
+            } else {
+                environment(CONFIG_FILE_ENV).map(PathBuf::from)
+            }
+        })
         .map(absolute)
         .unwrap_or_else(|| {
             config
@@ -400,7 +440,7 @@ fn exec_context_in(
             .find(|(name, _)| name == key)
             .map(|(_, value)| value.clone())
     };
-    let mut environment: Vec<(String, String)> = [TX_BIN_ENV, APPNAME_ENV]
+    let mut environment: Vec<(String, String)> = [TX_BIN_ENV, APPNAME_ENV, ORIGIN_APPNAME_ENV]
         .into_iter()
         .filter_map(|key| Some((key.to_owned(), exported(key)?)))
         .collect();
@@ -430,6 +470,9 @@ fn exec_context_in(
             absolute(file.clone()).to_string_lossy().into_owned(),
         );
     }
+    for (key, value) in &config.config_env {
+        set(key, value.clone());
+    }
     if !global.env.is_empty() {
         let object: serde_json::Map<String, serde_json::Value> = global
             .env
@@ -452,8 +495,12 @@ fn exec_context_in(
     if !given.is_empty() {
         environment.push((PLUGIN_GIVEN_ENV.to_owned(), given.join(":")));
     }
+    let switched = exported(APPNAME_ENV)
+        .as_deref()
+        .is_some_and(|application| switched_instance(application, held));
     ExecContext {
         environment,
+        clear_tx_env: switched,
         trace: exported(PLUGIN_TRACE_ENV).map(PathBuf::from),
     }
 }
@@ -485,7 +532,18 @@ impl Installation {
     /// [`Self::read`] from an already resolved config.
     pub fn read_with(global: &Global, mut config: CoreConfig) -> Result<Self, Failure> {
         let file = load_config(global, &config)?;
+        if !file.env.is_empty() {
+            // Apply config.yaml's `env:` before CLI `--env` / `TX_SESSION_ENV` so caller flags win.
+            let mut merged: Vec<(String, String)> = file
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            merged.extend(config.env);
+            config.env = merged;
+        }
         config = config
+            .config_env(file.env.clone())
             .harnesses(file.harnesses.iter().cloned().map(expand_home))
             .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home))
             .remotes(file.remotes.clone());
@@ -699,7 +757,13 @@ mod tests {
         );
         assert!(config.profile_dirs.is_empty());
         assert!(config.skill_dirs.is_empty());
-        assert_eq!(config.env, [(APPNAME_ENV.to_owned(), "tx-ide".to_owned())]);
+        assert_eq!(
+            config.env,
+            [
+                (APPNAME_ENV.to_owned(), "tx-ide".to_owned()),
+                (ORIGIN_APPNAME_ENV.to_owned(), "tx-ide".to_owned()),
+            ]
+        );
         assert!(config.hook_command.is_empty(), "no tx is known");
         assert_eq!(
             config_file_in(&Global::default(), &config, &environment(&[])),
@@ -732,6 +796,7 @@ mod tests {
             config.env,
             [
                 (APPNAME_ENV.to_owned(), "tx-ide".to_owned()),
+                (ORIGIN_APPNAME_ENV.to_owned(), "tx-ide".to_owned()),
                 (
                     PLUGIN_PATH_ENV.to_owned(),
                     "/roots/shipped:/roots/mine".to_owned()
@@ -835,6 +900,7 @@ mod tests {
             [
                 (TX_BIN_ENV, "/opt/tx/bin/tx"),
                 (APPNAME_ENV, "tx-dev"),
+                (ORIGIN_APPNAME_ENV, "tx-dev"),
                 ("TX_CONFIG_DIR", "/home/u/.config/tx-dev"),
                 ("TX_DATA_DIR", "/home/u/.local/share/tx-dev"),
                 ("TX_STATE_DIR", "/home/u/.local/state/tx-dev"),
@@ -844,7 +910,7 @@ mod tests {
                 // The two the caller held are handed on, and are not additions.
                 (
                     PLUGIN_GIVEN_ENV,
-                    "TX_CONFIG_DIR:TX_DATA_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
+                    "TX_ORIGIN_APPNAME:TX_CONFIG_DIR:TX_DATA_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
                 ),
             ]
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -875,12 +941,12 @@ mod tests {
         assert_eq!(
             given_by(&Global::default(), &[]).as_deref(),
             Some(
-                "TX_APPNAME:TX_CONFIG_DIR:TX_DATA_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
+                "TX_APPNAME:TX_ORIGIN_APPNAME:TX_CONFIG_DIR:TX_DATA_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
             )
         );
         // A caller that exports the core's coordinates keeps them: a flag of this one command
         // is an addition, whatever the caller held under another name.
-        let mut sandbox = vec![(APPNAME_ENV, "tx-qa")];
+        let mut sandbox = vec![(APPNAME_ENV, "tx-qa"), (ORIGIN_APPNAME_ENV, "tx-qa")];
         sandbox.extend(DIRECTORIES);
         let flagged = Global {
             profile_dirs: paths(&["/roles"]),
@@ -915,7 +981,7 @@ mod tests {
         assert_eq!(
             given_by(&Global::default(), &program).as_deref(),
             Some(
-                "TX_DATA_DIR:TX_PLUGIN_ID:TX_CONFIG_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
+                "TX_DATA_DIR:TX_PLUGIN_ID:TX_ORIGIN_APPNAME:TX_CONFIG_DIR:TX_STATE_DIR:TX_CACHE_DIR:TX_RUN_DIR:TX_TMUX_SOCKET"
             )
         );
         // Without the variable nothing was added to this process.
@@ -986,6 +1052,7 @@ mod tests {
             child.given,
             [
                 APPNAME_ENV,
+                ORIGIN_APPNAME_ENV,
                 "TX_CONFIG_DIR",
                 "TX_DATA_DIR",
                 "TX_STATE_DIR",
@@ -1045,6 +1112,65 @@ mod tests {
             )),
             "{:?}",
             context.environment
+        );
+    }
+
+    #[test]
+    fn switching_appname_ignores_inherited_instance_variables_from_origin() {
+        let inherited = [
+            (ORIGIN_APPNAME_ENV, "tx-ide"),
+            (APPNAME_ENV, "tx-test"),
+            ("TX_CONFIG_DIR", "/live/config"),
+            ("TX_DATA_DIR", "/live/data"),
+            ("TX_STATE_DIR", "/live/state"),
+            ("TX_CACHE_DIR", "/live/cache"),
+            ("TX_RUN_DIR", "/live/run"),
+            ("TX_TMUX_SOCKET", "/live/run/tmux.sock"),
+            (PLUGIN_PATH_ENV, "/live/plugins"),
+            (PROFILE_PATH_ENV, "/live/roles"),
+            (SKILL_PATH_ENV, "/live/skills"),
+            (CONFIG_FILE_ENV, "/live/config/config.yaml"),
+            (SESSION_ENV_ENV, r#"{"LIVE":"1"}"#),
+            ("TX_SESSION_ID", "00000000-0000-4000-8000-000000000001"),
+        ];
+        let global = Global::default();
+        let resolved = config(&global, &inherited);
+        assert_eq!(
+            resolved.directories,
+            Directories {
+                config: PathBuf::from("/home/u/.config/tx-test"),
+                data: PathBuf::from("/home/u/.local/share/tx-test"),
+                state: PathBuf::from("/home/u/.local/state/tx-test"),
+                cache: PathBuf::from("/home/u/.cache/tx-test"),
+                run: PathBuf::from("/tmp/tx-test.u"),
+            }
+        );
+        assert_eq!(resolved.socket_path(), Path::new("/tmp/tx-test.u/tmux.sock"));
+        assert_eq!(resolved.plugin_dirs, None);
+        assert!(resolved.profile_dirs.is_empty());
+        assert!(resolved.skill_dirs.is_empty());
+        assert_eq!(exported(&resolved, "LIVE"), None);
+        assert_eq!(exported(&resolved, APPNAME_ENV), Some("tx-test"));
+        assert_eq!(exported(&resolved, ORIGIN_APPNAME_ENV), Some("tx-test"));
+        assert_eq!(
+            config_file_in(&global, &resolved, &environment(&inherited)),
+            Path::new("/home/u/.config/tx-test/config.yaml")
+        );
+        let context = exec_context_in(&global, &resolved, &environment(&inherited));
+        assert!(context.clear_tx_env);
+    }
+
+    #[test]
+    fn explicit_dirs_without_origin_appname_still_win_over_appname() {
+        let variables = [
+            (APPNAME_ENV, "tx-test"),
+            ("TX_DATA_DIR", "/custom/data"),
+        ];
+        let resolved = config(&Global::default(), &variables);
+        assert_eq!(resolved.directories.data, Path::new("/custom/data"));
+        assert_eq!(
+            resolved.directories.config,
+            Path::new("/home/u/.config/tx-test")
         );
     }
 }

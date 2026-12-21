@@ -61,6 +61,8 @@ pub struct Config {
     #[serde(default)]
     pub remotes: BTreeMap<String, RemoteHost>,
     #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
     pub plugins: BTreeMap<String, Entry>,
 }
 

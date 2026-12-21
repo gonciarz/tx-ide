@@ -177,6 +177,7 @@ mod tests {
         fn sink(&self, events: Events, timeout: u64) -> ExecSink {
             let context = Arc::new(ExecContext {
                 environment: vec![("SINK_OUT".to_owned(), self.dir.path().display().to_string())],
+                clear_tx_env: false,
                 trace: Some(self.dir.path().join("trace")),
             });
             let config = CoreConfig::new(Directories::under(self.dir.path().join("home")));

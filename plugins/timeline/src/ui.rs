@@ -405,17 +405,22 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         indicator,
         indicator_style.add_modifier(Modifier::BOLD | dim),
     );
-    let engine = lane.meta.split(" · ").next().unwrap_or("");
-    let (icon, icon_style) = engine_icon(theme, engine);
-    if label_width > 3 {
-        put(
-            buffer,
-            app.geometry.lanes.x + 2,
-            y,
-            icon,
-            icon_style.add_modifier(dim),
-        );
-    }
+    let name_offset: u16 = if app.settings.engine_icons {
+        let engine = lane.meta.split(" · ").next().unwrap_or("");
+        let (icon, icon_style) = engine_icon(theme, engine);
+        if label_width > 3 {
+            put(
+                buffer,
+                app.geometry.lanes.x + 2,
+                y,
+                icon,
+                icon_style.add_modifier(dim),
+            );
+        }
+        4
+    } else {
+        2
+    };
 
     let name_style = theme
         .style(if lane.live { Role::Text } else { Role::Muted })
@@ -425,27 +430,28 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
             Modifier::empty()
         })
         .add_modifier(dim);
-    let name_room = label_width.saturating_sub(5);
+    let name_room = label_width.saturating_sub(usize::from(name_offset) + 1);
     let name = truncate_with_ellipsis(&lane.name, name_room, glyphs.ellipsis);
     if name_room > 0 {
+        let name_x = app.geometry.lanes.x + name_offset;
         if let Some((host, _)) = tx_client::remote::split_target(&lane.name) {
             let prefix = format!("{host}:");
             let host_style = theme.bold(Role::Info).add_modifier(dim);
             if let Some(rest) = name.strip_prefix(&prefix) {
                 let prefix_width = prefix.chars().count();
-                buffer.set_stringn(app.geometry.lanes.x + 4, y, &prefix, name_room, host_style);
+                buffer.set_stringn(name_x, y, &prefix, name_room, host_style);
                 buffer.set_stringn(
-                    app.geometry.lanes.x + 4 + prefix_width as u16,
+                    name_x + prefix_width as u16,
                     y,
                     rest,
                     name_room.saturating_sub(prefix_width),
                     name_style,
                 );
             } else {
-                buffer.set_stringn(app.geometry.lanes.x + 4, y, &name, name_room, host_style);
+                buffer.set_stringn(name_x, y, &name, name_room, host_style);
             }
         } else {
-            buffer.set_stringn(app.geometry.lanes.x + 4, y, &name, name_room, name_style);
+            buffer.set_stringn(name_x, y, &name, name_room, name_style);
         }
     }
 
@@ -795,5 +801,16 @@ mod tests {
             buffer[(work_column, codex_row)].fg,
             theme.style(Role::Working).fg.unwrap_or(Color::Reset)
         );
+
+        // Disabling `engine_icons` omits the icon and shifts lane names flush beside the glyph.
+        app.set_for_run("engine_icons", false.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let without_icons = buffer_text(terminal.backend().buffer());
+        assert!(without_icons.contains("● agy-dev"), "{without_icons}");
+        assert!(without_icons.contains("● claude-lead"), "{without_icons}");
+        assert!(without_icons.contains("● codex-qa"), "{without_icons}");
+        assert!(!without_icons.contains('✦'), "{without_icons}");
+        assert!(!without_icons.contains('✳'), "{without_icons}");
+        assert!(!without_icons.contains('⬡'), "{without_icons}");
     }
 }

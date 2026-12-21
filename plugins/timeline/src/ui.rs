@@ -2,7 +2,7 @@
 //! solid semantic bars (`━` active, `╌` idle), message arrows, and the footer. The axis is
 //! anchored at now: the red `┃` carries the clock time, ticks to its left read as offsets from
 //! it (`-5m`, `-1h`, `-2d`). Active bars are colored by priority (`needs you` amber > `working`
-//! green > `subagent` blue > `shell` cyan); idle draws dim dotted `╌`, ended draws `×`, now
+//! green > `subagent` magenta > `shell` cyan); idle draws dim dotted `╌`, ended draws `×`, now
 //! draws red `┃`; a working session has a `●` in a one-column gutter beyond the time axis.
 //! A message is a `•` on the sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
 
@@ -183,7 +183,7 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
         [
             ("-", theme.style(Role::Working), "work"),
             ("-", theme.style(Role::Info), "shell"),
-            ("-", theme.style(Role::Accent), "subagent"),
+            ("-", subagent_style(theme, Modifier::empty()), "subagent"),
             ("-", operator_bar_style(theme, Modifier::empty()), "needs you"),
             (".", theme.style(Role::Muted), "idle"),
         ]
@@ -191,7 +191,7 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
         [
             ("━", theme.style(Role::Working), "work"),
             ("━", theme.style(Role::Info), "shell"),
-            ("━", theme.style(Role::Accent), "subagent"),
+            ("━", subagent_style(theme, Modifier::empty()), "subagent"),
             ("━", operator_bar_style(theme, Modifier::empty()), "needs you"),
             ("╌", theme.style(Role::Muted), "idle"),
         ]
@@ -312,10 +312,19 @@ fn operator_bar_style(theme: &Theme, dim: Modifier) -> Style {
     }
 }
 
+/// Distinct magenta/purple style for subagent activity so it separates clearly from cyan
+/// (`Role::Info`) shells across terminal palettes while respecting `NO_COLOR`.
+fn subagent_style(theme: &Theme, dim: Modifier) -> Style {
+    match theme.map_color(Color::Magenta) {
+        Some(color) => Style::new().fg(color).add_modifier(dim),
+        None => Style::new().add_modifier(dim),
+    }
+}
+
 fn activity_style(theme: &Theme, kind: ActivityKind, dim: Modifier) -> Style {
     match kind {
         ActivityKind::Shell => theme.style(Role::Info).add_modifier(dim),
-        ActivityKind::Subagent => theme.style(Role::Accent).add_modifier(dim),
+        ActivityKind::Subagent => subagent_style(theme, dim),
         ActivityKind::Operator => operator_bar_style(theme, dim),
     }
 }
@@ -586,18 +595,18 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
                 .waiting_on
                 .map_or(!lane.waiting, |waiting_on| waiting_on.task_summary().is_some())
         {
-            let role = match lane.waiting_on {
+            let waiting_style = match lane.waiting_on {
                 Some(waiting_on) if waiting_on.shells == 0 && waiting_on.subagents > 0 => {
-                    Role::Accent
+                    subagent_style(theme, Modifier::BOLD)
                 }
-                _ => Role::Info,
+                _ => theme.style(Role::Info).add_modifier(Modifier::BOLD),
             };
             put(
                 buffer,
                 canvas.x + now_column as u16 + 1,
                 y,
                 glyphs.waiting,
-                theme.style(role).add_modifier(Modifier::BOLD),
+                waiting_style,
             );
         }
     }
@@ -823,12 +832,12 @@ mod tests {
             buffer[(work_shell_col, agy_row)].fg,
             theme.style(Role::Working).fg.unwrap_or(Color::Reset)
         );
-        // At t=23: main agent not working, subagent running -> subagent (`━`, Role::Accent).
+        // At t=23: main agent not working, subagent running -> subagent (`━`, magenta).
         let sub_only_col = app.geometry.canvas.x + app.column_of(23.0) as u16;
         assert_eq!(buffer[(sub_only_col, agy_row)].symbol(), "━");
         assert_eq!(
             buffer[(sub_only_col, agy_row)].fg,
-            theme.style(Role::Accent).fg.unwrap_or(Color::Reset)
+            subagent_style(theme, Modifier::empty()).fg.unwrap_or(Color::Reset)
         );
 
         // Shell wait only on claude-lead renders `━` in Role::Info.

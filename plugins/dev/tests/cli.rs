@@ -461,7 +461,7 @@ fn refuses_to_touch_live_tx_ide() {
         .iter()
         .map(|(key, value)| (*key, value.to_str().unwrap()))
         .collect();
-    for verb in ["create", "stop", "rm"] {
+    for verb in ["create", "attach", "stop", "rm"] {
         let output = cli.run(&["dev", verb, "tx-ide"], &env, "");
         assert_eq!(output.status.code(), Some(2), "{verb}: {output:?}");
         assert!(
@@ -470,4 +470,25 @@ fn refuses_to_touch_live_tx_ide() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn dev_attach_rejects_missing_or_unknown_instance() {
+    let cli = Cli::with_plugins(&["dev", "ui"]);
+    let xdg = xdg_env(&cli);
+    let env: Vec<(&str, &str)> = xdg
+        .iter()
+        .map(|(key, value)| (*key, value.to_str().unwrap()))
+        .collect();
+
+    let missing_arg = cli.run(&["dev", "attach"], &env, "");
+    assert_eq!(missing_arg.status.code(), Some(2));
+
+    let unknown = cli.run(&["dev", "attach", "ghost"], &env, "");
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&unknown.stderr)
+    );
 }

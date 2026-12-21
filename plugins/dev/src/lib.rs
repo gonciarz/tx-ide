@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,10 +50,11 @@ Once created, use the instance like any normal tx server with `TX_APPNAME=<name>
 (and plain `tx ...` inside any session of `<name>`).
 
 subcommands:
-  create <name> [--fake-engine]    bootstrap an isolated TX_APPNAME=<name> instance
+  create <name> [--fake-engine]    bootstrap and start an isolated TX_APPNAME=<name> instance
                                    (default uses host engine logins; --fake-engine installs a
                                    zero-auth dummy engine and isolates engine config dirs)
   ls [--json]                      list dev instances and their live status
+  attach <name> [view]             attach this terminal to <name> (default view: home)
   stop <name>                      stop all agents, watchers, and tmux server (keep files)
   rm <name>                        stop and delete all five XDG directories for <name>
 ";
@@ -119,6 +121,7 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
         }
         "create" => command_create(rest),
         "ls" => command_ls(rest),
+        "attach" => command_attach(rest),
         "stop" => command_stop(rest),
         "rm" => command_rm(rest),
         other => Err(Error::usage(format!("unknown subcommand {other:?}"))),
@@ -953,8 +956,8 @@ fn create_instance(
     if home_started {
         eprintln!("  switch:  prefix+s -> dev:{name} (home)");
     }
+    eprintln!("  attach:  tx dev attach {name}");
     eprintln!("  use:     TX_APPNAME={name} {tx_cmd} ...");
-    eprintln!("  attach:  TX_APPNAME={name} {tx_cmd} ui attach");
     eprintln!("  scratch: {}", scratch.display());
     if report.skipped_old_tx {
         eprintln!(
@@ -1169,6 +1172,38 @@ fn stop_dev_instance(directories: &Directories, metadata: &InstanceMetadata) -> 
             .status();
     }
     Ok(())
+}
+
+fn command_attach(arguments: &[String]) -> Result<u8, Error> {
+    let (name, view) = match arguments {
+        [name] => (name.as_str(), None),
+        [name, view] => (name.as_str(), Some(view.as_str())),
+        _ => {
+            return Err(Error::usage("attach takes an instance name and optional view"));
+        }
+    };
+    let (directories, metadata) = load_instance(name)?;
+    if !directories.data.join("shipped/ui").is_dir() {
+        return Err(Error::failed(format!(
+            "dev instance {name:?} has no ui plugin installed"
+        )));
+    }
+    let mut command = Command::new(&metadata.tx_bin);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("TX_") {
+            command.env_remove(&key);
+        }
+    }
+    command.env(APPNAME_ENV, &metadata.name);
+    command.args(["ui", "attach"]);
+    if let Some(view) = view {
+        command.arg(view);
+    }
+    let error = command.exec();
+    Err(Error::failed(format!(
+        "cannot exec {} ui attach: {error}",
+        metadata.tx_bin.display()
+    )))
 }
 
 fn command_stop(arguments: &[String]) -> Result<u8, Error> {

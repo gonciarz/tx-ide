@@ -470,6 +470,9 @@ fn exec_context_in(
             absolute(file.clone()).to_string_lossy().into_owned(),
         );
     }
+    for (key, value) in &config.config_env {
+        set(key, value.clone());
+    }
     if !global.env.is_empty() {
         let object: serde_json::Map<String, serde_json::Value> = global
             .env
@@ -529,7 +532,18 @@ impl Installation {
     /// [`Self::read`] from an already resolved config.
     pub fn read_with(global: &Global, mut config: CoreConfig) -> Result<Self, Failure> {
         let file = load_config(global, &config)?;
+        if !file.env.is_empty() {
+            // Apply config.yaml's `env:` before CLI `--env` / `TX_SESSION_ENV` so caller flags win.
+            let mut merged: Vec<(String, String)> = file
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            merged.extend(config.env);
+            config.env = merged;
+        }
         config = config
+            .config_env(file.env.clone())
             .harnesses(file.harnesses.iter().cloned().map(expand_home))
             .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home))
             .remotes(file.remotes.clone());

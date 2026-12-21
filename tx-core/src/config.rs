@@ -311,6 +311,9 @@ pub struct CoreConfig {
     pub tmux_socket: Option<PathBuf>,
     /// Base environment for every session, applied before the per-session env.
     pub env: Vec<(String, String)>,
+    /// Environment variables from `config.yaml`'s `env:` block, forwarded to both plugin
+    /// programs and agent sessions (overridden by CLI `--env` / `TX_SESSION_ENV`).
+    pub config_env: BTreeMap<String, String>,
     /// `config.yaml`'s `agent:` block. Its `definition` is what a launch without one of its own
     /// runs (create, fork, and the respawn of a record from before agent definitions); the rest is
     /// applied by [`AgentDefaults::launch`]. [`AgentDefaults::none`] until the caller sets it.
@@ -351,6 +354,7 @@ impl CoreConfig {
             directories,
             tmux_socket: None,
             env: Vec::new(),
+            config_env: BTreeMap::new(),
             agent_defaults: AgentDefaults::none(),
             caller_env: Vec::new(),
             profile_dirs: Vec::new(),
@@ -371,6 +375,11 @@ impl CoreConfig {
 
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn config_env(mut self, variables: BTreeMap<String, String>) -> Self {
+        self.config_env = variables;
         self
     }
 

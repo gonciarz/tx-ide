@@ -1,10 +1,11 @@
 //! Drawing the timeline: axis with activity legend, group bands, single-row swimlanes using
-//! 3-track Unicode Braille (`⠉` work, `⠒` shell, `⠤` subagent, combining into `⠛`/`⠭`/`⠶`/`⠿`
-//! when tracks overlap in the same column), message arrows, and the footer. The axis is
-//! anchored at now: the red `┃` carries the clock time, ticks to its left read as offsets from
-//! it (`-5m`, `-1h`, `-2d`). Needs-you waits draw amber `━`, idle draws dim `╌`, ended draws
-//! `×`, now draws red `┃`; a working session has a `●` in a one-column gutter beyond the time
-//! axis. A message is a `•` on the sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
+//! solid continuous lines (`━` single track, `═` two overlapping tracks, `≡` all three tracks),
+//! message arrows, and the footer. The axis is anchored at now: the red `┃` carries the clock
+//! time, ticks to its left read as offsets from it (`-5m`, `-1h`, `-2d`). Active tracks are
+//! colored semantically: green working, cyan shell, blue subagent, amber needs-you, bright white
+//! 3-way overlap; idle draws dim dotted `╌`, ended draws `×`, now draws red `┃`; a working
+//! session has a `●` in a one-column gutter beyond the time axis. A message is a `•` on the
+//! sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -186,28 +187,33 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
             ("-", theme.style(Role::Accent), "subagent"),
             ("-", operator_bar_style(theme, Modifier::empty()), "needs you"),
             (".", theme.style(Role::Muted), "idle"),
+            ("=", theme.style(Role::Muted), "2x"),
+            ("#", theme.style(Role::Text), "3x"),
         ]
     } else {
         [
-            ("⠉", theme.style(Role::Working), "work"),
-            ("⠒", theme.style(Role::Info), "shell"),
-            ("⠤", theme.style(Role::Accent), "subagent"),
+            ("━", theme.style(Role::Working), "work"),
+            ("━", theme.style(Role::Info), "shell"),
+            ("━", theme.style(Role::Accent), "subagent"),
             ("━", operator_bar_style(theme, Modifier::empty()), "needs you"),
             ("╌", theme.style(Role::Muted), "idle"),
+            ("═", theme.style(Role::Muted), "2×"),
+            ("≡", theme.style(Role::Text), "3×"),
         ]
     };
     let mut x = app.geometry.axis.x;
     let label_style = theme.style(Role::Muted);
     for (index, (glyph, style, label)) in items.iter().enumerate() {
         let gap = if index == 0 { 0u16 } else { 2u16 };
-        let entry_width = gap + 2 + label.len() as u16;
+        let label_width = label.chars().count() as u16;
+        let entry_width = gap + 2 + label_width;
         if x + entry_width > limit {
             break;
         }
         x += gap;
         put(buffer, x, y, glyph, *style);
-        buffer.set_stringn(x + 2, y, label, label.len(), label_style);
-        x += 2 + label.len() as u16;
+        buffer.set_stringn(x + 2, y, label, usize::from(label_width), label_style);
+        x += 2 + label_width;
     }
 }
 
@@ -396,25 +402,23 @@ fn span_overlaps(span: &ActivitySpan, minute: f64, next: f64) -> bool {
 }
 
 /// Returns `(glyph, role)` for the 3 collapsed activity tracks (`working`, `shell`, `subagent`)
-/// inside one character cell using Unicode Braille rows (or ASCII `-`/`=` under `GlyphTier::Ascii`).
-fn braille_cell(working: bool, shell: bool, subagent: bool, ascii: bool) -> (&'static str, Role) {
+/// using solid continuous horizontal bars: `━` for 1 track, `═` for 2 overlapping tracks, `≡`
+/// for all 3 tracks (ASCII fallbacks `-`, `=`, `#`).
+fn solid_bar_cell(working: bool, shell: bool, subagent: bool, ascii: bool) -> (&'static str, Role) {
     match (working, shell, subagent) {
-        (true, false, false) => (if ascii { "-" } else { "⠉" }, Role::Working),
-        (false, true, false) => (if ascii { "-" } else { "⠒" }, Role::Info),
-        (false, false, true) => (if ascii { "-" } else { "⠤" }, Role::Accent),
-        (true, true, false) => (if ascii { "=" } else { "⠛" }, Role::Info),
-        (true, false, true) => (if ascii { "=" } else { "⠭" }, Role::Accent),
-        (false, true, true) => (if ascii { "=" } else { "⠶" }, Role::Accent),
-        (true, true, true) => (if ascii { "=" } else { "⠿" }, Role::Text),
+        (true, false, false) => (if ascii { "-" } else { "━" }, Role::Working),
+        (false, true, false) => (if ascii { "-" } else { "━" }, Role::Info),
+        (false, false, true) => (if ascii { "-" } else { "━" }, Role::Accent),
+        (true, true, false) => (if ascii { "=" } else { "═" }, Role::Info),
+        (true, false, true) => (if ascii { "=" } else { "═" }, Role::Accent),
+        (false, true, true) => (if ascii { "=" } else { "═" }, Role::Accent),
+        (true, true, true) => (if ascii { "#" } else { "≡" }, Role::Text),
         (false, false, false) => unreachable!("caller checks at least one track is active"),
     }
 }
 
 fn is_activity_bar(symbol: &str) -> bool {
-    matches!(
-        symbol,
-        "━" | "⠉" | "⠒" | "⠤" | "⠛" | "⠭" | "⠶" | "⠿" | "-" | "="
-    )
+    matches!(symbol, "━" | "═" | "≡" | "-" | "=" | "#")
 }
 
 fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
@@ -502,8 +506,8 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         }
     }
 
-    // Single-row 3-track Braille bar: top=working, mid=shell, low=subagent; amber `━` needs you;
-    // dim `╌` idle.
+    // Single-row solid multi-track bar: `━` (1 track), `═` (2 overlapping), `≡` (all 3);
+    // amber `━` needs you; dim dotted `╌` idle.
     let segments = app.segments(lane);
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let idle_glyph = if ascii { "." } else { "╌" };
@@ -546,7 +550,7 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
                 activity_style(theme, ActivityKind::Operator, dim),
             );
         } else if working || shell_wait || subagent_wait {
-            let (glyph, role) = braille_cell(working, shell_wait, subagent_wait, ascii);
+            let (glyph, role) = solid_bar_cell(working, shell_wait, subagent_wait, ascii);
             put(buffer, x, y, glyph, theme.style(role).add_modifier(dim));
         } else {
             put(buffer, x, y, idle_glyph, idle_style);
@@ -802,7 +806,7 @@ mod tests {
         let text = buffer_text(buffer);
 
         assert!(
-            text.contains("⠉ work  ⠒ shell  ⠤ subagent  ━ needs you  ╌ idle"),
+            text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ═ 2×  ≡ 3×"),
             "{text}"
         );
         assert!(text.contains("● ✦ agy-dev"), "{text}");
@@ -818,46 +822,50 @@ mod tests {
             .lines()
             .position(|line| line.contains("● ✦ agy-dev"))
             .unwrap() as u16;
-        // At t=12: working + shell -> `⠛` (Role::Info).
+        // At t=12: working + shell -> `═` (Role::Info).
         let work_shell_col = app.geometry.canvas.x + app.column_of(12.0) as u16;
-        assert_eq!(buffer[(work_shell_col, agy_row)].symbol(), "⠛");
+        assert_eq!(buffer[(work_shell_col, agy_row)].symbol(), "═");
         assert_eq!(
             buffer[(work_shell_col, agy_row)].fg,
             theme.style(Role::Info).fg.unwrap_or(Color::Reset)
         );
-        // At t=16: working + shell + subagent -> `⠿` (Role::Text).
+        // At t=16: working + shell + subagent -> `≡` (Role::Text).
         let all_three_col = app.geometry.canvas.x + app.column_of(16.0) as u16;
-        assert_eq!(buffer[(all_three_col, agy_row)].symbol(), "⠿");
-        // At t=19: working + subagent -> `⠭` (Role::Accent).
+        assert_eq!(buffer[(all_three_col, agy_row)].symbol(), "≡");
+        // At t=19: working + subagent -> `═` (Role::Accent).
         let work_sub_col = app.geometry.canvas.x + app.column_of(19.0) as u16;
-        assert_eq!(buffer[(work_sub_col, agy_row)].symbol(), "⠭");
-        // At t=23: subagent only -> `⠤` (Role::Accent).
+        assert_eq!(buffer[(work_sub_col, agy_row)].symbol(), "═");
+        assert_eq!(
+            buffer[(work_sub_col, agy_row)].fg,
+            theme.style(Role::Accent).fg.unwrap_or(Color::Reset)
+        );
+        // At t=23: subagent only -> `━` (Role::Accent).
         let sub_only_col = app.geometry.canvas.x + app.column_of(23.0) as u16;
-        assert_eq!(buffer[(sub_only_col, agy_row)].symbol(), "⠤");
+        assert_eq!(buffer[(sub_only_col, agy_row)].symbol(), "━");
         assert_eq!(
             buffer[(sub_only_col, agy_row)].fg,
             theme.style(Role::Accent).fg.unwrap_or(Color::Reset)
         );
 
-        // Shell wait only on claude-lead renders `⠒` in Role::Info.
+        // Shell wait only on claude-lead renders `━` in Role::Info.
         let claude_row = text
             .lines()
             .position(|line| line.contains("● ✳ claude-lead"))
             .unwrap() as u16;
         let shell_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
-        assert_eq!(buffer[(shell_column, claude_row)].symbol(), "⠒");
+        assert_eq!(buffer[(shell_column, claude_row)].symbol(), "━");
         assert_eq!(
             buffer[(shell_column, claude_row)].fg,
             theme.style(Role::Info).fg.unwrap_or(Color::Reset)
         );
 
-        // Working only on codex-qa renders `⠉` in Role::Working.
+        // Working only on codex-qa renders `━` in Role::Working.
         let codex_row = text
             .lines()
             .position(|line| line.contains("● ⬡ codex-qa"))
             .unwrap() as u16;
         let work_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
-        assert_eq!(buffer[(work_column, codex_row)].symbol(), "⠉");
+        assert_eq!(buffer[(work_column, codex_row)].symbol(), "━");
         assert_eq!(
             buffer[(work_column, codex_row)].fg,
             theme.style(Role::Working).fg.unwrap_or(Color::Reset)

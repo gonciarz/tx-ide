@@ -1,4 +1,4 @@
-//! The prefix+a picker, ported from main's `artifact_picker.rs`: a list in a popup over the pane,
+//! The prefix+A picker, ported from main's `artifact_picker.rs`: a list in a popup over the pane,
 //! drawn like the session picker's rows.
 //!
 //! Pure list logic ([`Picker`]), keys in and the chosen action out, around tx-client's editor

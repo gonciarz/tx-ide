@@ -123,7 +123,7 @@ pub fn render_artifact_show(
         format!("  working:    {working}"),
     ];
     if artifact.archived {
-        lines.push("  archived:   yes (hidden from prefix+a and ls)".into());
+        lines.push("  archived:   yes (hidden from prefix+A and ls)".into());
     }
     for step in pending {
         lines.push(format!("  pending:    {step}"));

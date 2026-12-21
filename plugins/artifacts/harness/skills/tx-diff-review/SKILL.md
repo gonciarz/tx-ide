@@ -14,7 +14,7 @@ tx artifact create --kind diff --title "$SELF review" --cwd <worktree>   # first
 tx artifact modify <id>                                                   # later rounds: rewrite the patch
 ```
 
-- Tell the operator the artifact title so they can open it via `prefix+a` (or `A` in any list).
+- Tell the operator the artifact title so they can open it via `prefix+A` (or `A` in any list).
   Only run `tx artifact open <id>` if the operator explicitly asks you to open it.
 - The base is pinned at create time to the **merge-base** with the default branch (pass
   `--base <sha>` to choose another). Never base on `main` itself — once main moves ahead,

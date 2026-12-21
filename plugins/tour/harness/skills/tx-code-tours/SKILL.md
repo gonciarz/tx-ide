@@ -38,7 +38,7 @@ tx tour create /tmp/code-tour/stops.lua --title "<topic> tour" --cwd <worktree> 
 ```
 
 `tx tour create` checks that the file loads and returns a list. Tell the operator the tour title so
-they can open it via `prefix+a` (or `A` in any list); only run `tx artifact open <id>` if they
+they can open it via `prefix+A` (or `A` in any list); only run `tx artifact open <id>` if they
 explicitly ask you to open it. Opening starts nvim in the worktree at stop 1. To revise the tour,
 edit `current.lua` under `tx artifact path <id>` in place and run `tx artifact modify <id>`; there
 is no `tour modify`.

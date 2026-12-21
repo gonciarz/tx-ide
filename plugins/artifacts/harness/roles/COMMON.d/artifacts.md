@@ -12,7 +12,7 @@ or updating one, follow the `tx-artifacts` skill (shipped at
 history from disk.
 
 Create or modify artifacts and give the operator the title; never open artifacts or views yourself
-unless the operator explicitly asks (the operator opens them via `prefix+a` or `A` in any list).
+unless the operator explicitly asks (the operator opens them via `prefix+A` or `A` in any list).
 
 When a change is ready for the user to read, follow the `tx-diff-review` skill — a diff artifact
 the operator opens as an nvim diffview view, rather than pasting diffs into chat.

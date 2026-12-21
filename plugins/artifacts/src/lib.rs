@@ -1,5 +1,5 @@
 //! tx-core plugin `artifacts`: durable versioned deliverables (`tx artifact …`), effort groups
-//! (`tx group`), and prefix+a (`_artifact-menu`, `_artifact-pick`, `_artifact-go`).
+//! (`tx group`), and prefix+A (`_artifact-menu`, `_artifact-pick`, `_artifact-go`).
 //!
 //! The store lives under `<data>/plugins/artifacts/`: `<id>.json` records,
 //! `<id>/current<ext>` working copies, `<id>/revs/<n><ext>` snapshots, plus the plugin's own

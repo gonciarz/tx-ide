@@ -127,7 +127,7 @@ pub struct Artifact {
     pub filename: String,
     pub created_at: Number,
     pub group: Option<String>,
-    /// Hidden from prefix+a and `ls` (content kept); `ls --archived` shows it.
+    /// Hidden from prefix+A and `ls` (content kept); `ls --archived` shows it.
     pub archived: bool,
     history: Vec<Touch>,
 }

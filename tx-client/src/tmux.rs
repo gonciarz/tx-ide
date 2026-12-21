@@ -25,7 +25,7 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 pub const SHOWS_OPTION: &str = "@tx-shows";
 const STATUS_MILLISECONDS: &str = "5000";
 
-/// The popup palette (the picker's and prefix+a's).
+/// The popup palette (the picker's and prefix+A's).
 pub use crate::palette::{ACCENT_HEX, BG_DEEP_HEX, DIM_FG_HEX, FG_HEX, WORKING_HEX};
 
 #[derive(Debug, thiserror::Error)]

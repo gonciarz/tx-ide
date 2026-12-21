@@ -25,13 +25,13 @@ the agent that created it, with its files under `tx artifact path <id>`. Subcomm
 - A diff is never hand-edited: `tx artifact modify <id>` rewrites its patch from the worktree,
   and so does every `tx artifact open`.
 - **Do not open artifacts yourself unless explicitly asked:** give the operator the artifact's
-  title so they can open it via `prefix+a` (or `A` in picker/timeline/home/graph/board). Only run
+  title so they can open it via `prefix+A` (or `A` in picker/timeline/home/graph/board). Only run
   `tx artifact open <id>` when the operator asks you to open it — it opens an nvim view bound to
   the artifact (a document on its file, a diff in Diffview or the saved patch if unavailable, a
   tour with its stops loaded). Use it instead of hand-starting an nvim view on the file.
 - `tx artifact ls [--kind K] [--session S]` lists artifacts; `tx artifact show <id>` prints the
   metadata and the revision log; `tx artifact diff <id>` diffs the last two revisions.
-- A finished deliverable that clutters the `prefix+a` picker: `tx artifact archive <id>` hides it
+- A finished deliverable that clutters the `prefix+A` picker: `tx artifact archive <id>` hides it
   from the picker and `tx artifact ls` (content kept; `unarchive` restores, `ls --archived` shows
   it).
 - The store lives under `$TX_DATA_DIR/plugins/artifacts/` — never create or move files there by

@@ -1,4 +1,4 @@
-//! `_artifact-menu` / `_artifact-pick` / `_artifact-go`: the prefix+a seam, ported from main's
+//! `_artifact-menu` / `_artifact-pick` / `_artifact-go`: the prefix+A seam, ported from main's
 //! `verbs/artifact_menu.rs`.
 //!
 //! The key fires INSIDE the nested session (the bind forwards it one level down while the pane
@@ -8,7 +8,7 @@
 //! its live children. The popup fits inside the pane, scrolling a long list; a pane too small
 //! for any list gets it over the terminal instead. A pick is shown through tx-client's
 //! [`Ui::show_session`], as the timeline's are: a row's key moves the cursor to it, then Enter
-//! focuses the chosen view (else opens it from the pane prefix+a fired in), a lets the operator
+//! focuses the chosen view (else opens it from the pane prefix+A fired in), a lets the operator
 //! pick the pane to attach it into, starting on that pane (attach-to); p nest-attaches it in a
 //! full-screen popup, titled with its tags and owner.
 //! In an artifact's view (a tx-client view bound to it) the key goes back to the controlling
@@ -283,7 +283,7 @@ fn failed(error: impl std::fmt::Display) -> VerbError {
 }
 
 impl Nav<'_> {
-    /// How the status line names the key that opened the menu (`prefix+a`).
+    /// How the status line names the key that opened the menu (`prefix+A`).
     fn label(&self) -> String {
         tx_core::keys::label(self.core, crate::PLUGIN_ID, "menu")
     }
@@ -646,7 +646,7 @@ impl Nav<'_> {
     }
 
     /// The client the picker's popup goes on, with its columns and rows: `client`, whose screen
-    /// is the pane prefix+a fired in, unless that pane cannot hold the header, one row and the
+    /// is the pane prefix+A fired in, unless that pane cannot hold the header, one row and the
     /// hint inside a border; then the terminal it is shown on. `_artifact-pick` asks again, so
     /// both lay the list out for the same width.
     fn popup_area(&self, client: &str) -> (String, usize, usize) {

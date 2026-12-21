@@ -344,7 +344,7 @@ impl ArtifactService {
         Ok(artifact)
     }
 
-    /// Archive (hide from prefix+a and default listings, content kept) or unarchive: metadata
+    /// Archive (hide from prefix+A and default listings, content kept) or unarchive: metadata
     /// only, no touch, one log line.
     pub fn set_archived(
         &self,

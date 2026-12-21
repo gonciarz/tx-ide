@@ -1,7 +1,7 @@
 //! tx-core plugin `tour`: a code tour is an artifact of kind `tour` whose working copy
 //! `current.lua` is a Lua file returning the ordered stops (`{file, line, label, message,
 //! severity}`, `file` relative to the tour's worktree). `tx tour create` registers one through
-//! the artifacts service; `tx tour open` (also what `tx artifact open` and prefix+a run for a
+//! the artifacts service; `tx tour open` (also what `tx artifact open` and prefix+A run for a
 //! tour, by the open-by-kind convention) starts a tx-client view of kind `tour`: nvim in the
 //! worktree running the tour plugin's `require("tx-tour")(<current.lua>)`, bound to the artifact.
 //!

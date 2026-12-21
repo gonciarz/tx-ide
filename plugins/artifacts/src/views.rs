@@ -1,7 +1,7 @@
 //! An artifact's editor view, bound to the artifact through `@tx-view-bound`: for a document a
 //! tx-client view of kind `editor` running the editor on `current<ext>`; for a diff one of kind
 //! `diff` running diffview against the base in the worktree (`kinds::open` decides). No core
-//! record. Shared by `artifact open` and prefix+a.
+//! record. Shared by `artifact open` and prefix+A.
 
 use std::path::Path;
 use std::process::Command;
@@ -42,7 +42,7 @@ pub fn view_name(ui: &Ui, artifact: &Artifact) -> String {
     base
 }
 
-/// A tmux session prefix+a or `artifact open` shows: an agent's or a view's. The tags go on the popup's title.
+/// A tmux session prefix+A or `artifact open` shows: an agent's or a view's. The tags go on the popup's title.
 pub struct Shown {
     pub name: String,
     pub tags: Vec<String>,

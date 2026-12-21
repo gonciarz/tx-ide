@@ -47,7 +47,7 @@ const DEFAULT_KEYS: &str = "set -g @tx-key-ui-send_prefix 'C-a'\n\
      set -g @tx-key-ui-window_next 'C-Tab'\n\
      set -g @tx-key-ui-window_previous 'C-S-Tab'\n\
      set -g @tx-key-ui-select_pane 'M-'\n\
-     set -g @tx-key-artifacts-menu 'a'\n\
+     set -g @tx-key-artifacts-menu 'A'\n\
      set -g @tx-key-assistant-ask '/'\n\
      set -g @tx-key-attention-next 'Space'\n\
      set -g @tx-key-board-open 'b'\n\
@@ -141,7 +141,7 @@ fn start_server(cli: &Cli) {
                     .tmux_out(&["list-keys", "-T", "prefix", "n"])
                     .contains("tmux-new-agent")
                 && cli
-                    .tmux_out(&["list-keys", "-T", "prefix", "a"])
+                    .tmux_out(&["list-keys", "-T", "prefix", "A"])
                     .contains("tmux-artifact-menu")
                 && cli
                     .tmux_out(&["list-keys", "-T", "prefix", "T"])
@@ -325,7 +325,7 @@ fn update_materialises_resources() {
         ("picker", "keys=t"),
         ("edit", "keys=e"),
         ("spawn", "keys=n"),
-        ("artifacts", "keys=a"),
+        ("artifacts", "keys=A"),
         ("timeline", "keys=T"),
         ("tune", "keys=u"),
         ("graph", "keys=g"),
@@ -416,7 +416,7 @@ fn update_fragment_loads() {
         format!("TX_BIN={}", exe().display())
     );
     assert!(bound("prefix", "n").contains("tmux-new-agent"));
-    assert!(bound("prefix", "a").contains("tmux-artifact-menu"));
+    assert!(bound("prefix", "A").contains("tmux-artifact-menu"));
     assert!(bound("prefix", "T").contains("_timeline-open"));
     assert!(bound("prefix", "m").contains("_home-open"));
     assert_eq!(cli.tmux_out(&["show-option", "-gv", "prefix"]), "C-a");
@@ -462,7 +462,7 @@ fn update_fragment_loads() {
     assert!(bound("prefix", "g").contains("_graph-open"));
     assert!(bound("prefix", "Space").contains("attention next"));
     assert!(bound("prefix", "?").contains("keymap"));
-    assert!(bound("prefix", "a").contains("send-prefix"));
+    assert!(bound("prefix", "A").contains("send-prefix"));
     let notes = cli.tmux_out(&["list-keys", "-N", "-T", "prefix"]);
     for note in [
         "Find an agent or other process",

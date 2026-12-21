@@ -394,6 +394,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
     let given: Vec<&str> = [
         "TX_BIN",
         "TX_APPNAME",
+        "TX_ORIGIN_APPNAME",
         "TX_CONFIG_DIR",
         "TX_DATA_DIR",
         "TX_STATE_DIR",
@@ -440,6 +441,7 @@ fn a_plugin_program_is_told_which_core_and_which_plugin_it_runs_for() {
         format!("TX_CONFIG_DIR={}", state.display()),
         format!("TX_CONFIG_FILE={}", other.display()),
         format!("TX_DATA_DIR={}", state.display()),
+        "TX_ORIGIN_APPNAME=tx-ide".to_owned(),
         "TX_PLUGIN_API=1".to_owned(),
         format!(
             "TX_PLUGIN_DATA_DIR={}",

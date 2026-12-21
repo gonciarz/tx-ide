@@ -332,6 +332,8 @@ pub struct CoreConfig {
     pub trusted_projects: Vec<PathBuf>,
     /// Remote hosts mapped by short name (`remotes:` in `config.yaml`).
     pub remotes: BTreeMap<String, RemoteHost>,
+    /// When true, `remotes:` from `config.yaml` are ignored (`--no-remotes` / `TX_NO_REMOTES=1`).
+    pub no_remotes: bool,
     /// The argv prefix the hooks an engine wires run (`[tx, "chat", "hook"]`). Empty: none.
     pub hook_command: Vec<String>,
     /// The plugin roots, in order, when the caller names them; `None`: the two defaults of
@@ -358,6 +360,7 @@ impl CoreConfig {
             harnesses: Vec::new(),
             trusted_projects: Vec::new(),
             remotes: BTreeMap::new(),
+            no_remotes: false,
             hook_command: Vec::new(),
             plugin_dirs: None,
             given: Vec::new(),
@@ -432,6 +435,11 @@ impl CoreConfig {
 
     pub fn remotes(mut self, remotes: BTreeMap<String, RemoteHost>) -> Self {
         self.remotes = remotes;
+        self
+    }
+
+    pub fn no_remotes(mut self, no_remotes: bool) -> Self {
+        self.no_remotes = no_remotes;
         self
     }
 
@@ -551,6 +559,9 @@ impl CoreConfig {
         for root in self.plugin_dirs.iter().flatten() {
             arguments.push("--plugin-dir".to_owned());
             arguments.push(root.to_string_lossy().into_owned());
+        }
+        if self.no_remotes {
+            arguments.push("--no-remotes".to_owned());
         }
         arguments
     }

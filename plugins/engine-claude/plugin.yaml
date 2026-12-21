@@ -26,6 +26,7 @@ engine:
   notes: ["claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers"]
   models: [fable, opus, sonnet, haiku]
   efforts: [low, medium, high, xhigh, max]
+  config_dir_env: CLAUDE_CONFIG_DIR
 
 resources:
   - harness/skills/batch/SKILL.md

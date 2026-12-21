@@ -76,7 +76,6 @@ fn what_the_engines_add_is_what_their_programs_report() {
             "mine\ttest\n# antigravity: name a base model (gemini-4-neon) and let the effort pick its tier; a model id \
              with a tier (gemini-4-neon-low) and a different effort make agy fall back to high, and max \
              is high on gemini 4 neon\n\
-             # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
@@ -124,7 +123,6 @@ fn what_the_engines_add_is_what_their_programs_report() {
             "# antigravity: name a base model (gemini-4-neon) and let the effort pick its tier; a model id \
              with a tier (gemini-4-neon-low) and a different effort make agy fall back to high, and max \
              is high on gemini 4 neon\n\
-             # antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH\n\
              # antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\

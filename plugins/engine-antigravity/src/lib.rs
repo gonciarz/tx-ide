@@ -33,18 +33,22 @@
 //! [`READY_EVENT`] a second after launch, while agy still runs; it takes the agent out of
 //! `Starting` and changes nothing later.
 //!
-//! A fork copies the source's conversation database under the new session's id before agy
-//! starts: `sqlite3 <src>.db ".backup <new>.db"`, then the new ids into `trajectory_meta`, as
-//! agy's own `/fork` writes them. The copy runs in the launch's shell, since `fork` is pure; a
-//! failed copy leaves no database behind.
+//! A fork copies the source's conversation database under the new session's id using the bundled
+//! SQLite online backup API and writes the new ids into `trajectory_meta`, as agy's own `/fork`
+//! writes them. The copy runs synchronously in `fork`, before agy starts; any failure removes the
+//! partial database and refuses the fork loudly instead of leaving an empty agent behind.
 //!
 //! `archive` keeps the transcript (`<archive>/<id>.jsonl`, by offset) and, once the agent has
 //! ended, the conversation database (`<archive>/<id>.db`) as one consistent SQLite backup, its
-//! write-ahead log folded in, even while agy is still shutting down; a raw copy without
-//! `sqlite3`. `restore` puts back what is missing before a resume.
+//! write-ahead log folded in, even while agy is still shutting down. `restore` puts back what is
+//! missing before a resume.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
+
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags, params};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,7 +61,6 @@ use tx_core::{
 };
 
 pub const AGY_BIN: &str = "agy";
-pub const SQLITE_BIN: &str = "sqlite3";
 /// The kind this engine provides.
 pub const KIND: EngineKind = EngineKind::ANTIGRAVITY;
 /// The `ext` key this engine owns.
@@ -94,8 +97,11 @@ pub const PLUGIN_NAME: &str = "tx";
 pub const PLUGIN_SKILLS_DIR: &str = ".agents/plugins/tx/skills";
 /// The plugin's manifest; a version keeps `agy plugin validate` quiet.
 pub const PLUGIN_VERSION: &str = "1.0.0";
-/// How long a `sqlite3` waits on agy's lock before giving up.
-pub const BUSY_TIMEOUT: &str = ".timeout 5000";
+/// How long SQLite waits on agy's lock before giving up.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+/// Pages copied per online-backup step before briefly yielding to a live agy writer.
+const BACKUP_PAGES_PER_STEP: i32 = 100;
+const BACKUP_STEP_PAUSE: Duration = Duration::from_millis(25);
 
 /// The tool set of agy's default agent (1.5.16), less `swarm`, which a built-in plugin adds
 /// to the default agent only. A custom agent gets only the tools it lists,
@@ -140,11 +146,10 @@ pub const QUESTION_TOOL: &str = "ask_question";
 pub const READY_DELAY_SECONDS: u32 = 1;
 
 /// What `tx harness ls` prints for every agent of this engine; the manifest says the same.
-pub const NOTES: [&str; 3] = [
+pub const NOTES: [&str; 2] = [
     "antigravity: name a base model (gemini-4-neon) and let the effort pick its tier; a model id \
      with a tier (gemini-4-neon-low) and a different effort make agy fall back to high, and max \
      is high on gemini 4 neon",
-    "antigravity fork copies the conversation with the sqlite3 CLI, which must be on PATH",
     "antigravity runs the Claude models too (claude-opus-5-5), billed per token through \
      Antigravity: set a Gemini model when agent.model names a Claude one",
 ];
@@ -384,18 +389,45 @@ fn copy_tree(
     Ok(())
 }
 
-/// `.backup "<path>"`, quoted for SQLite's dot-command parser.
-pub fn backup_command(destination: &Path) -> String {
-    let path = destination
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!(".backup \"{path}\"")
+fn remove_if_present(path: &Path) -> Result<(), EngineError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(EngineError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
-/// A consistent copy of the live database at `destination` through SQLite's online backup,
-/// written beside it and renamed into place; a raw copy when `sqlite3` is not installed.
-fn backup_database(live: &Path, destination: &Path) -> Result<(), EngineError> {
+fn remove_wal_sidecars(database: &Path) -> Result<(), EngineError> {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", database.to_string_lossy()));
+        remove_if_present(&sidecar)?;
+    }
+    Ok(())
+}
+
+fn remove_sqlite_files(database: &Path) -> Result<(), EngineError> {
+    remove_wal_sidecars(database)?;
+    remove_if_present(database)
+}
+
+fn sqlite_error(path: &Path, context: &str, error: rusqlite::Error) -> EngineError {
+    EngineError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::other(format!("{context}: {error}")),
+    }
+}
+
+/// Copies `source` to `destination` through SQLite's online backup API via a `.partial` staging
+/// file, runs `after_backup` on the staged copy, checkpoints any WAL frames into the single file,
+/// and atomically renames it into place. Any failure removes the staged files.
+fn copy_database(
+    source: &Path,
+    destination: &Path,
+    after_backup: impl FnOnce(&Connection) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |source| EngineError::Io { path, source }
@@ -404,28 +436,94 @@ fn backup_database(live: &Path, destination: &Path) -> Result<(), EngineError> {
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
     let partial = PathBuf::from(format!("{}.partial", destination.to_string_lossy()));
-    let output = std::process::Command::new(SQLITE_BIN)
-        .args(["-cmd", BUSY_TIMEOUT])
-        .arg(live)
-        .arg(backup_command(&partial))
-        .output();
-    match output {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            mirror_file_exact(live, destination)
-        }
-        Err(source) => Err(EngineError::Io {
-            path: live.to_path_buf(),
+    remove_sqlite_files(&partial)?;
+
+    let outcome = (|| -> Result<(), EngineError> {
+        // Open without SQLITE_OPEN_CREATE so a missing database is never created empty.
+        // Read-write is required because closed WAL databases lack `-shm` until opened read-write.
+        let source_connection = Connection::open_with_flags(
             source,
-        }),
-        Ok(output) if !output.status.success() => Err(EngineError::Io {
-            path: live.to_path_buf(),
-            source: std::io::Error::other(format!(
-                "{SQLITE_BIN} backup failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )),
-        }),
-        Ok(_) => std::fs::rename(&partial, destination).map_err(io(destination)),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| sqlite_error(source, "open source database", error))?;
+        source_connection
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .map_err(|error| sqlite_error(source, "set source busy timeout", error))?;
+
+        let mut destination_connection = Connection::open_with_flags(
+            &partial,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| sqlite_error(&partial, "open destination database", error))?;
+        destination_connection
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .map_err(|error| sqlite_error(&partial, "set destination busy timeout", error))?;
+
+        {
+            let backup = Backup::new(&source_connection, &mut destination_connection)
+                .map_err(|error| sqlite_error(source, "initialize SQLite backup", error))?;
+            backup
+                .run_to_completion(BACKUP_PAGES_PER_STEP, BACKUP_STEP_PAUSE, None)
+                .map_err(|error| sqlite_error(source, "SQLite backup failed", error))?;
+        }
+        drop(source_connection);
+
+        after_backup(&destination_connection)?;
+        destination_connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|error| sqlite_error(&partial, "checkpoint destination database", error))?;
+        destination_connection
+            .close()
+            .map_err(|(_, error)| sqlite_error(&partial, "close destination database", error))?;
+
+        remove_wal_sidecars(&partial)?;
+        remove_wal_sidecars(destination)?;
+        std::fs::rename(&partial, destination).map_err(io(destination))
+    })();
+
+    if outcome.is_err() {
+        let _ = remove_sqlite_files(&partial);
     }
+    outcome
+}
+
+/// A consistent copy of the live database at `destination` through SQLite's online backup,
+/// written beside it and renamed into place.
+fn backup_database(live: &Path, destination: &Path) -> Result<(), EngineError> {
+    copy_database(live, destination, |_| Ok(()))
+}
+
+/// Copies `source` into `destination` and rewrites `trajectory_meta` with the fork's new
+/// `conversation` and `trajectory` identifiers.
+fn fork_database(
+    source: &Path,
+    destination: &Path,
+    conversation: &str,
+    trajectory: &str,
+) -> Result<(), EngineError> {
+    if !source.is_file() {
+        return Err(EngineError::Refused(format!(
+            "antigravity cannot fork: conversation database {} not found",
+            source.display()
+        )));
+    }
+    copy_database(source, destination, |connection| {
+        let updated_rows = connection
+            .execute(
+                "UPDATE trajectory_meta SET cascade_id = ?1, trajectory_id = ?2",
+                params![conversation, trajectory],
+            )
+            .map_err(|error| sqlite_error(destination, "update trajectory_meta", error))?;
+        if updated_rows == 0 {
+            return Err(EngineError::Refused(format!(
+                "antigravity cannot fork: conversation database {} has no trajectory_meta row",
+                source.display()
+            )));
+        }
+        Ok(())
+    })
 }
 
 /// `--settings` for one launch: trust the worktree, without the dialog and without writing it.
@@ -670,9 +768,9 @@ impl LlmEngine for AntigravityAdapter {
         ))
     }
 
-    /// A copy of the source's conversation database under the new session's id, made by the
-    /// launch's shell, then `--conversation <id> -i <prompt>` on it. The plan records the new
-    /// conversation up front.
+    /// Copies the source's conversation database under the new session's id using bundled SQLite,
+    /// rewrites `trajectory_meta`, then launches `--conversation <id> -i <prompt>` directly. The
+    /// plan records the new conversation up front.
     fn fork(
         &self,
         request: &LaunchRequest<'_>,
@@ -689,28 +787,18 @@ impl LlmEngine for AntigravityAdapter {
         let trajectory = uuid::Uuid::new_v4().to_string();
         let args = vec![CONVERSATION_FLAG.to_owned(), conversation.clone()];
         let (program, args, workspace) = self.command_line(request, args, prompt)?;
-        // $1 source database, $2 the backup command writing $3, the new database; $4 and $5 the
-        // new conversation and trajectory ids (uuids). A failed step removes the new database.
-        let script = format!(
-            "if test -f \"$1\" && {SQLITE_BIN} -cmd '{BUSY_TIMEOUT}' \"$1\" \"$2\" && \
-             {SQLITE_BIN} -cmd '{BUSY_TIMEOUT}' \"$3\" \"UPDATE trajectory_meta SET \
-             cascade_id='$4', trajectory_id='$5'\"; then shift 5; exec \"$@\"; fi; \
-             rm -f \"$3\"; echo \"tx: antigravity could not copy conversation $1\" >&2; exit 1"
-        );
-        let database = self.database_path(&conversation);
-        let arguments = vec![
-            self.database_path(source_conversation)
-                .to_string_lossy()
-                .into_owned(),
-            backup_command(&database),
-            database.to_string_lossy().into_owned(),
-            conversation.clone(),
-            trajectory,
-        ];
+        let source_database = self.database_path(source_conversation);
+        let destination_database = self.database_path(&conversation);
+        fork_database(
+            &source_database,
+            &destination_database,
+            &conversation,
+            &trajectory,
+        )?;
         let data = self
             .with_conversation(engine_data(self, request.session), &conversation, None)
             .unwrap_or_else(|| engine_data(self, request.session).clone());
-        let mut plan = plan_with(workspace, wrapped(script, arguments, program, args));
+        let mut plan = plan_with(workspace, LaunchPlan::new(program).args(args));
         plan.engine_data = Some(data);
         Ok(plan)
     }
@@ -812,18 +900,7 @@ impl LlmEngine for AntigravityAdapter {
         let archived_database = archive_directory.join(format!("{conversation}.db"));
         let mut restored = false;
         if !database.exists() && archived_database.is_file() {
-            for suffix in ["-wal", "-shm"] {
-                let stale = PathBuf::from(format!("{}{suffix}", database.to_string_lossy()));
-                match std::fs::remove_file(&stale) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(EngineError::Io {
-                            path: stale,
-                            source: error,
-                        });
-                    }
-                    _ => {}
-                }
-            }
+            remove_wal_sidecars(&database)?;
             mirror_file_exact(&archived_database, &database)?;
             restored = true;
         }
@@ -924,5 +1001,279 @@ impl tx_core::Plugin for AntigravityPlugin {
             antigravity_home_from_env(),
         )));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tx_core::{Profile, ResolvedProfile};
+
+    fn create_conversation_database(
+        path: &Path,
+        conversation: &str,
+        trajectory: &str,
+    ) -> Connection {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE trajectory_meta (
+                     trajectory_id TEXT PRIMARY KEY,
+                     cascade_id TEXT,
+                     trajectory_type INTEGER,
+                     source INTEGER
+                 );
+                 CREATE TABLE steps (
+                     idx INTEGER PRIMARY KEY,
+                     payload TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source)
+                 VALUES (?1, ?2, 4, 17)",
+                params![trajectory, conversation],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO steps (idx, payload) VALUES (0, 'initial-turn')",
+                [],
+            )
+            .unwrap();
+        connection
+    }
+
+    fn agent_record(identifier: &str, name: &str, engine_data: Value) -> Agent {
+        let mut record = Agent::from_json(&format!(
+            r#"{{"version":2,"id":"{identifier}","name":"{name}","engine":"antigravity","working_directory":"/worktree","roles":[],"state":"working","created_at":1.0,"last_modified_at":1.0,"tags":[]}}"#
+        ))
+        .unwrap();
+        if !engine_data.is_null() {
+            record.ext.insert(EXT_KEY.to_owned(), engine_data);
+        }
+        record
+    }
+
+    fn empty_profile() -> (TempDir, Profile) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::write(
+            ResolvedProfile::default(),
+            &directory.path().join("profile.md"),
+        )
+        .unwrap();
+        (directory, profile)
+    }
+
+    #[test]
+    fn fork_copies_live_wal_database_and_rewrites_trajectory_meta() {
+        let home = tempfile::tempdir().unwrap();
+        let adapter = AntigravityAdapter::new(home.path());
+        let source_conversation = "11111111-1111-4111-8111-111111111111";
+        let source_trajectory = "22222222-2222-4222-8222-222222222222";
+        let source_database = adapter.database_path(source_conversation);
+
+        // Keep the writer connection open with uncheckpointed WAL writes, as a live agy does.
+        let live_writer =
+            create_conversation_database(&source_database, source_conversation, source_trajectory);
+        live_writer
+            .execute(
+                "INSERT INTO steps (idx, payload) VALUES (1, 'uncheckpointed-wal-turn')",
+                [],
+            )
+            .unwrap();
+
+        let source = agent_record(
+            "source-agent-id",
+            "source",
+            json!({ CONVERSATION_ID_KEY: source_conversation }),
+        );
+        let fork_identifier = "33333333-3333-4333-8333-333333333333";
+        let fork_session = agent_record(fork_identifier, "source-fork", Value::Null);
+        let (_profile_directory, profile) = empty_profile();
+
+        let plan = adapter
+            .fork(
+                &LaunchRequest::new(&fork_session, &profile),
+                &source,
+                "next",
+            )
+            .unwrap();
+
+        assert_eq!(plan.program, AGY_BIN);
+        assert_eq!(plan.args[0], CONVERSATION_FLAG);
+        assert_eq!(plan.args[1], fork_identifier);
+        assert_eq!(plan.args.last().map(String::as_str), Some("next"));
+        assert_eq!(
+            plan.engine_data.as_ref().unwrap()[CONVERSATION_ID_KEY],
+            fork_identifier
+        );
+
+        let forked_database = adapter.database_path(fork_identifier);
+        assert!(forked_database.is_file());
+        assert!(!PathBuf::from(format!("{}.partial", forked_database.to_string_lossy())).exists());
+        assert!(!PathBuf::from(format!("{}-wal", forked_database.to_string_lossy())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", forked_database.to_string_lossy())).exists());
+
+        let forked_connection = Connection::open(&forked_database).unwrap();
+        let (cascade_identifier, trajectory_identifier): (String, String) = forked_connection
+            .query_row(
+                "SELECT cascade_id, trajectory_id FROM trajectory_meta",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cascade_identifier, fork_identifier);
+        assert_ne!(trajectory_identifier, source_trajectory);
+        assert!(uuid::Uuid::parse_str(&trajectory_identifier).is_ok());
+
+        let payloads: Vec<String> = forked_connection
+            .prepare("SELECT payload FROM steps ORDER BY idx")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(payloads, ["initial-turn", "uncheckpointed-wal-turn"]);
+
+        // Source metadata remains untouched.
+        let source_cascade: String = live_writer
+            .query_row("SELECT cascade_id FROM trajectory_meta", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(source_cascade, source_conversation);
+    }
+
+    #[test]
+    fn fork_fails_loudly_when_source_database_is_missing_or_corrupt() {
+        let home = tempfile::tempdir().unwrap();
+        let adapter = AntigravityAdapter::new(home.path());
+        let (_profile_directory, profile) = empty_profile();
+
+        let source_conversation = "44444444-4444-4444-8444-444444444444";
+        let source = agent_record(
+            "source-agent-id",
+            "source",
+            json!({ CONVERSATION_ID_KEY: source_conversation }),
+        );
+        let fork_identifier = "55555555-5555-4555-8555-555555555555";
+        let fork_session = agent_record(fork_identifier, "source-fork", Value::Null);
+        let forked_database = adapter.database_path(fork_identifier);
+
+        // Missing source database.
+        let missing_error = adapter
+            .fork(
+                &LaunchRequest::new(&fork_session, &profile),
+                &source,
+                "next",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&missing_error, EngineError::Refused(message) if message.contains("not found")),
+            "{missing_error:?}"
+        );
+        assert!(!forked_database.exists());
+
+        // Corrupt source database (not SQLite).
+        let source_database = adapter.database_path(source_conversation);
+        std::fs::create_dir_all(source_database.parent().unwrap()).unwrap();
+        std::fs::write(&source_database, b"not a sqlite database").unwrap();
+        let corrupt_error = adapter
+            .fork(
+                &LaunchRequest::new(&fork_session, &profile),
+                &source,
+                "next",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&corrupt_error, EngineError::Io { .. }),
+            "{corrupt_error:?}"
+        );
+        assert!(!forked_database.exists());
+        assert!(!PathBuf::from(format!("{}.partial", forked_database.to_string_lossy())).exists());
+
+        // Empty trajectory_meta table.
+        std::fs::remove_file(&source_database).unwrap();
+        let connection = Connection::open(&source_database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE trajectory_meta (
+                     trajectory_id TEXT PRIMARY KEY,
+                     cascade_id TEXT
+                 );",
+            )
+            .unwrap();
+        drop(connection);
+        let empty_meta_error = adapter
+            .fork(
+                &LaunchRequest::new(&fork_session, &profile),
+                &source,
+                "next",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&empty_meta_error, EngineError::Refused(message) if message.contains("no trajectory_meta row")),
+            "{empty_meta_error:?}"
+        );
+        assert!(!forked_database.exists());
+        assert!(!PathBuf::from(format!("{}.partial", forked_database.to_string_lossy())).exists());
+    }
+
+    #[test]
+    fn archive_and_restore_copy_closed_wal_database_without_sqlite3_cli() {
+        let home = tempfile::tempdir().unwrap();
+        let archive_directory = tempfile::tempdir().unwrap();
+        let adapter = AntigravityAdapter::new(home.path());
+        let conversation = "66666666-6666-4666-8666-666666666666";
+        let source_database = adapter.database_path(conversation);
+
+        let connection =
+            create_conversation_database(&source_database, conversation, "traj-archive");
+        connection.close().unwrap();
+        // Closed WAL DB with no sidecars on disk.
+        remove_wal_sidecars(&source_database).unwrap();
+
+        let mut ended_session = agent_record(
+            "ended-agent",
+            "ended",
+            json!({ CONVERSATION_ID_KEY: conversation }),
+        );
+        ended_session.state = LlmEngineState::Ended;
+
+        adapter
+            .archive(&ended_session, archive_directory.path())
+            .unwrap();
+        let archived_database = archive_directory.path().join(format!("{conversation}.db"));
+        assert!(archived_database.is_file());
+
+        // Remove live DB, leave stale sidecar, and verify restore puts the DB back cleanly.
+        remove_sqlite_files(&source_database).unwrap();
+        std::fs::write(
+            format!("{}-wal", source_database.to_string_lossy()),
+            b"stale",
+        )
+        .unwrap();
+        assert!(
+            adapter
+                .restore(&ended_session, archive_directory.path())
+                .unwrap()
+        );
+        assert!(source_database.is_file());
+        assert!(!PathBuf::from(format!("{}-wal", source_database.to_string_lossy())).exists());
+
+        let restored = Connection::open(&source_database).unwrap();
+        let restored_cascade: String = restored
+            .query_row("SELECT cascade_id FROM trajectory_meta", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(restored_cascade, conversation);
     }
 }

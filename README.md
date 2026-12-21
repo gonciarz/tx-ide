@@ -127,7 +127,6 @@ plugin needs that is missing from `PATH`:
 | `fzf` | `picker` (`prefix+t`), `chat` (`prefix+f`), `edit` (`prefix+e`) |
 | `gh` (signed in) | `board` (`prefix+b`) |
 | `python3` | `tutor` |
-| `sqlite3` | `engine-antigravity` (`tx fork`) |
 | `claude` | `engine-claude` (default engine) and `assistant` |
 | `codex`, `cursor-agent`, `agy` | only if you use those engines |
 

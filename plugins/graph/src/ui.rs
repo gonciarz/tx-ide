@@ -42,7 +42,7 @@ const KEYS: [(&str, &str); 14] = [
     ("enter", "jump to the agent's pane"),
     ("m", "message the agent, as you"),
     ("f", "fork the agent (asks for a name; blank: <name>-fork)"),
-    ("a", "the agent's artifacts"),
+    ("A", "the agent's artifacts"),
     ("x", "stop the agent, after y"),
     ("r", "respawn an ended agent"),
     ("g", "next group: all → each group → all"),
@@ -295,7 +295,7 @@ fn footer_line(app: &App) -> Line<'static> {
             let group = app.group().unwrap_or("all");
             Line::styled(
                 format!(
-                    "  enter jump · m message · f fork · a artifacts · x stop · g group: {group} · ? keys"
+                    "  enter jump · m message · f fork · A artifacts · x stop · g group: {group} · ? keys"
                 ),
                 dim(),
             )

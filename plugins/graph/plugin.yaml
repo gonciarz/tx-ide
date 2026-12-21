@@ -16,7 +16,7 @@ verbs:
     bin: tx-graph
     args: [_graph-resident]
   - name: _graph-attach
-    usage: "_graph-attach   start or attach the resident graph; q detaches (the popup's command, internal)"
+    usage: "_graph-attach [<pane> <client>]   start or attach the resident graph; q detaches (the popup's command, internal)"
     bin: tx-graph
     args: [_graph-attach]
   - name: _graph-open

@@ -1,12 +1,12 @@
 api: 1
 id: artifacts
-description: Durable versioned artifacts, effort groups, and the prefix+a menu.
+description: Durable versioned artifacts, effort groups, and the prefix+A menu.
 tier: core
 needs: [git, nvim]
 settings:
   editor: nvim                   # the program an artifact's view runs
   keys:
-    menu: a                      # prefix+a: the artifacts of the agent in the active pane
+    menu: A                      # prefix+A: the artifacts of the agent in the active pane
 
 verbs:
   - name: artifact
@@ -18,11 +18,11 @@ verbs:
     bin: tx-artifacts
     args: [group]
   - name: _artifact-menu
-    usage: "_artifact-menu <session> <client>   prefix+a: the artifacts picker, or back from a view (internal)"
+    usage: "_artifact-menu <session> <client>   prefix+A: the artifacts picker, or back from a view (internal)"
     bin: tx-artifacts
     args: [_artifact-menu]
   - name: _artifact-pick
-    usage: "_artifact-pick <session> <client>   the picker inside prefix+a's popup (internal)"
+    usage: "_artifact-pick <session> <client>   the picker inside prefix+A's popup (internal)"
     bin: tx-artifacts
     args: [_artifact-pick]
   - name: _artifact-go

@@ -15,6 +15,8 @@ pub enum Request {
     StartAgent(u64),
     /// Enter / a / p: show the agent working on the card.
     ShowAgent(Show, String),
+    /// `A`: open the card's agent's artifacts overlay.
+    Artifacts { id: String, name: String },
     /// `o`.
     Browser(u64),
     /// `c`: `gh issue comment`, on the terminal.
@@ -368,6 +370,7 @@ impl App {
             KeyCode::Enter => self.show(Show::Focus),
             KeyCode::Char('a') => self.show(Show::AttachTo),
             KeyCode::Char('p') => self.show(Show::Popup),
+            KeyCode::Char('A') => self.artifacts(),
             _ => {}
         }
     }
@@ -392,6 +395,26 @@ impl App {
             None => {
                 self.notice = Some(format!(
                     "#{}: no agent running on it (s starts one)",
+                    card.issue.number
+                ));
+            }
+        }
+    }
+
+    fn artifacts(&mut self) {
+        let Some(card) = self.selected() else {
+            return;
+        };
+        match card.artifacts_agent() {
+            Some(agent) => {
+                self.request = Some(Request::Artifacts {
+                    id: agent.id.clone(),
+                    name: agent.name.clone(),
+                });
+            }
+            None => {
+                self.notice = Some(format!(
+                    "#{}: no agent on it (s starts one)",
                     card.issue.number
                 ));
             }
@@ -536,5 +559,31 @@ mod tests {
         app.handle_key(key(KeyCode::Char('L')));
         app.handle_key(key(KeyCode::Esc));
         assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn shift_a_requests_artifacts_for_live_or_ended_card_agent() {
+        use crate::model::CardAgent;
+        use tx_core::LlmEngineState;
+
+        let mut app = App::new(board(), 0.0);
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(app.request, None);
+        assert!(app.notice.as_deref().unwrap().starts_with("#1: no agent"));
+
+        app.board.columns[0].cards[0].agents.push(CardAgent {
+            id: "agent-ended".to_owned(),
+            name: "issue-1".to_owned(),
+            state: LlmEngineState::Ended,
+            waiting: false,
+        });
+        app.handle_key(key(KeyCode::Char('A')));
+        assert_eq!(
+            app.request.take(),
+            Some(Request::Artifacts {
+                id: "agent-ended".to_owned(),
+                name: "issue-1".to_owned(),
+            })
+        );
     }
 }

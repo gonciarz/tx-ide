@@ -1,4 +1,4 @@
-//! Cross-plugin checks for `artifacts` + `tour` + `ide` (bound views, prefix+a picker, attach-to).
+//! Cross-plugin checks for `artifacts` + `tour` + `ide` (bound views, prefix+A picker, attach-to).
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -80,7 +80,7 @@ fn the_bundles_are_the_shipped_plugins_and_their_verbs_are_their_programs() {
         serde_json::json!({
             "id": "artifacts", "status": "active", "detail": null, "origin": "shipped",
             "directory": tx_tests::shipped().join("artifacts"),
-            "description": "Durable versioned artifacts, effort groups, and the prefix+a menu.",
+            "description": "Durable versioned artifacts, effort groups, and the prefix+A menu.",
             "tier": "core", "requires": [], "needs": ["git", "nvim"],
             "verbs": ["artifact", "group", "_artifact-menu", "_artifact-pick", "_artifact-go"],
             "engine": null,
@@ -318,9 +318,9 @@ fn artifact_open_of_a_tour_runs_the_tour_program() {
     );
 }
 
-// ----- prefix+a ---------------------------------------------------------------------------
+// ----- prefix+A ---------------------------------------------------------------------------
 
-/// The operator's setup for prefix+a: a server set up by `tx update`, an agent `a`, an outer
+/// The operator's setup for prefix+A: a server set up by `tx update`, an agent `a`, an outer
 /// terminal on `home`, whose pane nest-attaches `a`. Returns (a's id, artifact id).
 fn operator(cli: &Cli) -> (String, String) {
     fake_editor(cli);
@@ -348,9 +348,9 @@ fn operator(cli: &Cli) -> (String, String) {
     let a = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     assert!(
         cli.wait_for(5, || cli
-            .tmux_out(&["list-keys", "-T", "prefix", "a"])
+            .tmux_out(&["list-keys", "-T", "prefix", "A"])
             .contains("tmux-artifact-menu")),
-        "prefix+a never bound"
+        "prefix+A never bound"
     );
     let artifact = create(cli, &a, "plan.md", "the plan\n");
     let sock = cli.sock().display().to_string();
@@ -413,7 +413,7 @@ fn terminal_table(cli: &Cli) -> String {
     cli.tmux_out(&["list-clients", "-t", "=home", "-F", "#{client_key_table}"])
 }
 
-/// The picker's a starts attach-to on the pane prefix+a fired in; Enter there attaches.
+/// The picker's a starts attach-to on the pane prefix+A fired in; Enter there attaches.
 fn attach_here(cli: &Cli) {
     outer_keys(cli, &["a"]);
     assert!(
@@ -433,7 +433,7 @@ fn running_pick(cli: &Cli) -> bool {
         .any(|line| line.contains("_artifact-pick") && line.contains(cli.state().to_str().unwrap()))
 }
 
-/// Gate: prefix+a in an agent pane lists what it touched; a starts attach-to on that pane,
+/// Gate: prefix+A in an agent pane lists what it touched; a starts attach-to on that pane,
 /// whose Enter attaches the chosen artifact's view there.
 #[test]
 fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
@@ -449,7 +449,7 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
         "TX_PLUGIN_TRACE",
         trace.to_str().unwrap(),
     ]);
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-a", "A"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"
@@ -475,16 +475,16 @@ fn prefix_a_in_an_agent_pane_attaches_the_chosen_artifact() {
     // The agent keeps running, detached.
     assert_ne!(tx_tests::state_of(&cli, "a"), "ended");
 
-    // prefix+a in the view goes back to the controlling session, in the same pane.
-    outer_keys(&cli, &["C-a", "a"]);
+    // prefix+A in the view goes back to the controlling session, in the same pane.
+    outer_keys(&cli, &["C-a", "A"]);
     assert!(
         cli.wait_for(10, || client_sessions(&cli) == ["a", "home"]),
         "{:?}",
         client_sessions(&cli)
     );
 
-    // prefix+a on the same artifact again shows the view already open; no second one.
-    outer_keys(&cli, &["C-a", "a"]);
+    // prefix+A on the same artifact again shows the view already open; no second one.
+    outer_keys(&cli, &["C-a", "A"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"
@@ -511,7 +511,7 @@ fn outer_screen(cli: &Cli) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Gate: prefix+a in a pane shorter than the list still opens the picker: the popup is clamped
+/// Gate: prefix+A in a pane shorter than the list still opens the picker: the popup is clamped
 /// to the pane (tmux refuses a taller one) and the list scrolls under the hint.
 #[test]
 fn prefix_a_in_a_short_pane_opens_a_clamped_scrolling_picker() {
@@ -523,7 +523,7 @@ fn prefix_a_in_a_short_pane_opens_a_clamped_scrolling_picker() {
     }
     // a's pane keeps 9 of home's 40 rows; the list needs 13 lines plus the popup's 6.
     cli.tmux(&["split-window", "-d", "-v", "-l", "30", "-t", "=home:", "sh"]);
-    outer_keys(&cli, &["C-a", "a"]);
+    outer_keys(&cli, &["C-a", "A"]);
     assert!(
         cli.wait_for(10, || running_pick(&cli)),
         "the picker never opened"

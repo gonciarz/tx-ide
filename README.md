@@ -41,7 +41,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
   YAML (`tx layout save`), or press `w` then `n` in the home and let `layout-author` write one from
   a one-line description.
 - **Unified lists**: the process picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
-  and artifacts menu (`prefix+a`) share one set of keys — `Enter` focuses, `a` attaches into a pane
+  and artifacts menu (`prefix+A`) share one set of keys — `Enter` focuses, `a` attaches into a pane
   you pick, `p` opens in a full-screen popup.
 
 <p align="center">
@@ -52,24 +52,24 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 ### Artifacts, diff review & code tours
 
-- **Artifacts** (`prefix+a`, `tx artifact`): durable, versioned deliverables — `document`, `diff`
+- **Artifacts** (`prefix+A`, `tx artifact`): durable, versioned deliverables — `document`, `diff`
   and `tour` — that outlive an agent's worktree.
 - **Diff review in nvim**: open an agent's diff artifact in `diffview.nvim`, queue review comments
   on specific lines across files (`Space a Q`), send the batch straight back to the agent
   (`Space a q`) with file and line context, and `:DiffviewRefresh` its revision.
 
 <p align="center">
-  <img src="docs/media/code-review.gif" alt="Opening a diff artifact with prefix+a, queueing inline review comments in nvim diffview, and sending them back to the agent" width="880">
+  <img src="docs/media/code-review.gif" alt="Opening a diff artifact with prefix+A, queueing inline review comments in nvim diffview, and sending them back to the agent" width="880">
   <br>
-  <em>Diff review in nvim: <code>prefix+a</code> opens the diff, <code>Space a Q</code> queues inline comments, and <code>Space a q</code> delivers them to the agent.</em>
+  <em>Diff review in nvim: <code>prefix+A</code> opens the diff, <code>Space a Q</code> queues inline comments, and <code>Space a q</code> delivers them to the agent.</em>
 </p>
 
 - **Code tours** (`tx tour`): ask an agent for a walkthrough of a change or subsystem; open the tour
-  artifact from `prefix+a`, step through stops with `]n` / `[n`, and read each stop's note with
+  artifact from `prefix+A`, step through stops with `]n` / `[n`, and read each stop's note with
   `Space c n`.
 
 <p align="center">
-  <img src="docs/media/code-tour.gif" alt="Opening a code tour artifact from prefix+a, walking stops with ]n and reading full diagnostic notes with Space c n" width="880">
+  <img src="docs/media/code-tour.gif" alt="Opening a code tour artifact from prefix+A, walking stops with ]n and reading full diagnostic notes with Space c n" width="880">
   <br>
   <em>Interactive code tour: an agent pins its reasoning directly onto the code as ordered stops in nvim.</em>
 </p>
@@ -78,7 +78,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 - **The agent graph** (`prefix+g`): agents arranged by lineage depth with live pulsing edges for
   every message between them and you. Send (`s`), fork (`f`), stop (`x`), respawn (`r`), open
-  artifacts (`a`) or jump (`Enter`) straight from the graph.
+  artifacts (`A`) or jump (`Enter`) straight from the graph.
 
 <p align="center">
   <img src="docs/media/swarm-graph.gif" alt="The live agent graph (prefix+g) showing messages pulsing between the operator and agents" width="880">
@@ -218,7 +218,7 @@ lands on the home screen and warms `tx-assistant` in the background.
   detaches your terminal; `tx ui attach` restores everything as you left it.
 - **Talk**: type directly into the agent, run `tx send NAME -- TEXT` from anywhere, or press
   `prefix+/` to ask the assistant one line from any pane.
-- **Review & monitor**: `prefix+a` opens an agent's artifacts (diffs, documents, tours); `prefix+g`
+- **Review & monitor**: `prefix+A` opens an agent's artifacts (diffs, documents, tours); `prefix+g`
   opens the live graph, `prefix+T` the timeline, `prefix+b` the issue board, `prefix+t` the session
   picker, `prefix+Space` the next agent needing attention, and `prefix+?` the full prefix keyboard.
 - **Finish & resume**: `x` then `y` in the home (or `tx stop NAME` / `prefix+X`) ends an agent.
@@ -228,7 +228,7 @@ lands on the home screen and warms `tx-assistant` in the background.
 ## Keys
 
 The default prefix is `Ctrl+a`. Press it twice to send it to the program or nested tmux session.
-Press it once and then plain `a` for artifacts. The stock `%` and `"` splits remain available;
+Press it once and then `A` for artifacts. The stock `%` and `"` splits remain available;
 `prefix+M-1..M-7` (`select-layout`), `prefix+C-o` (`rotate-window`) and `prefix+$`
 (`rename-session`) are unbound by default so stray prefixes cannot wreck layouts or desync tx
 records. See [the tmux layer](docs-site/guide/src/tmux-and-views.md#keys) to move, drop or
@@ -250,7 +250,7 @@ re-bind keys.
 | `prefix+U` | each engine's usage limits (`usage`) |
 | `prefix+T` | the activity timeline (`timeline`) |
 | `prefix+b` | the GitHub issue board of the pane's checkout (`board`) |
-| `prefix+a` | this agent's artifacts, parent and children; in a view, back to its agent (`artifacts`) |
+| `prefix+A` | this agent's artifacts, parent and children; in a view, back to its agent (`artifacts`) |
 | `prefix+Space` | jump to the next agent that needs you (`attention`) |
 | `prefix+P` | switch plugins on and off (`switch`) |
 | `prefix+?` | interactive keyboard of every prefix binding (`keymap`) |
@@ -262,7 +262,7 @@ re-bind keys.
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 
 In the home: `j`/`k` move, `Enter` attaches (or resumes an ended agent), `→`/`←` unfold history,
-`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `a` artifacts, `t`/`T`
+`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `A` artifacts, `t`/`T`
 timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` inside `w` starts
 `layout-author`), `b` next backdrop, `p` plugins, `?` key sheet, `q` closes the popup.
 

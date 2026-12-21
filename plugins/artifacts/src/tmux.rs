@@ -1,4 +1,4 @@
-//! The tmux calls prefix+a needs beyond `tx_client::tmux::Ui` (the pane a
+//! The tmux calls prefix+A needs beyond `tx_client::tmux::Ui` (the pane a
 //! nested client paints into), ported from main's `tmux.rs`. All go through `Ui::run` / `Ui::quiet`,
 //! so every call carries the core's `-S` and `-f`. Parsers are pure.
 

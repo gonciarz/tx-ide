@@ -480,6 +480,8 @@ impl Verb for BoardAttach {
         lock.lock().map_err(failed)?;
         let session = ensure_resident(core, &ui, &place)?;
         drop(lock);
+        let _ = ui.set_session_option(&session, run::CLIENT_OPTION, client);
+        let _ = ui.set_session_option(&session, run::PANE_OPTION, pane);
         let status = ui
             .command(&["attach-session", "-t", &format!("={session}")])
             .stdin(Stdio::inherit())

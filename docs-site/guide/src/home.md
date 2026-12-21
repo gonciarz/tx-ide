@@ -163,7 +163,7 @@ keypress triggers nothing. Ctrl and Alt chords belong to tmux and never reach th
 | `n` | new agent, its directory preset to the selected project |
 | `x` | stop the selected agent (then `y`) |
 | `r` | resume an ended agent; restart a stopped assistant; retry a failed one |
-| `a` | the selected agent's artifacts |
+| `A` | the selected agent's artifacts |
 | `t`/`T` | the timeline |
 | `/` | ask the assistant one line |
 | `f` | find: filter by name, tag, project, branch or view |

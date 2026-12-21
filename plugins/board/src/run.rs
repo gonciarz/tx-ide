@@ -7,9 +7,9 @@
 //! `<mode> <name>` in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _board-attach`,
 //! which runs on the outer client, picks it up: the timeline's arrangement.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,10 @@ pub const RECORDS_TICK: Duration = Duration::from_secs(3);
 pub const GITHUB_TICK: Duration = Duration::from_secs(60);
 /// Session option on the resident's tmux session: `<mode> <session name>` a show asked for.
 pub const GOTO_OPTION: &str = "@tx_board_goto";
+/// Session option on the resident's tmux session: the outer tmux client viewing the popup.
+pub const CLIENT_OPTION: &str = "@tx_board_client";
+/// Session option on the resident's tmux session: the pane where prefix+b was pressed.
+pub const PANE_OPTION: &str = "@tx_board_pane";
 /// The agent definition `s` starts.
 pub const AGENT_DEFINITION: &str = "developer";
 
@@ -246,6 +250,10 @@ fn perform(
         Request::ShowAgent(show, name) => {
             show_agent(tmux, context.resident, show, &name).map(|()| false)
         }
+        Request::Artifacts { id, name } => {
+            open_artifacts(app, &id, &name, context.core, tmux, context.resident, terminal)?;
+            return Ok(false);
+        }
     };
     match outcome {
         Ok(refetch) => Ok(refetch),
@@ -345,6 +353,80 @@ fn start_agent(
     let stderr = String::from_utf8_lossy(&output.stderr);
     let reason = stderr.lines().last().unwrap_or("failed").trim().to_owned();
     Ok(Err(format!("tx create: {reason}")))
+}
+
+/// Opens the card's agent's artifact list as a centered modal over the board. Esc/q returns
+/// straight back to the board; picking a row detaches a resident popup so `_artifact-go` acts
+/// cleanly on the outer terminal.
+fn open_artifacts(
+    app: &mut App,
+    id: &str,
+    name: &str,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    terminal: &mut ratatui::DefaultTerminal,
+) -> io::Result<()> {
+    let client = match resident {
+        Some(session) => tmux
+            .session_option(session, CLIENT_OPTION)
+            .or_else(|| tmux.display_message("#{client_name}", None)),
+        None => tmux.display_message("#{client_name}", None),
+    };
+    let Some(client) = client else {
+        app.notice = Some(format!("{name}: not inside tmux"));
+        return Ok(());
+    };
+    let pane = match resident {
+        Some(session) => tmux.session_option(session, PANE_OPTION),
+        None => tmux.current_pane_id(),
+    };
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args(["ui", "artifacts", id, "--overlay"])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    if resident.is_some() {
+        command.arg("--after-popup");
+    }
+    command.args(["--client", &client]);
+    if let Some(pane) = pane.as_deref() {
+        command.args(["--pane", pane]);
+    }
+    let outcome = match command.spawn() {
+        Ok(mut child) => {
+            let mut stderr = Vec::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_end(&mut stderr);
+            }
+            match child.wait() {
+                Ok(status) => match status.code() {
+                    Some(0) => Ok(true),
+                    Some(3) => Ok(false),
+                    _ => Err(String::from_utf8_lossy(&stderr)
+                        .lines()
+                        .rfind(|line| !line.trim().is_empty())
+                        .unwrap_or("failed")
+                        .to_owned()),
+                },
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    terminal.clear()?;
+    match outcome {
+        Ok(true) => {
+            if let Some(session) = resident {
+                detach_session(tmux, session)?;
+            }
+        }
+        Ok(false) => {}
+        Err(reason) => app.notice = Some(format!("{name}: {reason}")),
+    }
+    Ok(())
 }
 
 /// Shows agent `name` that way: through the popup's goto option when resident, else from the

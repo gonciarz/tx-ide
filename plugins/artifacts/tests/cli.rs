@@ -381,7 +381,7 @@ fn the_menu_reports_a_session_it_does_not_know() {
     let output = cli.run(&["_artifact-menu", "nosuch", "/dev/null"], &[], "");
     assert_eq!(output.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("prefix+a: not a tx session"),
+        String::from_utf8_lossy(&output.stderr).contains("prefix+A: not a tx session"),
         "{output:?}"
     );
     cli.fails(&["_artifact-go", "a", "c", "jump", "artifact", "x"], 2);

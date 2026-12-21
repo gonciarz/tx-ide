@@ -184,10 +184,10 @@ A plugin that lets the operator pick a session shows it through tx-client, eithe
 `Ui::show_session(client, show, session, pane)` in-process or with
 `tx _show-session <client> focus|attach-to|popup <session> [<pane>]`. Every list of agents does, with
 the same keys: Enter focuses, a attaches to, p pops up, in the timeline (prefix+T), the board
-(prefix+b) and prefix+a; the graph's Enter focuses too. The picker (prefix+t) differs on Enter:
+(prefix+b) and prefix+A; the graph's Enter focuses too. The picker (prefix+t) differs on Enter:
 it always attaches where the picker was opened (`Ui::open_session`: a nested attach into that
 pane when it is a host view's shell, else the terminal switched to the session), and f focuses.
-prefix+a titles its popup with `Ui::show_popup`.
+prefix+A titles its popup with `Ui::show_popup`.
 
 - **focus** moves the terminal to the pane already showing the session. When no pane it can
   reach shows it, the session is nest-attached into `pane` if that is a shell of a view built to
@@ -233,7 +233,7 @@ work. See [Files and directories](files.md#resolution) for isolating test builds
 ## Keys
 
 The IDE prefix is `C-a` (Ctrl+a). Release Ctrl before pressing the next key. For example,
-`Ctrl+a` then `a` opens artifacts. Press `Ctrl+a` twice to send the prefix to the program in
+`Ctrl+a` then `A` opens artifacts. Press `Ctrl+a` twice to send the prefix to the program in
 the pane. In a nested session, follow that with `d` to detach the inner client.
 
 Both new splits start in the active pane's working directory. The stock `%` and `"` splits
@@ -254,7 +254,7 @@ replace `l` for last-window only if you install them.
 | prefix+f | fork the agent in the pane into a new worktree | `chat` · `fork` |
 | prefix+s | switch views and local tx instances | `ui` · `views` |
 | prefix+S | refresh labels, then tmux's session tree | `labels` · `sessions` |
-| prefix+a | the artifacts an agent touched; in an artifact's view, back to the agent | `artifacts` · `menu` |
+| prefix+A | the artifacts an agent touched; in an artifact's view, back to the agent | `artifacts` · `menu` |
 | prefix+T | the resident timeline in a popup | `timeline` · `open` |
 | prefix+g | the resident agent graph in a popup | `graph` · `open` |
 | prefix+U | each engine's usage limits in a popup | `usage` · `open` |

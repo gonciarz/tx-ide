@@ -557,6 +557,9 @@ impl Performer<'_> {
 
     /// The name of the agent with this id, for the row the TUI comes back on.
     fn name_of(&self, id: &str) -> Option<String> {
+        if tx_client::remote::split_target(id).is_some() {
+            return Some(id.to_owned());
+        }
         let agent_id = self.core.resolve(id).ok()?;
         self.core.get_agent(&agent_id).ok().map(|agent| agent.name)
     }
@@ -687,7 +690,15 @@ impl Performer<'_> {
                 let Some(client) = self.client() else {
                     return;
                 };
-                if let Err(error) = output(tx.command(&["_artifact-menu", id, client])) {
+                if let Err(error) = output(tx.command(&[
+                    "ui",
+                    "artifacts",
+                    id,
+                    "--client",
+                    client,
+                    "--pane",
+                    self.pane(),
+                ])) {
                     self.status(&format!("artifacts: {error}"));
                 }
             }

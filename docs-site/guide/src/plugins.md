@@ -251,7 +251,7 @@ editor process using `plugins.artifacts.settings.editor`. A `diff` opens in Diff
 a temporary checkout if necessary. Without the nvim runtime or Diffview, or when using
 another editor, it opens the saved patch as text. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
-session's effort group. prefix+a lists the artifacts an agent touched, plus its parent and
+session's effort group. prefix+A lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
 over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then, as on a timeline
 lane, Enter focuses its editor, a picks a pane to attach it into (attach-to, starting on that pane)
@@ -264,7 +264,7 @@ installation. Turning off tour leaves these features available. Changes affect n
 
 **`tour`**: `tour create <stops.lua> --title T` registers a code tour as an artifact of kind
 `tour`; `tour open <id>` starts a `tour` process, nvim in the worktree walking the stops as
-diagnostics and a quickfix list; `artifact open` and prefix+a run it for a tour. No key. Tier
+diagnostics and a quickfix list; `artifact open` and prefix+A run it for a tour. No key. Tier
 `extra`. Its verb runs as the program `tx-tour` (`plugins/tour/plugin.yaml`).
 It supplies `tx-tour.lua` and requires artifacts, ui and nvim. `tx harness check --plugins tour`
 reports missing dependencies. Switching off nvim leaves tour selected and can prevent
@@ -273,7 +273,7 @@ rendering. Use `:TourClear` to clear the current walkthrough. The older JSON loa
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
-(q detaches, it stays warm). On a lane, as in prefix+a: Enter focuses its agent,
+(q detaches, it stays warm). On a lane, as in prefix+A: Enter focuses its agent,
 a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup.
@@ -309,7 +309,7 @@ milestone:0.2 is:open "free text"`; Enter keeps the filter, Esc clears it; the h
 what it hides). `L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,
 tagged and prompted with it; Enter, a and p show the agent working on it as the timeline shows a
-lane; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
+lane, and `A` opens its artifacts; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
 editor in the view), `x` closes or reopens, `m` assigns you or unassigns you, `r` fetches now
 (every 60 s otherwise), `?` lists the keys. prefix+b opens the resident board of the pane's checkout in a popup (q detaches, it
 stays warm; one resident per repository). `--snapshot` prints one frame as text. Tier `ui` (it
@@ -361,7 +361,7 @@ window (`--last`, default 1h), brighter the busier, with the count on the edge. 
 agents active in the window and the ancestors that connect them are shown; `--tag` and `--group`
 narrow it, and `g` cycles the group. It is live: each new message travels its edge as a pulse.
 From 130 columns a sidebar shows the selected agent. Keys act through `tx`: `s` sends a line as
-you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `a` opens its artifacts, Enter
+you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `A` opens its artifacts, Enter
 jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
 stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.

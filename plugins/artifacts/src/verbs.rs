@@ -1,4 +1,4 @@
-//! The verbs: `artifact <sub>`, `group`, and the hidden prefix+a trio. Ported from main's
+//! The verbs: `artifact <sub>`, `group`, and the hidden prefix+A trio. Ported from main's
 //! `verbs/artifacts.rs` and the `group` verb of `verbs/sessions.rs`; arguments are parsed by
 //! hand (main's argparse shim is not ported).
 
@@ -55,7 +55,7 @@ const HELP_ROWS: [(&str, &str); 15] = [
     ("path [<id>]", "print the artifact directory (or the store root when omitted)"),
     (
         "archive <id>",
-        "hide a finished artifact from prefix+a and ls (content kept)",
+        "hide a finished artifact from prefix+A and ls (content kept)",
     ),
     ("unarchive <id>", "bring an archived artifact back"),
     (
@@ -364,8 +364,9 @@ impl Ctx<'_, '_> {
         let actor = self.artifacts.actor().to_owned();
         let artifact = try_outcome!(self.artifacts.set_archived(&artifact_id, &actor, archived));
         let line = if archived {
+            let menu = tx_core::keys::label(self.core, PLUGIN_ID, "menu");
             format!(
-                "Archived artifact {artifact_id} ({}); hidden from prefix+a and ls",
+                "Archived artifact {artifact_id} ({}); hidden from {menu} and ls",
                 artifact.display_name()
             )
         } else {
@@ -906,7 +907,7 @@ fn set_group(value: &mut Value, group: Option<String>) {
     }
 }
 
-/// `_artifact-menu <session> <client>`: prefix+a.
+/// `_artifact-menu <session> <client>`: prefix+A.
 pub struct MenuVerb {
     pub editor: Arc<str>,
 }
@@ -936,7 +937,7 @@ impl Verb for MenuVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-menu <session> <client>   prefix+a: the artifacts picker, or back from a view (internal)"
+        "_artifact-menu <session> <client>   prefix+A: the artifacts picker, or back from a view (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -989,7 +990,7 @@ impl Verb for PickVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-pick <session> <client>   the picker inside prefix+a's popup (internal)"
+        "_artifact-pick <session> <client>   the picker inside prefix+A's popup (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {

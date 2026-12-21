@@ -391,9 +391,9 @@ impl<'de> Deserialize<'de> for EngineKind {
     }
 }
 
-/// One coding-agent engine. Seven required methods; no I/O in `configure`, the three launch
-/// methods, `on_hook` or the three input methods. `archive` and `restore` are the two methods
-/// that touch the filesystem. `Send + Sync` so a core can be shared across threads.
+/// One coding-agent engine. Seven required methods; no I/O in `configure`, `start`, `resume`,
+/// `on_hook` or the three input methods. `fork`, `prepare`, `archive` and `restore` may touch the
+/// filesystem. `Send + Sync` so a core can be shared across threads.
 pub trait LlmEngine: Send + Sync {
     /// The kind this engine provides; stored in every record it launches, and the registry's
     /// key.
@@ -425,7 +425,7 @@ pub trait LlmEngine: Send + Sync {
 
     /// Branch the conversation of `source` (the engine reads `source.ext[ext_key]`) into
     /// `request.session`, whose data starts as a copy of the source's, and open it with
-    /// `prompt`. Pure.
+    /// `prompt`. May prepare the forked conversation on disk before returning the launch plan.
     fn fork(
         &self,
         request: &LaunchRequest<'_>,

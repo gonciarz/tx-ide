@@ -147,8 +147,8 @@ launch. Name a base
 model (`gemini-4-neon`) and let `effort` pick its tier. agy also runs the Claude models, billed
 per token through Antigravity, so set a Gemini model when `agent.model` names a Claude one. Escape interrupts a turn.
 
-A fork copies the source's conversation database under the new agent's id with the `sqlite3`
-CLI, as agy's own `/fork` does. `archive` keeps the transcript and, once the agent ended, a SQLite backup of the
+A fork copies the source's conversation database under the new agent's id using bundled SQLite,
+as agy's own `/fork` does. `archive` keeps the transcript and, once the agent ended, a SQLite backup of the
 conversation's `.db`. `restore` puts them back before a resume.
 
 Some things cannot be kept out of an Antigravity agent. An agent's own MCP servers come only

@@ -268,13 +268,18 @@ impl App {
 
     // ----- rows ------------------------------------------------------------------------------
 
-    /// A lane with no segment of the current tier in the viewport.
+    /// A lane with no work segment or activity span in the viewport.
     pub fn lane_dim(&self, lane: &Lane) -> bool {
         let (left, right) = (self.left, self.right());
-        !self
+        let has_work = self
             .segments(lane)
             .iter()
-            .any(|(begin, end)| *end >= left && *begin <= right)
+            .any(|(begin, end)| *end >= left && *begin <= right);
+        let has_activity = lane
+            .activities
+            .iter()
+            .any(|span| span.end >= left && span.start <= right);
+        !has_work && !has_activity
     }
 
     pub fn lane_matches(&self, lane: &Lane) -> bool {
@@ -297,7 +302,14 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, lane)| lane.group == group.key)
-                .filter(|(_, lane)| lane.b >= self.observation_start() && lane.a <= self.now)
+                .filter(|(_, lane)| {
+                    let latest = lane
+                        .activities
+                        .iter()
+                        .map(|span| span.end)
+                        .fold(lane.b, f64::max);
+                    latest >= self.observation_start() && lane.a <= self.now
+                })
                 .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
                 .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
                 .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
@@ -857,6 +869,7 @@ mod tests {
             segs: vec![(a, b)],
             fsegs: vec![(a, b)],
             work: vec![(a, b)],
+            activities: Vec::new(),
             events: Vec::new(),
             rows: Vec::new(),
         }

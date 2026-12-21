@@ -19,6 +19,7 @@ pub struct Settings {
     /// Minutes.
     pub window: f64,
     pub hide_ended: bool,
+    pub engine_icons: bool,
     pub arrows: bool,
 }
 
@@ -44,6 +45,14 @@ pub fn declarations() -> Vec<Setting> {
             description: "Hide lanes whose agents have all ended (the × lanes).",
             kind: Kind::Toggle,
             default: json!(false),
+        },
+        Setting {
+            key: "engine_icons",
+            section: "lanes",
+            label: "Engine icons",
+            description: "Show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name.",
+            kind: Kind::Toggle,
+            default: json!(true),
         },
         Setting {
             key: "arrows",
@@ -88,6 +97,7 @@ impl Settings {
         Ok(Self {
             window,
             hide_ended: toggle("hide_ended")?,
+            engine_icons: toggle("engine_icons")?,
             arrows: toggle("arrows")?,
         })
     }
@@ -116,6 +126,7 @@ mod tests {
             Ok(Settings {
                 window: 120.0,
                 hide_ended: false,
+                engine_icons: true,
                 arrows: false,
             })
         );

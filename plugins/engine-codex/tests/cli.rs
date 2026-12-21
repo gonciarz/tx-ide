@@ -10,6 +10,8 @@ use tx_tests::{Cli, plant_record, state_of};
 
 /// The conversation the wired `SessionStart` reports, as the engine's CLI would.
 const CONVERSATION: &str = "11111111-2222-3333-4444-555555555555";
+/// The conversation `codex app-server`'s `thread/fork` returns for the fork.
+const FORKED_CONVERSATION: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 /// Codex's hooks are config overrides,
 /// `hooks.<Event>=[{matcher="",hooks=[{type="command",command="…"}]}]`, the command a JSON
@@ -36,23 +38,63 @@ fn launched_file(cli: &Cli, id: &str) -> PathBuf {
     cli.dir.path().join("launched").join(id)
 }
 
-fn tx_with_recorder(cli: &Cli, args: &[&str]) -> String {
-    let launched = cli.dir.path().join("launched");
-    std::fs::create_dir_all(&launched).unwrap();
-    let recorder = format!(
-        "printf '%s\\0' \"$@\" > '{0}/new.'$TX_SESSION_ID\n\
-         mv '{0}/new.'$TX_SESSION_ID '{0}/'$TX_SESSION_ID\nexec sleep 600",
-        launched.display()
-    );
-    let path = cli.shim_path(&[("codex", &recorder)]);
-    let output = cli.run(
+fn fork_request_file(cli: &Cli) -> PathBuf {
+    cli.dir.path().join("fork-request.json")
+}
+
+fn forked_transcript(cli: &Cli) -> PathBuf {
+    cli.dir.path().join(format!("{FORKED_CONVERSATION}.jsonl"))
+}
+
+fn worktree_count(repository: &std::path::Path) -> usize {
+    let output = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count()
+}
+
+fn tx_with_codex_shim(cli: &Cli, args: &[&str], codex_script: &str) -> std::process::Output {
+    let path = cli.shim_path(&[("codex", codex_script)]);
+    cli.run(
         args,
         &[
             ("PATH", path.as_str()),
             ("CODEX_HOME", codex_home(cli).to_str().unwrap()),
         ],
         "",
+    )
+}
+
+fn tx_with_recorder(cli: &Cli, args: &[&str]) -> String {
+    let launched = cli.dir.path().join("launched");
+    std::fs::create_dir_all(&launched).unwrap();
+    let recorder = format!(
+        r#"if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{}}}}' ;;
+      *'"method":"thread/fork"'*)
+        printf '%s\n' "$line" > '{request}'
+        printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"thread":{{"id":"{forked}","path":"{transcript}"}}}}}}' ;;
+    esac
+  done
+  exit 0
+fi
+printf '%s\0' "$@" > '{launched}/new.'$TX_SESSION_ID
+mv '{launched}/new.'$TX_SESSION_ID '{launched}/'$TX_SESSION_ID
+exec sleep 600"#,
+        launched = launched.display(),
+        request = fork_request_file(cli).display(),
+        forked = FORKED_CONVERSATION,
+        transcript = forked_transcript(cli).display(),
     );
+    let output = tx_with_codex_shim(cli, args, &recorder);
     assert!(
         output.status.success(),
         "tx {args:?}: {}",
@@ -185,12 +227,114 @@ fn codex_as_a_plugin_program_lives_through_its_own_hook_entry() {
     assert_eq!(data("a")["conversation_id"], CONVERSATION);
 
     let fork = tx_with_recorder(&cli, &["fork", "a", "--name", "b", "--prompt", "branch"]);
-    launched_args(&cli, &fork);
+    let forked_args = launched_args(&cli, &fork);
+    assert_eq!(forked_args[0], "resume");
+    assert_eq!(forked_args[1], FORKED_CONVERSATION);
+    assert_eq!(forked_args.last().map(String::as_str), Some("branch"));
+    assert_eq!(data("b")["conversation_id"], FORKED_CONVERSATION);
+    assert_eq!(
+        data("b")["transcript_path"],
+        forked_transcript(&cli).to_str().unwrap()
+    );
+    let fork_request: Value =
+        serde_json::from_str(&std::fs::read_to_string(fork_request_file(&cli)).unwrap()).unwrap();
+    assert_eq!(fork_request["method"], "thread/fork");
+    assert_eq!(fork_request["params"]["threadId"], CONVERSATION);
+    assert_eq!(
+        fork_request["params"]["cwd"],
+        show(&cli, "b")["working_directory"]
+    );
+    assert_eq!(fork_request["params"]["sandbox"], "danger-full-access");
+    assert_eq!(fork_request["params"]["approvalPolicy"], "never");
+    assert_eq!(fork_request["params"]["excludeTurns"], true);
+    assert_eq!(fork_request["params"]["model"], "gpt-6.1-sol");
 
     tx_with_recorder(&cli, &["stop", "a"]);
     std::fs::remove_file(launched_file(&cli, &id)).unwrap();
     tx_with_recorder(&cli, &["respawn", "a"]);
     launched_args(&cli, &id);
+}
+
+#[test]
+fn codex_fork_failure_rolls_back_cleanly() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["engine-codex"]);
+    let repository = cli.repository("repository");
+
+    let id = tx_with_recorder(
+        &cli,
+        &[
+            "create",
+            "a",
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--engine",
+            "codex",
+            "--prompt",
+            "start",
+        ],
+    );
+    let wired = wired_by_codex(&launched_args(&cli, &id));
+    let transcript = cli.dir.path().join(format!("{CONVERSATION}.jsonl"));
+    std::fs::write(&transcript, "{\"type\":\"session_meta\"}\n").unwrap();
+    fire(
+        &cli,
+        &wired,
+        &id,
+        &json!({"session_id": CONVERSATION, "transcript_path": transcript, "source": "startup"}),
+    );
+
+    let rpc_error_shim = r#"if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}' ;;
+      *'"method":"thread/fork"'*)
+        printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"no rollout found for thread id"}}' ;;
+    esac
+  done
+  exit 0
+fi
+exec sleep 600"#;
+    let failed = tx_with_codex_shim(
+        &cli,
+        &["fork", "a", "--name", "b", "--prompt", "branch"],
+        rpc_error_shim,
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("no rollout found for thread id"),
+        "{stderr}"
+    );
+    assert_eq!(
+        worktree_count(&repository),
+        2,
+        "failed fork left a worktree behind"
+    );
+    assert_eq!(cli.ok(&["ls", "--ended"]), "");
+    assert_eq!(cli.tmux_out(&["list-sessions", "-F", "#S"]), "a");
+
+    let crash_shim = r#"if [ "$1" = "app-server" ]; then
+  echo "codex app-server crashed" >&2
+  exit 1
+fi
+exec sleep 600"#;
+    let crashed = tx_with_codex_shim(
+        &cli,
+        &["fork", "a", "--name", "b", "--prompt", "branch"],
+        crash_shim,
+    );
+    assert_eq!(crashed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&crashed.stderr);
+    assert!(stderr.contains("codex app-server crashed"), "{stderr}");
+    assert_eq!(
+        worktree_count(&repository),
+        2,
+        "crashed fork left a worktree behind"
+    );
+    assert_eq!(cli.ok(&["ls", "--ended"]), "");
+    assert_eq!(cli.tmux_out(&["list-sessions", "-F", "#S"]), "a");
 }
 
 #[test]

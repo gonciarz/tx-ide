@@ -63,6 +63,19 @@ impl Metadata {
                 // A pre-compaction request no longer represents the context in use.
                 self.context_tokens = entry["compactMetadata"]["postTokens"].as_u64();
             }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(model) = entry["model"].as_str().filter(|model| !model.is_empty()) {
+                    let (base_model, effort) = split_antigravity_model(model);
+                    self.model = Some(base_model.to_owned());
+                    if let Some(effort) = effort {
+                        self.effort = Some(effort.to_owned());
+                    }
+                }
+                if let Some(input) = entry["input_tokens"].as_u64() {
+                    let cached = entry["cache_read_tokens"].as_u64().unwrap_or(0);
+                    self.context_tokens = Some(input.saturating_add(cached));
+                }
+            }
             _ => {}
         }
     }
@@ -91,6 +104,19 @@ impl Metadata {
             self.effort.as_deref().unwrap_or("—"),
         )
     }
+}
+
+fn split_antigravity_model(model: &str) -> (&str, Option<&str>) {
+    for effort in ["xhigh", "medium", "high", "low", "max"] {
+        if let Some(base) = model
+            .strip_suffix(effort)
+            .and_then(|prefix| prefix.strip_suffix('-'))
+            && !base.is_empty()
+        {
+            return (base, Some(effort));
+        }
+    }
+    (model, None)
 }
 
 fn format_tokens(tokens: u64) -> String {
@@ -136,6 +162,21 @@ mod tests {
         assert_eq!(
             metadata.summary(),
             "model — · effort — · ctx 20.0K/200.0K (10%)"
+        );
+    }
+
+    #[test]
+    fn antigravity_planner_response_extracts_model_effort_and_context() {
+        let mut metadata = Metadata::default();
+        metadata.update(&json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "gemini-4-neon-high",
+            "input_tokens": 3000,
+            "cache_read_tokens": 17000
+        }));
+        assert_eq!(
+            metadata.summary(),
+            "gemini-4-neon · effort high · ctx 20.0K"
         );
     }
 }

@@ -17,7 +17,7 @@ use serde_json::Value;
 use tx_chat::messages::{Recipient, Via, parse_message};
 
 use super::metadata::Metadata;
-use super::rows::{Kind, Row, parse_entry, peer_parts};
+use super::rows::{Kind, Row, is_antigravity_entry, parse_entry, peer_parts};
 use super::turns::Turns;
 
 /// One peer-agent message received in a transcript.
@@ -33,7 +33,7 @@ pub struct Peer {
 /// The peer messages one transcript entry carries, appended to `out`. `rows` are the rows the
 /// same entry produced.
 fn peers_of(entry: &Value, rows: &[Row], out: &mut Vec<Peer>) {
-    if entry.get("payload").is_some() {
+    if entry.get("payload").is_some() || is_antigravity_entry(entry) {
         out.extend(
             rows.iter()
                 .filter(|row| row.kind == Kind::Peer)

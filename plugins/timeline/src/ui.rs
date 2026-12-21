@@ -1,9 +1,9 @@
-//! Drawing the timeline: axis with activity legend, group bands, swimlanes (with stacked
-//! sub-rows for concurrent background activity), message arrows, and the footer. The axis is
-//! anchored at now: the red `┃` carries the clock time, ticks to its left read as offsets from
-//! it (`-5m`, `-1h`, `-2d`). The canvas is a cell grid colored by activity: green `━` working,
-//! cyan `━` shell wait, blue `━` subagent wait, amber `━` needs-you, dim `╌` idle, `×` ended,
-//! red `┃` now; a working session has a `▸` in a one-column gutter beyond the time axis.
+//! Drawing the timeline: axis with activity legend, group bands, single-row swimlanes,
+//! message arrows, and the footer. The axis is anchored at now: the red `┃` carries the clock
+//! time, ticks to its left read as offsets from it (`-5m`, `-1h`, `-2d`). The canvas is a cell
+//! grid colored by activity: green `━` working, cyan `━` shell wait, blue `━` subagent wait,
+//! amber `━` needs-you, dim `╌` idle, `×` ended, red `┃` now; a working session has a `●` in a
+//! one-column gutter beyond the time axis.
 //! A message is a `•` on the sender's row, `┆` down/up, `▾`/`▴` on the receiver's row.
 
 use ratatui::Frame;
@@ -15,7 +15,6 @@ use tx_core::host::user_config::GlyphTier;
 
 use super::app::{App, Geometry, RowItem};
 use super::clock;
-use super::model::PackedLane;
 use super::turns::{ActivityKind, ActivitySpan};
 
 const AXIS_ROWS: u16 = 3;
@@ -267,20 +266,12 @@ fn draw_rows(app: &App, buffer: &mut Buffer) {
     }
 
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
-    let mut packed_cache: Vec<Option<PackedLane>> = vec![None; app.payload.lanes.len()];
     for (y, row) in &visible {
         match row {
             RowItem::Group(index) => draw_group_header(app, buffer, *y, *index),
             RowItem::Lane(index) => {
                 lane_row[*index] = Some(*y);
-                let packed = packed_cache[*index]
-                    .get_or_insert_with(|| app.packed_lane(&app.payload.lanes[*index]));
-                draw_lane(app, buffer, *y, *index, packed);
-            }
-            RowItem::SubLane { lane, subrow } => {
-                let packed = packed_cache[*lane]
-                    .get_or_insert_with(|| app.packed_lane(&app.payload.lanes[*lane]));
-                draw_sublane(app, buffer, *y, *lane, *subrow, packed);
+                draw_lane(app, buffer, *y, *index);
             }
         }
     }
@@ -379,7 +370,7 @@ fn span_overlaps(span: &ActivitySpan, minute: f64, next: f64) -> bool {
     span.end > minute && span.start < next
 }
 
-fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &PackedLane) {
+fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
     let theme = active();
     let glyphs = theme.glyphs;
     let lane = &app.payload.lanes[index];
@@ -458,14 +449,14 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
         }
     }
 
-    // Semantic activity bars (working, waiting on operator/shell/subagent) and dotted idle.
+    // Single-row semantic activity bar: operator > working > subagent > shell > dotted idle.
     let segments = app.segments(lane);
     let idle_style = theme.style(Role::Muted).add_modifier(dim);
     let working_style = theme.style(Role::Working).add_modifier(dim);
     let tail = lane.kill.unwrap_or(app.now);
     let first_segment = segments.first().map_or(lane.a, |segment| segment.0);
-    let first = packed
-        .primary
+    let first = lane
+        .activities
         .iter()
         .map(|span| span.start)
         .fold(first_segment, f64::min);
@@ -475,18 +466,21 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
         if next <= minute || next <= first || minute >= tail {
             continue;
         }
-        let operator_wait = packed
-            .primary
+        let operator_wait = lane
+            .activities
             .iter()
             .any(|span| span.kind == ActivityKind::Operator && span_overlaps(span, minute, next));
         let working = segments
             .iter()
             .any(|(begin, end)| *end > minute && *begin < next);
-        let background_wait = packed
-            .primary
+        let subagent_wait = lane
+            .activities
             .iter()
-            .find(|span| span.kind != ActivityKind::Operator && span_overlaps(span, minute, next))
-            .map(|span| span.kind);
+            .any(|span| span.kind == ActivityKind::Subagent && span_overlaps(span, minute, next));
+        let shell_wait = lane
+            .activities
+            .iter()
+            .any(|span| span.kind == ActivityKind::Shell && span_overlaps(span, minute, next));
         if operator_wait {
             put(
                 buffer,
@@ -497,8 +491,22 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
             );
         } else if working {
             put(buffer, x, y, "━", working_style);
-        } else if let Some(kind) = background_wait {
-            put(buffer, x, y, "━", activity_style(theme, kind, dim));
+        } else if subagent_wait {
+            put(
+                buffer,
+                x,
+                y,
+                "━",
+                activity_style(theme, ActivityKind::Subagent, dim),
+            );
+        } else if shell_wait {
+            put(
+                buffer,
+                x,
+                y,
+                "━",
+                activity_style(theme, ActivityKind::Shell, dim),
+            );
         } else {
             put(buffer, x, y, "╌", idle_style);
         }
@@ -515,7 +523,7 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
             );
         }
     }
-    // working / waiting marker past the now column; an idle lane shows nothing there
+    // Live working / waiting marker past the now column; an idle lane shows nothing there.
     let now_column = app.column_of(app.now);
     if lane.live && app.on_canvas(now_column) {
         if lane.state == "working" {
@@ -523,7 +531,7 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
                 buffer,
                 canvas.x + now_column as u16 + 1,
                 y,
-                "▸",
+                glyphs.working,
                 theme.style(Role::Working).add_modifier(Modifier::BOLD),
             );
         } else if lane.waiting {
@@ -553,90 +561,6 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, packed: &Pack
                 theme.style(role).add_modifier(Modifier::BOLD),
             );
         }
-    }
-    if selected {
-        apply_selection_fill(app, buffer, y);
-    }
-}
-
-fn subrow_label(spans: &[ActivitySpan], overflow: usize, ascii: bool) -> (String, Option<ActivityKind>) {
-    let all_shells = spans.iter().all(|span| span.kind == ActivityKind::Shell);
-    let all_subagents = spans.iter().all(|span| span.kind == ActivityKind::Subagent);
-    let (noun, kind) = if all_shells {
-        ("shell", Some(ActivityKind::Shell))
-    } else if all_subagents {
-        ("subagent", Some(ActivityKind::Subagent))
-    } else {
-        ("tasks", None)
-    };
-    let branch = if ascii { ">" } else { "↳" };
-    let text = if overflow > 0 {
-        format!("{branch} {noun} +{overflow}")
-    } else {
-        format!("{branch} {noun}")
-    };
-    (text, kind)
-}
-
-fn draw_sublane(
-    app: &App,
-    buffer: &mut Buffer,
-    y: u16,
-    lane_index: usize,
-    subrow_index: usize,
-    packed: &PackedLane,
-) {
-    let Some(spans) = packed.subrows.get(subrow_index) else {
-        return;
-    };
-    let theme = active();
-    let glyphs = theme.glyphs;
-    let lane = &app.payload.lanes[lane_index];
-    let canvas = app.geometry.canvas;
-    let selected = app.cursor == Some(lane_index);
-    let muted = !app.lane_matches(lane) || app.lane_dim(lane);
-    let dim = if muted {
-        Modifier::DIM
-    } else {
-        Modifier::empty()
-    };
-
-    let is_last = subrow_index + 1 == packed.subrows.len();
-    let overflow = if is_last { packed.overflow } else { 0 };
-    let (label, uniform_kind) = subrow_label(spans, overflow, theme.glyph_tier == GlyphTier::Ascii);
-    let label_style = match uniform_kind {
-        Some(kind) => activity_style(theme, kind, Modifier::DIM),
-        None => theme.style(Role::Muted),
-    };
-    let label_room = usize::from(app.geometry.label_width).saturating_sub(5);
-    if label_room > 0 {
-        let text = truncate_with_ellipsis(&label, label_room, glyphs.ellipsis);
-        buffer.set_stringn(app.geometry.lanes.x + 4, y, &text, label_room, label_style);
-    }
-
-    for (x, minute) in canvas_columns(app) {
-        let next = app.minute_at(i64::from(x - canvas.x) + 1).min(app.now);
-        let minute = minute.max(app.observation_start());
-        if next <= minute {
-            continue;
-        }
-        if let Some(span) = spans.iter().find(|span| span_overlaps(span, minute, next)) {
-            put(buffer, x, y, "━", activity_style(theme, span.kind, dim));
-        }
-    }
-
-    let now_column = app.column_of(app.now);
-    if lane.live
-        && app.on_canvas(now_column)
-        && let Some(active_span) = spans.iter().find(|span| span.end >= app.now - 0.05)
-    {
-        put(
-            buffer,
-            canvas.x + now_column as u16 + 1,
-            y,
-            glyphs.waiting,
-            activity_style(theme, active_span.kind, Modifier::BOLD),
-        );
     }
     if selected {
         apply_selection_fill(app, buffer, y);
@@ -754,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_legend_engine_icons_semantic_colors_and_concurrent_subrows() {
+    fn renders_legend_engine_icons_semantic_colors_and_single_row_lanes() {
         use crate::model::{Day, Group, Lane, Payload};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -799,19 +723,12 @@ mod tests {
                 make_lane(
                     "agy-dev",
                     "antigravity",
-                    vec![(5.0, 25.0)],
-                    vec![
-                        ActivitySpan {
-                            kind: ActivityKind::Shell,
-                            start: 10.0,
-                            end: 20.0,
-                        },
-                        ActivitySpan {
-                            kind: ActivityKind::Subagent,
-                            start: 12.0,
-                            end: 24.0,
-                        },
-                    ],
+                    vec![(5.0, 12.0)],
+                    vec![ActivitySpan {
+                        kind: ActivityKind::Subagent,
+                        start: 10.0,
+                        end: 24.0,
+                    }],
                 ),
                 make_lane(
                     "claude-lead",
@@ -838,30 +755,45 @@ mod tests {
 
         assert!(text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle"), "{text}");
         assert!(text.contains("● ✦ agy-dev"), "{text}");
-        assert!(text.contains("↳ shell"), "{text}");
-        assert!(text.contains("↳ subagent"), "{text}");
         assert!(text.contains("● ✳ claude-lead"), "{text}");
         assert!(text.contains("● ⬡ codex-qa"), "{text}");
+        assert!(!text.contains("↳"), "each lane stays one row tall:\n{text}");
+        // Live working gutter marker past `┃` is a circle (`●`), not a triangle (`▸`).
+        assert!(text.contains("┃●"), "{text}");
+        assert!(!text.contains("┃▸"), "{text}");
 
-        // Sequential shell wait on claude-lead stays on 1 row and uses Role::Info color.
         let theme = active();
+        // While main session is idle and subagent runs, single row shows Role::Accent.
+        let agy_row = text
+            .lines()
+            .position(|line| line.contains("● ✦ agy-dev"))
+            .unwrap() as u16;
+        let subagent_column = app.geometry.canvas.x + app.column_of(18.0) as u16;
+        assert_eq!(
+            buffer[(subagent_column, agy_row)].fg,
+            theme.style(Role::Accent).fg.unwrap_or(Color::Reset)
+        );
+
+        // Shell wait on claude-lead renders on the single row in Role::Info.
         let claude_row = text
             .lines()
             .position(|line| line.contains("● ✳ claude-lead"))
             .unwrap() as u16;
         let shell_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
-        let shell_cell = &buffer[(shell_column, claude_row)];
-        assert_eq!(shell_cell.symbol(), "━");
-        assert_eq!(shell_cell.fg, theme.style(Role::Info).fg.unwrap_or(Color::Reset));
+        assert_eq!(
+            buffer[(shell_column, claude_row)].fg,
+            theme.style(Role::Info).fg.unwrap_or(Color::Reset)
+        );
 
-        // Working bar on codex-qa uses Role::Working color (not group tag color).
+        // Working bar on codex-qa uses Role::Working (not group tag color).
         let codex_row = text
             .lines()
             .position(|line| line.contains("● ⬡ codex-qa"))
             .unwrap() as u16;
         let work_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
-        let work_cell = &buffer[(work_column, codex_row)];
-        assert_eq!(work_cell.symbol(), "━");
-        assert_eq!(work_cell.fg, theme.style(Role::Working).fg.unwrap_or(Color::Reset));
+        assert_eq!(
+            buffer[(work_column, codex_row)].fg,
+            theme.style(Role::Working).fg.unwrap_or(Color::Reset)
+        );
     }
 }

@@ -11,7 +11,7 @@ INFRA (2)                                                      ┊              
 TX-SYSTEM (1)                                                  ┊                                  ┃
 ○ ✳ tx-assistant                                               ┊                    ━╌╌╌╌╌╌╌╌╌╌╌╌╌┃
 ALPHA (2)                                                      ┊                                  ┃
-● ✳ lead                                                       ┊                             •━━━▴┃▸
+● ✳ lead                                                       ┊                             •━━━▴┃●
 ○ ⬡ worker                                                     ┊                             ▾━━━•┃
                                                                                                   ┃
                                                                                                   ┃

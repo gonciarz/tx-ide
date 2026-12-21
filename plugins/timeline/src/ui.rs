@@ -304,6 +304,7 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
     } else {
         match lane.state.as_str() {
             "working" => (glyphs.working, theme.style(Role::Working)),
+            "waiting" => (glyphs.waiting, theme.style(Role::Info)),
             "starting" => (glyphs.starting, theme.style(Role::Muted)),
             "idle" => (glyphs.idle, theme.style(Role::Muted)),
             _ => ("·", theme.style(Role::Muted)),
@@ -390,16 +391,26 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
             );
         }
     }
-    // working marker past the now column; an idle lane shows nothing there
+    // working / waiting marker past the now column; an idle lane shows nothing there
     let now_column = app.column_of(app.now);
-    if lane.live && lane.state == "working" && app.on_canvas(now_column) {
-        put(
-            buffer,
-            canvas.x + now_column as u16 + 1,
-            y,
-            "▸",
-            group_style.add_modifier(Modifier::BOLD),
-        );
+    if lane.live && app.on_canvas(now_column) {
+        if lane.state == "working" {
+            put(
+                buffer,
+                canvas.x + now_column as u16 + 1,
+                y,
+                "▸",
+                group_style.add_modifier(Modifier::BOLD),
+            );
+        } else if lane.state == "waiting" {
+            put(
+                buffer,
+                canvas.x + now_column as u16 + 1,
+                y,
+                glyphs.waiting,
+                theme.style(Role::Info).add_modifier(Modifier::BOLD),
+            );
+        }
     }
     if selected {
         // the theme's quiet fill; where it would fall back to reverse video (an unknown

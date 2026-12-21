@@ -33,7 +33,7 @@ const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
        tx timeline health
 ";
-const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH]\n";
+const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
     vec![
@@ -83,6 +83,8 @@ pub struct Options {
     pub rows: u16,
     /// Epoch seconds the view takes as now; the clock unless given (reproducible output).
     pub now: Option<f64>,
+    /// Emit extended remote-sync fields (`work`, `waiting`, `waiting_on`, `metadata`).
+    pub extended: bool,
 }
 
 /// The flags of `timeline` / `_timeline-resident` / `_timeline-json`; `Err` is the message.
@@ -94,6 +96,7 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         columns: DEFAULT_SNAPSHOT_COLUMNS,
         rows: DEFAULT_SNAPSHOT_ROWS,
         now: None,
+        extended: false,
     };
     let mut argv = argv.iter();
     while let Some(flag) = argv.next() {
@@ -102,6 +105,10 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         }
         if flag == "--snapshot" {
             options.snapshot = true;
+            continue;
+        }
+        if flag == "--extended" {
+            options.extended = true;
             continue;
         }
         let value = argv
@@ -430,7 +437,7 @@ impl Verb for TimelineJson {
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let options = match parse_options(argv, &["--days", "--now"]) {
+        let options = match parse_options(argv, &["--days", "--now", "--extended"]) {
             Ok(options) => options,
             Err(message) => {
                 say(
@@ -442,7 +449,12 @@ impl Verb for TimelineJson {
         };
         let now = options.now.unwrap_or_else(tx_core::events::now);
         let payload = run::local_payload(core, &mut builder(core), options.days, now).map_err(failed)?;
-        let text = serde_json::to_string_pretty(&payload.to_json()).map_err(failed)?;
+        let json_payload = if options.extended {
+            payload.to_remote_json()
+        } else {
+            payload.to_json()
+        };
+        let text = serde_json::to_string_pretty(&json_payload).map_err(failed)?;
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
     }

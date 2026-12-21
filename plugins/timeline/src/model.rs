@@ -24,7 +24,10 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tx_core::{Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{
+    Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore, WaitingOn,
+    state_display,
+};
 
 use super::cache::TranscriptCache;
 use super::clock;
@@ -106,6 +109,7 @@ pub struct Lane {
     pub blurb: String,
     pub state: String,
     pub waiting: bool,
+    pub waiting_on: Option<WaitingOn>,
     pub sys: bool,
     pub live: bool,
     pub kill: Option<f64>,
@@ -228,6 +232,50 @@ impl Payload {
         })
     }
 
+    /// Extended JSON shape for cross-host sync (`tx _timeline-json --extended`), adding exact
+    /// turn spans (`work`), `waiting` (needs-you), `waiting_on`, and `metadata` on top of
+    /// [`Self::to_json`] so local and remote lanes render with identical fidelity.
+    pub fn to_remote_json(&self) -> Value {
+        let mut value = self.to_json();
+        if let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+            for (session, lane) in sessions.iter_mut().zip(&self.lanes) {
+                let Some(object) = session.as_object_mut() else {
+                    continue;
+                };
+                object.insert(
+                    "work".into(),
+                    Value::Array(
+                        lane.work
+                            .iter()
+                            .map(|(start, end)| json!([start, end]))
+                            .collect(),
+                    ),
+                );
+                object.insert("waiting".into(), Value::Bool(lane.waiting));
+                if let Some(waiting_on) = lane.waiting_on {
+                    object.insert("waiting_on".into(), json!(waiting_on));
+                }
+                let mut metadata = serde_json::Map::new();
+                if let Some(model) = &lane.metadata.model {
+                    metadata.insert("model".into(), json!(model));
+                }
+                if let Some(effort) = &lane.metadata.effort {
+                    metadata.insert("effort".into(), json!(effort));
+                }
+                if let Some(context_tokens) = lane.metadata.context_tokens {
+                    metadata.insert("context_tokens".into(), json!(context_tokens));
+                }
+                if let Some(context_window) = lane.metadata.context_window {
+                    metadata.insert("context_window".into(), json!(context_window));
+                }
+                if !metadata.is_empty() {
+                    object.insert("metadata".into(), Value::Object(metadata));
+                }
+            }
+        }
+        value
+    }
+
     /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under a
     /// distinct `⇄ <remote_tag>` group with `<host>:<name>` lane labels. Timestamps are shifted
     /// from the remote payload's `epoch_ms` into `self.epoch`.
@@ -237,6 +285,7 @@ impl Payload {
         remote_tag: &str,
         raw: &Value,
         waiting_targets: &HashSet<String>,
+        remote_waiting_on: &HashMap<String, WaitingOn>,
     ) {
         let Some(remote_epoch_ms) = raw.get("epoch_ms").and_then(Value::as_f64) else {
             return;
@@ -287,7 +336,28 @@ impl Payload {
             let kill = session.get("kill").and_then(Value::as_f64).map(|value| value + shift);
             let segs = parse_spans(session.get("segs"));
             let fsegs = parse_spans(session.get("fsegs"));
-            let work = fsegs.clone();
+            let work = match session.get("work") {
+                Some(work_value) => parse_spans(Some(work_value)),
+                None => fsegs.clone(),
+            };
+            let metadata = session
+                .get("metadata")
+                .and_then(Value::as_object)
+                .map(|object| Metadata {
+                    model: object.get("model").and_then(Value::as_str).map(str::to_owned),
+                    effort: object.get("effort").and_then(Value::as_str).map(str::to_owned),
+                    context_tokens: object.get("context_tokens").and_then(Value::as_u64),
+                    context_window: object.get("context_window").and_then(Value::as_u64),
+                })
+                .unwrap_or_default();
+            let waiting = session
+                .get("waiting")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| waiting_targets.contains(&qualified_name));
+            let waiting_on = session
+                .get("waiting_on")
+                .and_then(|value| serde_json::from_value::<WaitingOn>(value.clone()).ok())
+                .or_else(|| remote_waiting_on.get(&qualified_name).copied());
             let events = session
                 .get("ev")
                 .and_then(Value::as_array)
@@ -319,14 +389,14 @@ impl Payload {
 
             self.lanes.push(Lane {
                 sid: format!("{host_name}__{remote_sid}"),
-                name: qualified_name.clone(),
+                name: qualified_name,
                 group: group_key.clone(),
                 meta: session
                     .get("meta")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned(),
-                metadata: Metadata::default(),
+                metadata,
                 blurb: session
                     .get("blurb")
                     .and_then(Value::as_str)
@@ -337,7 +407,8 @@ impl Payload {
                     .and_then(Value::as_str)
                     .unwrap_or("idle")
                     .to_owned(),
-                waiting: waiting_targets.contains(&qualified_name),
+                waiting,
+                waiting_on,
                 sys: session.get("sys").and_then(Value::as_u64) == Some(1),
                 live: session.get("live").and_then(Value::as_u64) == Some(1),
                 kill,
@@ -391,8 +462,46 @@ impl Payload {
                 });
             }
         }
+        self.resolve_cross_host_edges();
         if let Some(remote_t1) = raw.get("t1").and_then(Value::as_f64) {
             self.t1 = self.t1.max(remote_t1 + shift);
+        }
+    }
+
+    /// Resolves unresolved peer-message sender tokens (`from == None`) across all local and
+    /// merged remote lanes so cross-host peer messages draw lane-to-lane arrows.
+    fn resolve_cross_host_edges(&mut self) {
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, lane) in self.lanes.iter().enumerate() {
+            let base = SUFFIX_RX.replace(&lane.name, "").into_owned();
+            if base != lane.name {
+                by_name.entry(lane.name.clone()).or_default().push(index);
+            }
+            by_name.entry(base).or_default().push(index);
+        }
+        for edge in &mut self.edges {
+            if edge.from.is_some() || edge.kind != EdgeKind::Message {
+                continue;
+            }
+            let Some(candidates) = by_name.get(&edge.token) else {
+                continue;
+            };
+            let at = edge.at;
+            let started = |index: &&usize| self.lanes[**index].a <= at;
+            let alive = |index: &&usize| self.lanes[**index].kill.is_none_or(|kill| at <= kill);
+            edge.from = candidates
+                .iter()
+                .filter(started)
+                .filter(alive)
+                .max_by(|left, right| self.lanes[**left].a.total_cmp(&self.lanes[**right].a))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .filter(started)
+                        .max_by(|left, right| self.lanes[**left].a.total_cmp(&self.lanes[**right].a))
+                })
+                .or_else(|| candidates.first())
+                .copied();
         }
     }
 }
@@ -878,6 +987,14 @@ impl Builder {
             } else {
                 "killed".to_owned()
             };
+            let waiting_on = (live && primary.state == LlmEngineState::Waiting)
+                .then_some(primary.waiting_on)
+                .flatten();
+            let meta_state = if live {
+                state_display(primary.state, primary.waiting_on)
+            } else {
+                "killed".to_owned()
+            };
             let blurb = cap(first_user, BLURB_CAP);
             let (model, effort) = launch_options(primary);
             let metadata = transcript_on_disk(transcripts, primary)
@@ -892,7 +1009,7 @@ impl Builder {
                 sid: primary.id.to_string(),
                 name: seed.name.clone(),
                 group: session_group(primary, &by_id),
-                meta: format!("{} · {state} · {message_count} msgs", engines.join("/")),
+                meta: format!("{} · {meta_state} · {message_count} msgs", engines.join("/")),
                 metadata,
                 blurb: if blurb.is_empty() {
                     "(no user messages recorded)".to_owned()
@@ -901,6 +1018,7 @@ impl Builder {
                 },
                 state,
                 waiting,
+                waiting_on,
                 sys: tags.contains("tx-system"),
                 live,
                 kill: kill.map(|at| round2(minutes(at))),
@@ -1119,5 +1237,115 @@ mod tests {
         assert_eq!(tag_cube(""), 210);
         assert_eq!(tag_cube("llm"), 167);
         assert_eq!(tag_cube("nvim"), 80);
+    }
+
+    #[test]
+    fn remote_extended_json_preserves_work_waiting_metadata_and_cross_host_arrows() {
+        let mut local = Payload {
+            epoch: 1_000.0,
+            t1: 20.0,
+            days: Vec::new(),
+            groups: vec![Group {
+                key: "local".into(),
+                cube: 210,
+            }],
+            lanes: vec![Lane {
+                sid: "loc-1".into(),
+                name: "local-dev".into(),
+                group: "local".into(),
+                meta: "antigravity · working · 2 msgs".into(),
+                metadata: Metadata::default(),
+                blurb: "hi".into(),
+                state: "working".into(),
+                waiting: false,
+                waiting_on: None,
+                sys: false,
+                live: true,
+                kill: None,
+                a: 1.0,
+                b: 20.0,
+                segs: vec![(1.0, 20.0)],
+                fsegs: vec![(1.0, 20.0)],
+                work: vec![(1.0, 5.0)],
+                events: Vec::new(),
+                rows: Vec::new(),
+            }],
+            edges: Vec::new(),
+        };
+
+        let remote = Payload {
+            epoch: 1_000.0,
+            t1: 25.0,
+            days: Vec::new(),
+            groups: vec![Group {
+                key: "work".into(),
+                cube: 100,
+            }],
+            lanes: vec![Lane {
+                sid: "rem-1".into(),
+                name: "remote-agy".into(),
+                group: "work".into(),
+                meta: "antigravity · waiting · 1 shell · 4 msgs".into(),
+                metadata: Metadata {
+                    model: Some("gemini-4-neon".into()),
+                    effort: Some("high".into()),
+                    context_tokens: Some(12_000),
+                    context_window: Some(1_000_000),
+                },
+                blurb: "run tests".into(),
+                state: "waiting".into(),
+                waiting: false,
+                waiting_on: Some(WaitingOn {
+                    shells: 1,
+                    subagents: 0,
+                }),
+                sys: false,
+                live: true,
+                kill: None,
+                a: 2.0,
+                b: 25.0,
+                segs: vec![(2.0, 25.0)],
+                fsegs: vec![(2.0, 25.0)],
+                work: vec![(2.0, 4.0), (10.0, 12.0)],
+                events: Vec::new(),
+                rows: Vec::new(),
+            }],
+            edges: vec![Edge {
+                at: 10.0,
+                from: None,
+                to: 0,
+                token: "local-dev".into(),
+                snippet: "check this".into(),
+                kind: EdgeKind::Message,
+            }],
+        };
+
+        let extended = remote.to_remote_json();
+        local.merge_remote_json(
+            "studio",
+            "remote:studio",
+            &extended,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+
+        assert_eq!(local.lanes.len(), 2);
+        let merged = &local.lanes[1];
+        assert_eq!(merged.name, "studio:remote-agy");
+        assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
+        assert_eq!(merged.metadata.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(merged.metadata.effort.as_deref(), Some("high"));
+        assert_eq!(merged.metadata.context_tokens, Some(12_000));
+        assert_eq!(
+            merged.waiting_on,
+            Some(WaitingOn {
+                shells: 1,
+                subagents: 0,
+            })
+        );
+        // Cross-host edge from local-dev (lane 0) to studio:remote-agy (lane 1) is resolved!
+        assert_eq!(local.edges.len(), 1);
+        assert_eq!(local.edges[0].from, Some(0));
+        assert_eq!(local.edges[0].to, 1);
     }
 }

@@ -70,16 +70,32 @@ pub fn local_payload(
 pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io::Result<Payload> {
     let mut built = local_payload(core, builder, days, now)?;
     tx_client::remote::trigger_refresh(core);
-    let waiting_targets: std::collections::HashSet<String> = tx_client::remote::cached_agents(core)
-        .into_iter()
+    let cached = tx_client::remote::cached_agents(core);
+    let waiting_targets: std::collections::HashSet<String> = cached
+        .iter()
         .filter(|entry| {
             entry.agent.state == tx_core::LlmEngineState::Idle
                 && entry.agent.idle_reason == Some(tx_core::IdleReason::Waiting)
         })
-        .map(|entry| entry.target)
+        .map(|entry| entry.target.clone())
+        .collect();
+    let remote_waiting_on: std::collections::HashMap<String, tx_core::WaitingOn> = cached
+        .into_iter()
+        .filter_map(|entry| {
+            (entry.agent.state == tx_core::LlmEngineState::Waiting)
+                .then_some(entry.agent.waiting_on)
+                .flatten()
+                .map(|waiting_on| (entry.target, waiting_on))
+        })
         .collect();
     for (host_name, remote_tag, raw) in tx_client::remote::cached_timelines(core) {
-        built.merge_remote_json(&host_name, &remote_tag, &raw, &waiting_targets);
+        built.merge_remote_json(
+            &host_name,
+            &remote_tag,
+            &raw,
+            &waiting_targets,
+            &remote_waiting_on,
+        );
     }
     Ok(built)
 }

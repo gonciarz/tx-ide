@@ -51,6 +51,8 @@ pub struct RemoteAgent {
     pub state: String,
     #[serde(default)]
     pub idle_reason: Option<String>,
+    #[serde(default)]
+    pub waiting_on: Option<tx_core::WaitingOn>,
     pub working_directory: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -310,14 +312,22 @@ pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>
     Ok(agents)
 }
 
-/// Fetches the pre-parsed timeline payload from `host` via `tx _timeline-json --days <days>`.
+/// Fetches the pre-parsed timeline payload from `host` via `tx _timeline-json --days <days> --extended`,
+/// falling back to plain `tx _timeline-json --days <days>` for older remote hosts.
 pub fn fetch_timeline_json(
     host_name: &str,
     host: &RemoteHost,
     days: u32,
 ) -> Result<serde_json::Value, SshError> {
     let days_text = days.to_string();
-    let stdout = run_tx_checked(host_name, host, &["_timeline-json", "--days", &days_text])?;
+    let stdout = match run_tx_checked(
+        host_name,
+        host,
+        &["_timeline-json", "--days", &days_text, "--extended"],
+    ) {
+        Ok(stdout) => stdout,
+        Err(_) => run_tx_checked(host_name, host, &["_timeline-json", "--days", &days_text])?,
+    };
     serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
         host: host_name.to_owned(),
         detail: format!("`tx _timeline-json`: {error}"),

@@ -20,6 +20,7 @@ pub struct Settings {
     pub window: f64,
     pub hide_ended: bool,
     pub engine_icons: bool,
+    pub attached_marker: bool,
     pub arrows: bool,
 }
 
@@ -51,6 +52,14 @@ pub fn declarations() -> Vec<Setting> {
             section: "lanes",
             label: "Engine icons",
             description: "Show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name.",
+            kind: Kind::Toggle,
+            default: json!(true),
+        },
+        Setting {
+            key: "attached_marker",
+            section: "lanes",
+            label: "Attached marker",
+            description: "Show the attached marker (◫) beside lanes that have an attached tmux client.",
             kind: Kind::Toggle,
             default: json!(true),
         },
@@ -98,6 +107,7 @@ impl Settings {
             window,
             hide_ended: toggle("hide_ended")?,
             engine_icons: toggle("engine_icons")?,
+            attached_marker: toggle("attached_marker")?,
             arrows: toggle("arrows")?,
         })
     }
@@ -127,6 +137,7 @@ mod tests {
                 window: 120.0,
                 hide_ended: false,
                 engine_icons: true,
+                attached_marker: true,
                 arrows: false,
             })
         );

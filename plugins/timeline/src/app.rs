@@ -863,6 +863,7 @@ mod tests {
             waiting_on: None,
             sys: false,
             live: true,
+            attached: false,
             kill: None,
             a,
             b,

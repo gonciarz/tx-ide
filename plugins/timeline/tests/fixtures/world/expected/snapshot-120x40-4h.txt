@@ -1,11 +1,11 @@
-━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle                                                             now 12:00┃
-                            -4h        -3h30      -3h         -2h30      -2h        -1h30       -1h        -30m       ┃
-                            ┬──────────┬──────────┬───────────┬──────────┬──────────┬───────────┬──────────┬──────────┃
+━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ◫ attached                                                 now 12:00┃
+                              -4h        -3h30      -3h        -2h30      -2h        -1h30      -1h        -30m       ┃
+                              ┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┃
 BETA (1)                                                                                                              ┃
-○ ✳ reviewer                ▾╌╌╌╌╌╌━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┃
+○ ✳   reviewer                ▾╌╌╌╌╌╌━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┃
 ALPHA (2)                                                                                                             ┃
-● ✳ lead                                                                 ━━╌╌•╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▴━━━━━━━━━━┃●
-○ ⬡ worker                                                                   ▾━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━━•╌╌╌╌╌╌╌╌╌╌┃
+● ✳   lead                                                                ━━╌╌•╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▴━━━━━━━━━━┃●
+○ ⬡   worker                                                                  ▾━━━━━━━━━━━╌╌╌╌╌╌╌╌╌╌╌╌╌╌━━━•╌╌╌╌╌╌╌╌╌╌┃
                                                                                                                       ┃
                                                                                                                       ┃
                                                                                                                       ┃
@@ -37,4 +37,4 @@ ALPHA (2)                                                                       
                                                                                                                       ┃
                                                                                                                       ┃
 claude-sonnet-4 · effort medium · ctx — · reviewer · claude · idle · 11 msgs · 1 messages
-h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   2.6m/
+h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   2.7m/

@@ -1,7 +1,8 @@
 //! The UI-side tmux helper. Every call is `tmux -S <socket> -f <conf> …` against the core's
 //! private server; the core's own `Tmux` is never reached into. Parsers are pure.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -351,6 +352,13 @@ impl Ui {
             .collect();
         let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
         (targets, attachments)
+    }
+
+    /// Every tmux session name that currently has at least one client attached (nested view pane,
+    /// popup, or direct bare terminal). Empty when there is no server or no clients.
+    pub fn attached_sessions(&self) -> HashSet<String> {
+        let (_, output) = self.quiet(&["list-clients", "-F", "#{client_session}"]);
+        parse_attached_sessions(&output)
     }
 
     /// Whether tmux currently has at least one client attached to `session`.
@@ -850,6 +858,31 @@ pub fn popup_attach_command(socket: &str, session: &str) -> String {
         shell_quote(socket),
         shell_quote(session)
     )
+}
+
+/// Maps a display name (`name` or `<host>:<agent>`) to the local tmux session name
+/// (`name` or `<agent>@<host>`).
+pub fn tmux_session_name(display_name: &str) -> Cow<'_, str> {
+    match crate::remote::split_target(display_name) {
+        Some((host, agent)) => Cow::Owned(crate::remote::proxy_session_name(host, agent)),
+        None => Cow::Borrowed(display_name),
+    }
+}
+
+/// Whether `display_name` (a local session or `<host>:<agent>` remote target) currently has an
+/// attached client in `attached`.
+pub fn is_attached(display_name: &str, attached: &HashSet<String>) -> bool {
+    attached.contains(tmux_session_name(display_name).as_ref())
+}
+
+/// Session names from `list-clients -F '#{client_session}'`.
+pub fn parse_attached_sessions(output: &str) -> HashSet<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `(inner session, hosting pane)` for every pane whose tty is a client's tty. A pane hosting

@@ -94,6 +94,12 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
             &remote_waiting_on,
         );
     }
+    let attached = Ui::from_core(core).attached_sessions();
+    for lane in &mut built.lanes {
+        lane.attached = lane.live
+            && lane.state != "ended"
+            && tx_client::tmux::is_attached(&lane.name, &attached);
+    }
     Ok(built)
 }
 

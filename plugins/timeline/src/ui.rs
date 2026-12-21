@@ -19,7 +19,7 @@ use super::turns::{ActivityKind, ActivitySpan};
 
 const AXIS_ROWS: u16 = 3;
 const FOOTER_ROWS: u16 = 2;
-const MAX_LABEL_WIDTH: u16 = 28;
+const MAX_LABEL_WIDTH: u16 = 30;
 /// The cursor lane's fill where the theme has no quiet selection colour.
 const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
@@ -179,8 +179,9 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
         app.geometry.axis.x + app.geometry.axis.width
     };
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
-    let items = if ascii {
-        [
+    let glyphs = theme.glyphs;
+    let mut items = if ascii {
+        vec![
             ("-", bar_style(theme, BarState::Working, Modifier::empty()), "work"),
             ("-", bar_style(theme, BarState::Shell, Modifier::empty()), "shell"),
             ("-", bar_style(theme, BarState::Subagent, Modifier::empty()), "subagent"),
@@ -188,7 +189,7 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
             (".", theme.style(Role::Muted), "idle"),
         ]
     } else {
-        [
+        vec![
             ("━", bar_style(theme, BarState::Working, Modifier::empty()), "work"),
             ("━", bar_style(theme, BarState::Shell, Modifier::empty()), "shell"),
             ("━", bar_style(theme, BarState::Subagent, Modifier::empty()), "subagent"),
@@ -196,6 +197,9 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
             ("╌", theme.style(Role::Muted), "idle"),
         ]
     };
+    if app.settings.attached_marker {
+        items.push((glyphs.attached, theme.style(Role::Info), "attached"));
+    }
     let mut x = app.geometry.axis.x;
     let label_style = theme.style(Role::Muted);
     for (index, (glyph, style, label)) in items.iter().enumerate() {
@@ -453,7 +457,7 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         indicator,
         indicator_style.add_modifier(Modifier::BOLD | dim),
     );
-    let name_offset: u16 = if app.settings.engine_icons {
+    let attached_offset: u16 = if app.settings.engine_icons {
         let engine = lane.meta.split(" · ").next().unwrap_or("");
         let (icon, icon_style) = engine_icon(theme, engine);
         if label_width > 3 {
@@ -468,6 +472,24 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
         4
     } else {
         2
+    };
+    let name_offset: u16 = if app.settings.attached_marker {
+        if lane.live
+            && lane.state != "ended"
+            && lane.attached
+            && label_width > usize::from(attached_offset) + 1
+        {
+            put(
+                buffer,
+                app.geometry.lanes.x + attached_offset,
+                y,
+                glyphs.attached,
+                theme.style(Role::Info).add_modifier(dim),
+            );
+        }
+        attached_offset + 2
+    } else {
+        attached_offset
     };
 
     let name_style = theme
@@ -751,7 +773,11 @@ mod tests {
         use ratatui::backend::TestBackend;
         use tx_client::settings::Values;
 
-        let make_lane = |name: &str, engine: &str, work: Vec<(f64, f64)>, activities: Vec<ActivitySpan>| Lane {
+        let make_lane = |name: &str,
+                         engine: &str,
+                         attached: bool,
+                         work: Vec<(f64, f64)>,
+                         activities: Vec<ActivitySpan>| Lane {
             sid: format!("sid-{name}"),
             name: name.into(),
             group: "work".into(),
@@ -763,6 +789,7 @@ mod tests {
             waiting_on: None,
             sys: false,
             live: true,
+            attached,
             kill: None,
             a: 0.0,
             b: 30.0,
@@ -790,6 +817,7 @@ mod tests {
                 make_lane(
                     "agy-dev",
                     "antigravity",
+                    true,
                     vec![(5.0, 20.0)],
                     vec![
                         ActivitySpan {
@@ -807,6 +835,7 @@ mod tests {
                 make_lane(
                     "claude-lead",
                     "claude",
+                    false,
                     vec![(5.0, 10.0), (20.0, 25.0)],
                     vec![ActivitySpan {
                         kind: ActivityKind::Shell,
@@ -814,7 +843,7 @@ mod tests {
                         end: 20.0,
                     }],
                 ),
-                make_lane("codex-qa", "codex", vec![(10.0, 20.0)], Vec::new()),
+                make_lane("codex-qa", "codex", false, vec![(10.0, 20.0)], Vec::new()),
             ],
             edges: Vec::new(),
         };
@@ -828,12 +857,12 @@ mod tests {
         let text = buffer_text(buffer);
 
         assert!(
-            text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle"),
+            text.contains("━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ◫ attached"),
             "{text}"
         );
-        assert!(text.contains("● ✦ agy-dev"), "{text}");
-        assert!(text.contains("● ✳ claude-lead"), "{text}");
-        assert!(text.contains("● ⬡ codex-qa"), "{text}");
+        assert!(text.contains("● ✦ ◫ agy-dev"), "{text}");
+        assert!(text.contains("● ✳   claude-lead"), "{text}");
+        assert!(text.contains("● ⬡   codex-qa"), "{text}");
         assert!(!text.contains("↳"), "each lane stays one row tall:\n{text}");
         // Live working gutter marker past `┃` is a circle (`●`), not a triangle (`▸`).
         assert!(text.contains("┃●"), "{text}");
@@ -842,7 +871,7 @@ mod tests {
         let theme = active();
         let agy_row = text
             .lines()
-            .position(|line| line.contains("● ✦ agy-dev"))
+            .position(|line| line.contains("● ✦ ◫ agy-dev"))
             .unwrap() as u16;
         // At t=12: working overlaps shell -> working wins (`━`, working color).
         let work_shell_col = app.geometry.canvas.x + app.column_of(12.0) as u16;
@@ -871,7 +900,7 @@ mod tests {
         // Shell wait only on claude-lead renders `━` in shell sky-blue, with `┣` at transitions.
         let claude_row = text
             .lines()
-            .position(|line| line.contains("● ✳ claude-lead"))
+            .position(|line| line.contains("● ✳   claude-lead"))
             .unwrap() as u16;
         let shell_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
         assert_eq!(buffer[(shell_column, claude_row)].symbol(), "━");
@@ -885,7 +914,7 @@ mod tests {
         // Working only on codex-qa renders `━` in working emerald green.
         let codex_row = text
             .lines()
-            .position(|line| line.contains("● ⬡ codex-qa"))
+            .position(|line| line.contains("● ⬡   codex-qa"))
             .unwrap() as u16;
         let work_column = app.geometry.canvas.x + app.column_of(15.0) as u16;
         assert_eq!(buffer[(work_column, codex_row)].symbol(), "━");
@@ -896,16 +925,26 @@ mod tests {
                 .unwrap_or(Color::Reset)
         );
 
-        // Disabling `engine_icons` omits the icon and shifts lane names flush beside the glyph.
+        // Disabling `engine_icons` omits the icon and shifts attached marker + lane names left.
         app.set_for_run("engine_icons", false.into());
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let without_icons = buffer_text(terminal.backend().buffer());
-        assert!(without_icons.contains("● agy-dev"), "{without_icons}");
-        assert!(without_icons.contains("● claude-lead"), "{without_icons}");
-        assert!(without_icons.contains("● codex-qa"), "{without_icons}");
+        assert!(without_icons.contains("● ◫ agy-dev"), "{without_icons}");
+        assert!(without_icons.contains("●   claude-lead"), "{without_icons}");
+        assert!(without_icons.contains("●   codex-qa"), "{without_icons}");
         assert!(!without_icons.contains('✦'), "{without_icons}");
         assert!(!without_icons.contains('✳'), "{without_icons}");
         assert!(!without_icons.contains('⬡'), "{without_icons}");
+
+        // Disabling `attached_marker` omits `◫` from both lanes and legend and shifts names flush.
+        app.set_for_run("attached_marker", false.into());
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let without_both = buffer_text(terminal.backend().buffer());
+        assert!(without_both.contains("● agy-dev"), "{without_both}");
+        assert!(without_both.contains("● claude-lead"), "{without_both}");
+        assert!(without_both.contains("● codex-qa"), "{without_both}");
+        assert!(!without_both.contains('◫'), "{without_both}");
+        assert!(!without_both.contains("attached"), "{without_both}");
     }
 
     #[test]

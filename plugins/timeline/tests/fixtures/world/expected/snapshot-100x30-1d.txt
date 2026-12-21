@@ -1,18 +1,18 @@
-━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle                                         now 12:00┃
-                            -1d     -21h     -18h     -15h     -12h     -9h      -6h      -3h     ┃
-                            ┬───────┬────────┬────────┬────────┳────────┬────────┬────────┬───────┃
-SCRATCH (1)                                                    ┊                                  ┃
-× ✳ scratch@Oct10                   ━╌╌×                       ┊                                  ┃
-BETA (1)                                                       ┊                                  ┃
-○ ✳ reviewer                                       ━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▾━╌╌╌╌╌╌╌╌╌┃
-INFRA (2)                                                      ┊                                  ┃
-× ✳ infra                                                      ┊                 •×               ┃
-× · infra-child                                                ┊                 ▾×               ┃
-TX-SYSTEM (1)                                                  ┊                                  ┃
-○ ✳ tx-assistant                                               ┊                    ━╌╌╌╌╌╌╌╌╌╌╌╌╌┃
-ALPHA (2)                                                      ┊                                  ┃
-● ✳ lead                                                       ┊                             •━━━▴┃●
-○ ⬡ worker                                                     ┊                             ▾━━━•┃
+━ work  ━ shell  ━ subagent  ━ needs you  ╌ idle  ◫ attached                             now 12:00┃
+                              -1d     -21h     -18h    -15h     -12h     -9h     -6h      -3h     ┃
+                              ┬───────┬────────┬───────┬────────┳────────┬───────┬────────┬───────┃
+SCRATCH (1)                                                     ┊                                 ┃
+× ✳   scratch@Oct10                   ━╌╌×                      ┊                                 ┃
+BETA (1)                                                        ┊                                 ┃
+○ ✳   reviewer                                       ━╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌▾━╌╌╌╌╌╌╌╌╌┃
+INFRA (2)                                                       ┊                                 ┃
+× ✳   infra                                                     ┊                •━×              ┃
+× ·   infra-child                                               ┊                ▾×               ┃
+TX-SYSTEM (1)                                                   ┊                                 ┃
+○ ✳   tx-assistant                                              ┊                   ━╌╌╌╌╌╌╌╌╌╌╌╌╌┃
+ALPHA (2)                                                       ┊                                 ┃
+● ✳   lead                                                      ┊                            •━━━▴┃●
+○ ⬡   worker                                                    ┊                            ▾━━━•┃
                                                                                                   ┃
                                                                                                   ┃
                                                                                                   ┃

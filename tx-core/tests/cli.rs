@@ -451,7 +451,7 @@ fn ls_json_lists_running_agents_with_exactly_six_keys() {
             "id",
             "name",
             "state",
-            "idle_reason",
+            "waiting_on",
             "working_directory",
             "tags"
         ],
@@ -461,8 +461,8 @@ fn ls_json_lists_running_agents_with_exactly_six_keys() {
     assert_eq!(entry["name"], "live");
     assert!(entry["state"].is_string());
     assert!(
-        entry["idle_reason"].is_null(),
-        "no hook has said why: {entry:?}"
+        entry["waiting_on"].is_null(),
+        "not waiting on anything: {entry:?}"
     );
     assert_eq!(entry["tags"], serde_json::json!(["scope"]));
     assert_eq!(

@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use tx_client::tmux::Ui;
 use tx_client::views::ViewKind;
 use tx_core::{
-    Agent, CoreError, IdleReason, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo,
+    Agent, CoreError, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo,
 };
 
 use crate::model::{AgentRow, AssistantState, Context, KeyHint, Project, ViewRow};
@@ -107,7 +107,8 @@ pub fn context(
             name: agent.name.clone(),
             tag: agent.tags.first().cloned().unwrap_or_default(),
             state: agent.state,
-            waiting: agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: agent.needs_operator(),
+            waiting_on: agent.waiting_on,
             age_at: agent.last_activity_at.unwrap_or(agent.created_at),
             branch: cache.branch(&agent.working_directory),
             chats: cache.chats(agent.id.as_str()),
@@ -156,7 +157,8 @@ pub fn context(
             name: entry.target.clone(),
             tag: entry.remote_tag.clone(),
             state: entry.agent.state,
-            waiting: entry.agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: entry.agent.needs_operator(),
+            waiting_on: entry.agent.waiting_on,
             age_at: entry
                 .agent
                 .last_activity_at

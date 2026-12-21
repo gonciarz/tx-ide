@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tx_chat::transcript::metadata::Metadata;
 use tx_core::{
-    Agent, AgentId, CoreError, EngineKind, IdleReason, ListFilter, LlmEngineState, TxCore,
+    Agent, AgentId, CoreError, EngineKind, ListFilter, LlmEngineState, TxCore, WaitingOn,
 };
 
 pub const OPERATOR_NAME: &str = "you";
@@ -58,8 +58,10 @@ pub enum NodeState {
     Operator,
     Starting,
     Working,
+    /// Waiting on background shells or subagents.
+    Waiting,
     Idle,
-    /// Idle on a permission prompt or a question: the record's idle reason is `waiting`.
+    /// Waiting on a permission prompt, question, or plan (`waiting_on.operator == true`).
     NeedsYou,
     Ended,
 }
@@ -70,6 +72,7 @@ impl NodeState {
             NodeState::Operator => "operator",
             NodeState::Starting => "starting",
             NodeState::Working => "working",
+            NodeState::Waiting => "waiting",
             NodeState::Idle => "idle",
             NodeState::NeedsYou => "needs you",
             NodeState::Ended => "ended",
@@ -77,15 +80,14 @@ impl NodeState {
     }
 }
 
-/// The record's state as the graph draws it: an idle agent waiting on the operator (an
-/// approval, a question) is [`NodeState::NeedsYou`].
+/// The record's state as the graph draws it: a waiting agent that needs the operator (an
+/// approval, a question, a plan) is [`NodeState::NeedsYou`].
 pub fn node_state(agent: &Agent) -> NodeState {
     match agent.state {
         LlmEngineState::Starting => NodeState::Starting,
         LlmEngineState::Working => NodeState::Working,
-        LlmEngineState::Idle if agent.idle_reason == Some(IdleReason::Waiting) => {
-            NodeState::NeedsYou
-        }
+        LlmEngineState::Waiting if agent.needs_operator() => NodeState::NeedsYou,
+        LlmEngineState::Waiting => NodeState::Waiting,
         LlmEngineState::Idle => NodeState::Idle,
         LlmEngineState::Ended => NodeState::Ended,
     }
@@ -97,6 +99,7 @@ pub struct Node {
     pub id: Option<AgentId>,
     pub name: String,
     pub state: NodeState,
+    pub waiting_on: Option<WaitingOn>,
     pub depth: usize,
     /// The parent's index in [`Graph::nodes`] when the parent is shown.
     pub parent: Option<usize>,
@@ -505,6 +508,7 @@ pub fn build(
             id: None,
             name: OPERATOR_NAME.to_owned(),
             state: NodeState::Operator,
+            waiting_on: None,
             depth: 0,
             parent: None,
             parent_lost: false,
@@ -534,6 +538,9 @@ pub fn build(
             id: Some(agent.id.clone()),
             name: agent.name.clone(),
             state: node_state(agent),
+            waiting_on: (agent.state == LlmEngineState::Waiting)
+                .then_some(agent.waiting_on)
+                .flatten(),
             depth: 0,
             parent,
             parent_lost: agent

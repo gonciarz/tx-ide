@@ -848,6 +848,7 @@ mod tests {
             blurb: "hello".into(),
             state: "alive".into(),
             waiting: false,
+            waiting_on: None,
             sys: false,
             live: true,
             kill: None,

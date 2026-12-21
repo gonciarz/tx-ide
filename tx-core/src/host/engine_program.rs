@@ -208,7 +208,7 @@ mod tests {
     use crate::engine::wire::{Definitions, Launch, Record, Sender};
     use crate::engine::{DefinitionsRequest, EngineCheck, EngineTools, Finding};
     use crate::{
-        Agent, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan, LaunchRequest,
+        Agent, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
         LlmEngineChange, PluginError, Registry, WorkspaceAction,
     };
     use serde_json::{Value, json};
@@ -304,7 +304,7 @@ mod tests {
         fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
             self.note(format!("on_hook {} {}", session.name, hook.name));
             match hook.name.as_str() {
-                "Stop" => LlmEngineChange::idle(IdleReason::Finished)
+                "Stop" => LlmEngineChange::idle()
                     .engine_data(json!({"payload": hook.payload})),
                 "UserPromptSubmit" => LlmEngineChange::to(LlmEngineState::Working),
                 _ => LlmEngineChange::NONE,
@@ -511,7 +511,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             change,
-            LlmEngineChange::idle(IdleReason::Finished).engine_data(json!({"payload": {"k": 1}}))
+            LlmEngineChange::idle().engine_data(json!({"payload": {"k": 1}}))
         );
         asked::<()>(
             &engine,
@@ -874,7 +874,6 @@ mod tests {
         sandbox.hook(Some(&id), "Stop", r#"{"k": 1}"#).unwrap();
         let record = sandbox.record(&id);
         assert_eq!(record["state"], "idle");
-        assert_eq!(record["idle_reason"], "finished");
         assert_eq!(record["ext"]["test"], json!({"payload": {"k": 1}}));
         // The hosted engine is in the process: it is asked, then archives, with no program.
         let archive = sandbox.home().join("agents").join(&id).join("archive");

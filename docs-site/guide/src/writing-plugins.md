@@ -438,7 +438,7 @@ import sys
 DATA = os.environ["TX_PLUGIN_DATA_DIR"]
 LAUNCH = {"program": "sleep", "args": ["600"]}
 CHANGES = {
-    "Stop": {"state": "idle", "idle_reason": "finished"},
+    "Stop": {"state": "idle"},
     "UserPromptSubmit": {"state": "working"},
 }
 
@@ -541,8 +541,9 @@ The shapes:
   process starts.
 - `hook`: `{"name", "payload", "at"}`: the CLI's own event name, its payload (always an object),
   the time.
-- change: `{"state": "starting" | "idle" | "working" | "ended" | null, "idle_reason": "finished"
-  | "waiting" | null, "engine_data": object | null}`; `{}` changes nothing.
+- change: `{"state": "starting" | "idle" | "working" | "waiting" | "ended" | null, "waiting_on":
+  {"operator": bool, "shells": int, "subagents": int} | null, "engine_data": object | null}`; `{}`
+  changes nothing.
 - input: `{"text": {"text", "submit"}}` or `{"key": "Escape" | "Enter" | "C-c" | "C-d"}`.
 - `sender`: `{"user": {"via": string | null}}` or `{"agent": {"name"}}`.
 

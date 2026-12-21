@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use super::rows::iso_timestamp;
+use super::rows::{is_antigravity_entry, iso_timestamp};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Turns {
@@ -20,6 +20,22 @@ pub struct Turns {
 impl Turns {
     pub fn update(&mut self, entry: &Value) {
         if entry["isSidechain"].as_bool() == Some(true) {
+            return;
+        }
+        if is_antigravity_entry(entry) {
+            let Some(at) = iso_timestamp(entry.get("created_at")) else {
+                return;
+            };
+            self.last_at = self.last_at.max(at);
+            let holds = match entry["type"].as_str().unwrap_or("") {
+                "USER_INPUT" | "SYSTEM_MESSAGE" => true,
+                "PLANNER_RESPONSE" => entry
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty()),
+                _ => return,
+            };
+            self.apply(holds, at);
             return;
         }
         let Some(at) = iso_timestamp(entry.get("timestamp")) else {
@@ -46,6 +62,10 @@ impl Turns {
                 _ => return,
             }
         };
+        self.apply(holds, at);
+    }
+
+    fn apply(&mut self, holds: bool, at: f64) {
         match (holds, self.open) {
             (true, None) => self.open = Some(at),
             (false, Some(start)) => {
@@ -148,5 +168,43 @@ mod tests {
         turns.update(&codex(11, "turn_aborted"));
         assert_eq!(turns.spans.len(), 2);
         assert_eq!(turns.open, None);
+    }
+
+    #[test]
+    fn antigravity_turns_open_on_input_and_system_wakeups_and_close_on_final_planner_response() {
+        let agy = |second: u32, kind: &str, extra: Value| {
+            let mut entry = json!({
+                "step_index": second,
+                "type": kind,
+                "created_at": format!("2026-12-21T08:00:{second:02}Z"),
+            });
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                entry[key] = value.clone();
+            }
+            entry
+        };
+        let mut turns = Turns::default();
+        turns.update(&agy(0, "USER_INPUT", json!({"content": "hi"})));
+        turns.update(&agy(
+            5,
+            "PLANNER_RESPONSE",
+            json!({"tool_calls": [{"name": "run_command", "args": {}}]}),
+        ));
+        turns.update(&agy(9, "GENERIC", json!({"content": "ok"})));
+        turns.update(&agy(15, "PLANNER_RESPONSE", json!({"content": "done"})));
+        turns.update(&agy(
+            30,
+            "SYSTEM_MESSAGE",
+            json!({"content": "bg finished"}),
+        ));
+        turns.update(&agy(35, "PLANNER_RESPONSE", json!({"content": "bg ok"})));
+        turns.update(&agy(45, "USER_INPUT", json!({"content": "next"})));
+        let start = iso_timestamp(Some(&json!("2026-12-21T08:00:00Z"))).unwrap();
+        assert_eq!(
+            turns.spans,
+            vec![(start, start + 15.0), (start + 30.0, start + 35.0)]
+        );
+        assert_eq!(turns.open, Some(start + 45.0));
+        assert_eq!(turns.last_at, start + 45.0);
     }
 }

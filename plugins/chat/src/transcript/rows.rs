@@ -262,6 +262,64 @@ fn tool_detail(input: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// The first truthy argument of an Antigravity tool call (PascalCase keys like `CommandLine`,
+/// `Path`, `Prompt`, plus lowercase fallbacks).
+fn antigravity_tool_detail(arguments: &Value) -> String {
+    [
+        "CommandLine",
+        "Path",
+        "Prompt",
+        "Message",
+        "query",
+        "command",
+        "file_path",
+        "prompt",
+        "description",
+    ]
+    .iter()
+    .filter_map(|key| arguments.get(*key))
+    .map(stringify)
+    .find(|detail| !detail.is_empty())
+    .unwrap_or_default()
+}
+
+/// True when `entry` is an Antigravity `transcript_full.jsonl` record (`created_at` +
+/// `step_index` or Antigravity uppercase step `type`).
+pub fn is_antigravity_entry(entry: &Value) -> bool {
+    entry.get("created_at").is_some()
+        && (entry.get("step_index").is_some()
+            || matches!(
+                entry.get("type").and_then(Value::as_str),
+                Some(
+                    "USER_INPUT"
+                        | "PLANNER_RESPONSE"
+                        | "SYSTEM_MESSAGE"
+                        | "GENERIC"
+                        | "RUN_COMMAND"
+                        | "SEARCH_WEB"
+                        | "VIEW_FILE"
+                        | "GREP_SEARCH"
+                        | "ERROR_MESSAGE"
+                        | "CHECKPOINT"
+                        | "CONVERSATION_HISTORY"
+                )
+            ))
+}
+
+/// Unwraps `<USER_REQUEST>...</USER_REQUEST>` (and strips trailing `<ADDITIONAL_METADATA>` /
+/// `<USER_SETTINGS_CHANGE>` tags) from an Antigravity `USER_INPUT` entry.
+pub fn unwrap_user_request(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("<USER_REQUEST>") else {
+        return trimmed;
+    };
+    let body = match rest.rfind("</USER_REQUEST>") {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    body.trim()
+}
+
 fn push_user(out: &mut Vec<Row>, at: f64, raw: &str) {
     let kind = user_kind(raw);
     let text = clean_user(raw);
@@ -447,6 +505,67 @@ fn rows_from_codex(entry: &Value, out: &mut Vec<Row>) {
     }
 }
 
+fn rows_from_antigravity(entry: &Value, out: &mut Vec<Row>) {
+    let Some(at) = iso_timestamp(entry.get("created_at")) else {
+        return;
+    };
+    match entry.get("type").and_then(Value::as_str) {
+        Some("USER_INPUT") => {
+            let raw = entry.get("content").and_then(Value::as_str).unwrap_or("");
+            let unwrapped = unwrap_user_request(raw);
+            if !unwrapped.is_empty() {
+                push_user(out, at, unwrapped);
+            }
+        }
+        Some("PLANNER_RESPONSE") => {
+            if let Some(tool_calls) = entry.get("tool_calls").and_then(Value::as_array) {
+                for call in tool_calls {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let detail = call
+                        .get("args")
+                        .map(antigravity_tool_detail)
+                        .unwrap_or_default();
+                    out.push(Row {
+                        at,
+                        kind: Kind::Tool,
+                        text: tool_line(name, &detail),
+                        probe: milestone_probe(&detail),
+                    });
+                }
+            }
+            if let Some(text) = entry
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                out.push(Row {
+                    at,
+                    kind: Kind::Agent,
+                    text: cap(text, ROW_TEXT_CAP),
+                    probe: None,
+                });
+            }
+        }
+        Some("SYSTEM_MESSAGE") => {
+            let text = entry
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !text.is_empty() {
+                out.push(Row {
+                    at,
+                    kind: Kind::System,
+                    text: cap(text, ROW_TEXT_CAP),
+                    probe: None,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One JSONL line → zero or more rows appended to `out`.
 pub fn parse_line(line: &str, out: &mut Vec<Row>) {
     let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -461,6 +580,8 @@ pub fn parse_entry(entry: &Value, out: &mut Vec<Row>) {
     }
     if entry.get("payload").is_some() {
         rows_from_codex(entry, out);
+    } else if is_antigravity_entry(entry) {
+        rows_from_antigravity(entry, out);
     } else {
         rows_from_claude(entry, out);
     }
@@ -556,5 +677,46 @@ mod tests {
                 .unwrap()
                 .starts_with("tx artifact modify abcd1234")
         );
+    }
+
+    #[test]
+    fn antigravity_entries_parse_user_peer_tools_agent_and_system() {
+        let mut out = Vec::new();
+        parse_line(
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T08:00:00Z","content":"<USER_REQUEST>\nFix bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}"#,
+            &mut out,
+        );
+        parse_line(
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T08:00:05Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"tx artifact create plan.md --title Plan"}}]}"#,
+            &mut out,
+        );
+        parse_line(
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-21T08:00:10Z","content":"All done."}"#,
+            &mut out,
+        );
+        parse_line(
+            r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-21T08:01:00Z","content":"<USER_REQUEST>\n<from-agent session=\"lead\">ship it</from-agent>\n</USER_REQUEST>"}"#,
+            &mut out,
+        );
+        parse_line(
+            r#"{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-21T08:02:00Z","content":"Task finished"}"#,
+            &mut out,
+        );
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0].kind, Kind::User);
+        assert_eq!(out[0].text, "Fix bug");
+        assert_eq!(out[1].kind, Kind::Tool);
+        assert!(
+            out[1]
+                .probe
+                .as_deref()
+                .unwrap()
+                .starts_with("tx artifact create plan.md")
+        );
+        assert_eq!(out[2].kind, Kind::Agent);
+        assert_eq!(out[2].text, "All done.");
+        assert_eq!(out[3].kind, Kind::Peer);
+        assert_eq!(out[3].text, "[peer lead] ship it");
+        assert_eq!(out[4].kind, Kind::System);
     }
 }

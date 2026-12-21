@@ -59,6 +59,7 @@ pub fn state_style(state: LlmEngineState, waiting: bool) -> Style {
     }
     match state {
         LlmEngineState::Working => theme.style(Role::Working),
+        LlmEngineState::Waiting => theme.style(Role::Info),
         LlmEngineState::Starting | LlmEngineState::Idle | LlmEngineState::Ended => {
             theme.style(Role::Muted)
         }
@@ -72,6 +73,7 @@ fn state_mark(state: LlmEngineState, waiting: bool) -> &'static str {
     }
     match state {
         LlmEngineState::Working => glyphs.working,
+        LlmEngineState::Waiting => glyphs.waiting,
         LlmEngineState::Starting => glyphs.starting,
         LlmEngineState::Idle => glyphs.idle,
         LlmEngineState::Ended => glyphs.ended,

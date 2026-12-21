@@ -79,7 +79,9 @@ pub use plugin::{
     merge_settings,
 };
 pub use profile::{Profile, Profiles, ResolvedProfile, RoleError, SkillProvider};
-pub use state::{IdleReason, LlmEngineChange, LlmEngineHook, LlmEngineState, state_label};
+pub use state::{
+    LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, state_display, state_label,
+};
 #[doc(hidden)]
 pub use store::AgentStore;
 /// Stable: they are the payload of `CoreError::Store`.

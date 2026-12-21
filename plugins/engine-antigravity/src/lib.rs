@@ -24,14 +24,14 @@
 //!  "model": "gemini-4-neon", "effort": "high"}
 //! ```
 //!
-//! agy picks the conversation id itself: every hook payload carries it (`conversationId`,
-//! `transcriptPath`), so the record learns it from the first one and then keeps it. The agent's
-//! subagents fire the same hooks with their own ids, and nothing in a payload tells them apart,
-//! so a hook naming another conversation is ignored; a switch inside the TUI (`/new`, `/resume`,
-//! `/fork`) is not followed either. agy fires nothing until the first prompt (`SessionStart`
-//! comes with it, a resume fires none), so a resume is wrapped in a shell that fires a synthetic
-//! [`READY_EVENT`] a second after launch, while agy still runs; it takes the agent out of
-//! `Starting` and changes nothing later.
+//! agy picks the conversation id itself: every hook payload carries `conversationId`,
+//! `rootConversationId`, and `transcriptPath`, so the record learns the root conversation from the
+//! first hook and tracks subagents (`rootConversationId == recorded && conversationId != recorded`)
+//! plus running `run_command` shells for the `Waiting` state. Unrelated conversations are ignored;
+//! a switch inside the TUI (`/new`, `/resume`, `/fork`) is not followed either. agy fires nothing
+//! until the first prompt (`SessionStart` comes with it, a resume fires none), so a resume is
+//! wrapped in a shell that fires a synthetic [`READY_EVENT`] a second after launch, while agy still
+//! runs; it takes the agent out of `Starting` and changes nothing later.
 //!
 //! A fork copies the source's conversation database under the new session's id using the bundled
 //! SQLite online backup API, writes the new ids into `trajectory_meta`, and rewrites the source
@@ -54,11 +54,13 @@ use rusqlite::{Connection, OpenFlags, params};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tx_core::engine::{AgentSummary, DefinitionsRequest, EngineCheck, Finding};
+use tx_core::engine::{
+    ACTIVE_SHELLS_KEY, AgentSummary, DefinitionsRequest, EngineCheck, Finding,
+};
 use tx_core::harness::{McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WorkspaceAction,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, WorkspaceAction,
     engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
@@ -72,6 +74,8 @@ pub const TRANSCRIPT_PATH_KEY: &str = "transcript_path";
 pub const MODEL_KEY: &str = "model";
 pub const EFFORT_KEY: &str = "effort";
 pub const COMMAND_KEY: &str = "command";
+/// Subagent conversation ids currently running under this session's root conversation.
+pub const ACTIVE_SUBAGENTS_KEY: &str = "active_subagents";
 
 pub const CONVERSATION_FLAG: &str = "--conversation";
 pub const MODEL_FLAG: &str = "--model";
@@ -142,6 +146,8 @@ const TOOL_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
 pub const READY_EVENT: &str = "Ready";
 /// The tool through which the model asks the operator a question.
 pub const QUESTION_TOOL: &str = "ask_question";
+/// The shell execution tool whose `PostToolUse` is deferred until background commands exit.
+pub const SHELL_TOOL: &str = "run_command";
 /// How long the resume wrapper waits before [`READY_EVENT`]: about when agy's TUI takes input
 /// (its first status line draws 0.6 s after launch). Core needs no wait: it holds the record's
 /// lock until it is saved, and a hook waits on that lock.
@@ -928,6 +934,100 @@ impl AntigravityAdapter {
             .filter(|transcript| !transcript.is_empty())
             .map_or_else(|| self.transcript_path(conversation), PathBuf::from)
     }
+
+    /// A subagent of the recorded root conversation fired a hook (`rootConversationId == recorded`,
+    /// `conversationId != recorded`). Tracks the subagent in `active_subagents` and refreshes
+    /// `waiting_on` if the parent is already in [`LlmEngineState::Waiting`].
+    fn on_subagent_hook(
+        &self,
+        session: &Agent,
+        current_data: &Value,
+        subagent_conversation: &str,
+        hook: &LlmEngineHook,
+    ) -> LlmEngineChange {
+        let mut data = current_data.as_object().cloned().unwrap_or_default();
+        let active_shells = string_list(&data, ACTIVE_SHELLS_KEY);
+        let mut active_subagents = string_list(&data, ACTIVE_SUBAGENTS_KEY);
+        let before = active_subagents.clone();
+
+        match hook.name.as_str() {
+            "SessionStart" | "PreInvocation" | "PreToolUse" | "PostToolUse" | "PostInvocation" => {
+                push_unique(&mut active_subagents, subagent_conversation.to_owned());
+            }
+            "Stop" => {
+                let fully_idle = hook.payload.get("fullyIdle").and_then(Value::as_bool);
+                if fully_idle != Some(false) {
+                    active_subagents.retain(|existing| existing != subagent_conversation);
+                }
+            }
+            _ => {}
+        }
+
+        if active_subagents == before {
+            return LlmEngineChange::NONE;
+        }
+        set_string_list(&mut data, ACTIVE_SUBAGENTS_KEY, active_subagents.clone());
+        let updated_data = Value::Object(data);
+        if session.state == LlmEngineState::Waiting {
+            let waiting_on = WaitingOn {
+                operator: session.needs_operator(),
+                shells: active_shells.len() as u32,
+                subagents: active_subagents.len() as u32,
+            };
+            if waiting_on.is_empty() {
+                LlmEngineChange::idle().engine_data(updated_data)
+            } else {
+                LlmEngineChange::waiting(Some(waiting_on)).engine_data(updated_data)
+            }
+        } else {
+            LlmEngineChange::NONE.engine_data(updated_data)
+        }
+    }
+}
+
+fn string_list(data: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn set_string_list(data: &mut serde_json::Map<String, Value>, key: &str, values: Vec<String>) {
+    if values.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(
+            key.to_owned(),
+            Value::Array(values.into_iter().map(Value::String).collect()),
+        );
+    }
+}
+
+fn push_unique(values: &mut Vec<String>, item: String) {
+    if !values.iter().any(|existing| existing == &item) {
+        values.push(item);
+    }
+}
+
+fn shell_call_id(payload: &Value) -> Option<String> {
+    if let Some(id) = payload
+        .pointer("/toolCall/id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    payload
+        .get("stepIdx")
+        .and_then(Value::as_i64)
+        .map(|step| format!("step-{step}"))
 }
 
 /// `program args…` run by `sh -c script sh <arguments> program args…`: the script ends in
@@ -1076,52 +1176,112 @@ impl LlmEngine for AntigravityAdapter {
     /// A turn is `PreInvocation → [PreToolUse → PostToolUse]… → PostInvocation → … → Stop`;
     /// `SessionStart` fires with the first prompt, right before its `PreInvocation`, so it says
     /// nothing of the state. The model's question (`PreToolUse` of [`QUESTION_TOOL`]) waits on
-    /// the operator until its `PostToolUse`. [`READY_EVENT`] only ends `Starting`. Every payload
-    /// names its conversation: the first is recorded, and a hook naming another (a subagent's)
-    /// changes nothing.
+    /// the operator until its `PostToolUse`. [`READY_EVENT`] only ends `Starting`.
+    ///
+    /// Every payload names `conversationId` and `rootConversationId` (agy 1.6.1):
+    /// - The first root hook records `conversation_id` and `transcript_path`.
+    /// - Subagent hooks carry `rootConversationId == recorded` with their own `conversationId`;
+    ///   they update `active_subagents` without hijacking the parent's turn state.
+    /// - Hooks from unrelated conversations (`/new`, `/resume` inside the TUI) are ignored.
+    /// - `run_command` tracks in-flight `active_shells` from `PreToolUse` to `PostToolUse`
+    ///   (which agy defers until a backgrounded command exits).
+    /// - Root `Stop` carries `fullyIdle`: `false` transitions to `Waiting` with the tracked
+    ///   shell/subagent counts; `true` clears any stale tracked work and moves to `Idle(Finished)`.
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
-        let conversation = hook
-            .payload
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .filter(|conversation| !conversation.is_empty());
+        let field = |key: &str| {
+            hook.payload
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        let conversation = field("conversationId");
+        let root_conversation = field("rootConversationId");
         let recorded = self.recorded_conversation(session);
+        let current_data = engine_data(self, session);
+
         if let (Some(conversation), Some(recorded)) = (conversation, recorded)
             && conversation != recorded
         {
+            if root_conversation == Some(recorded) {
+                return self.on_subagent_hook(session, current_data, conversation, hook);
+            }
             return LlmEngineChange::NONE;
         }
+        // Before the root conversation is recorded, ignore a hook that already identifies itself
+        // as a subagent of some other root.
+        if recorded.is_none()
+            && let (Some(conversation), Some(root)) = (conversation, root_conversation)
+            && conversation != root
+        {
+            return LlmEngineChange::NONE;
+        }
+
+        let mut data = current_data.as_object().cloned().unwrap_or_default();
+        if let Some(conversation) = conversation
+            && let Some(Value::Object(updated)) =
+                self.with_conversation(current_data, conversation, field("transcriptPath"))
+        {
+            data = updated;
+        }
+
+        let mut active_shells = string_list(&data, ACTIVE_SHELLS_KEY);
+        let mut active_subagents = string_list(&data, ACTIVE_SUBAGENTS_KEY);
+        let tool = hook
+            .payload
+            .pointer("/toolCall/name")
+            .and_then(Value::as_str);
+
         let change = match hook.name.as_str() {
-            "PreInvocation" | "PostInvocation" | "PostToolUse" => {
-                LlmEngineChange::to(LlmEngineState::Working)
-            }
+            "PreInvocation" | "PostInvocation" => LlmEngineChange::to(LlmEngineState::Working),
             "PreToolUse" => {
-                let tool = hook
-                    .payload
-                    .pointer("/toolCall/name")
-                    .and_then(Value::as_str);
                 if tool == Some(QUESTION_TOOL) {
-                    LlmEngineChange::idle(IdleReason::Waiting)
+                    LlmEngineChange::waiting(Some(WaitingOn {
+                        operator: true,
+                        shells: active_shells.len() as u32,
+                        subagents: active_subagents.len() as u32,
+                    }))
                 } else {
+                    if tool == Some(SHELL_TOOL)
+                        && let Some(call_id) = shell_call_id(&hook.payload)
+                    {
+                        push_unique(&mut active_shells, call_id);
+                    }
                     LlmEngineChange::to(LlmEngineState::Working)
                 }
             }
-            "Stop" => LlmEngineChange::idle(IdleReason::Finished),
-            READY_EVENT if session.state == LlmEngineState::Starting => {
-                LlmEngineChange::idle(IdleReason::Finished)
+            "PostToolUse" => {
+                if tool == Some(SHELL_TOOL)
+                    && let Some(call_id) = shell_call_id(&hook.payload)
+                {
+                    active_shells.retain(|existing| existing != &call_id);
+                }
+                LlmEngineChange::to(LlmEngineState::Working)
             }
+            "Stop" => {
+                let fully_idle = hook.payload.get("fullyIdle").and_then(Value::as_bool);
+                let has_background = !active_shells.is_empty() || !active_subagents.is_empty();
+                let still_waiting =
+                    fully_idle == Some(false) || (fully_idle.is_none() && has_background);
+                if still_waiting {
+                    let waiting_on = WaitingOn::new(
+                        active_shells.len() as u32,
+                        active_subagents.len() as u32,
+                    );
+                    LlmEngineChange::waiting((!waiting_on.is_empty()).then_some(waiting_on))
+                } else {
+                    active_shells.clear();
+                    active_subagents.clear();
+                    LlmEngineChange::idle()
+                }
+            }
+            READY_EVENT if session.state == LlmEngineState::Starting => LlmEngineChange::idle(),
             _ => LlmEngineChange::NONE,
         };
-        let engine_data = conversation.and_then(|conversation| {
-            self.with_conversation(
-                engine_data(self, session),
-                conversation,
-                hook.payload
-                    .get("transcriptPath")
-                    .and_then(Value::as_str)
-                    .filter(|transcript| !transcript.is_empty()),
-            )
-        });
+
+        set_string_list(&mut data, ACTIVE_SHELLS_KEY, active_shells);
+        set_string_list(&mut data, ACTIVE_SUBAGENTS_KEY, active_subagents);
+        let updated_data = Value::Object(data);
+        let engine_data = (updated_data != *current_data).then_some(updated_data);
         LlmEngineChange {
             engine_data,
             ..change
@@ -1675,5 +1835,255 @@ mod tests {
             (9, b"file:///worktrees/repo--src-other".to_vec())
         );
         assert_eq!(top_fields[5], (11, b"custom persona prompt".to_vec()));
+    }
+
+    fn adapter() -> AntigravityAdapter {
+        AntigravityAdapter::new("/agy-home")
+    }
+
+    fn session(state: LlmEngineState, data: Value) -> Agent {
+        let mut ext = std::collections::BTreeMap::new();
+        if !data.is_null() {
+            ext.insert(EXT_KEY.to_owned(), data);
+        }
+        Agent {
+            id: "a1".parse().unwrap(),
+            name: "neon".into(),
+            engine: KIND,
+            working_directory: PathBuf::from("/work"),
+            roles: Vec::new(),
+            definition: None,
+            state,
+            waiting_on: None,
+            created_at: 1.0,
+            last_modified_at: 1.0,
+            last_activity_at: None,
+            tags: Vec::new(),
+            env: Vec::new(),
+            parent_id: None,
+            ext,
+            other: serde_json::Map::new(),
+        }
+    }
+
+    fn hook(name: &str, payload: Value) -> LlmEngineHook {
+        LlmEngineHook {
+            name: name.to_owned(),
+            payload,
+            at: 10.0,
+        }
+    }
+
+    fn apply(agent: &mut Agent, change: LlmEngineChange) {
+        if let Some(state) = change.state {
+            agent.state = state;
+            agent.waiting_on = change
+                .waiting_on
+                .filter(|_| state == LlmEngineState::Waiting);
+        }
+        if let Some(data) = change.engine_data {
+            agent.ext.insert(EXT_KEY.to_owned(), data);
+        }
+    }
+
+    #[test]
+    fn background_shell_transitions_through_waiting_and_back_to_idle() {
+        let adapter = adapter();
+        let mut agent = session(LlmEngineState::Starting, Value::Null);
+
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "SessionStart",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "transcriptPath": "/t/root-1.jsonl"
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.ext[EXT_KEY][CONVERSATION_ID_KEY], "root-1");
+
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "PreToolUse",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "stepIdx": 2,
+                    "toolCall": {"id": "call-1", "name": "run_command"}
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Working);
+        assert!(agent.has_running_shell());
+
+        // Backgrounded: Stop fires with fullyIdle=false before PostToolUse.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "Stop",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "fullyIdle": false
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Waiting);
+        assert_eq!(agent.waiting_on, Some(WaitingOn::new(1, 0)));
+        assert!(agent.has_running_shell());
+
+        // Background shell finishes: deferred PostToolUse removes call-1 and wakes to Working.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "PostToolUse",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "stepIdx": 2,
+                    "toolCall": {"id": "call-1", "name": "run_command"}
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Working);
+        assert!(!agent.has_running_shell());
+
+        // Final Stop with fullyIdle=true moves to Idle(Finished).
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "Stop",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "fullyIdle": true
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Idle);
+        assert_eq!(agent.waiting_on, None);
+    }
+
+    #[test]
+    fn subagents_are_tracked_via_root_conversation_id_while_unrelated_conversations_are_ignored() {
+        let adapter = adapter();
+        let mut agent = session(
+            LlmEngineState::Working,
+            json!({"conversation_id": "root-1", "transcript_path": "/t/root-1.jsonl"}),
+        );
+
+        // Subagent starts: recorded under active_subagents, parent stays Working.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "SessionStart",
+                json!({"conversationId": "sub-1", "rootConversationId": "root-1"}),
+            ),
+        );
+        assert_eq!(change.state, None);
+        apply(&mut agent, change);
+        assert_eq!(agent.ext[EXT_KEY][ACTIVE_SUBAGENTS_KEY], json!(["sub-1"]));
+
+        // Unrelated conversation (e.g. /new) is completely ignored.
+        let ignored = adapter.on_hook(
+            &agent,
+            &hook(
+                "SessionStart",
+                json!({"conversationId": "other-9", "rootConversationId": "other-9"}),
+            ),
+        );
+        assert_eq!(ignored, LlmEngineChange::NONE);
+
+        // Parent ends turn while subagent runs -> Waiting · 1 subagent.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "Stop",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "fullyIdle": false
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Waiting);
+        assert_eq!(agent.waiting_on, Some(WaitingOn::new(0, 1)));
+        assert!(!agent.has_running_shell());
+
+        // Second subagent starts while parent is Waiting -> waiting_on updates to 2 subagents.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "SessionStart",
+                json!({"conversationId": "sub-2", "rootConversationId": "root-1"}),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Waiting);
+        assert_eq!(agent.waiting_on, Some(WaitingOn::new(0, 2)));
+
+        // First subagent stops -> waiting_on drops to 1 subagent.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "Stop",
+                json!({
+                    "conversationId": "sub-1",
+                    "rootConversationId": "root-1",
+                    "fullyIdle": true
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Waiting);
+        assert_eq!(agent.waiting_on, Some(WaitingOn::new(0, 1)));
+
+        // Last subagent stops while parent is Waiting (and parent already finished its turn)
+        // -> parent settles directly to Idle(Finished) instead of staying stuck in Waiting.
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "Stop",
+                json!({
+                    "conversationId": "sub-2",
+                    "rootConversationId": "root-1",
+                    "fullyIdle": true
+                }),
+            ),
+        );
+        apply(&mut agent, change);
+        assert_eq!(agent.state, LlmEngineState::Idle);
+        assert!(agent.ext[EXT_KEY].get(ACTIVE_SUBAGENTS_KEY).is_none());
+    }
+
+    #[test]
+    fn ask_question_still_reports_needs_you_distinct_from_waiting() {
+        let adapter = adapter();
+        let agent = session(
+            LlmEngineState::Working,
+            json!({"conversation_id": "root-1", "transcript_path": "/t/root-1.jsonl"}),
+        );
+        let change = adapter.on_hook(
+            &agent,
+            &hook(
+                "PreToolUse",
+                json!({
+                    "conversationId": "root-1",
+                    "rootConversationId": "root-1",
+                    "toolCall": {"id": "call-q", "name": QUESTION_TOOL}
+                }),
+            ),
+        );
+        assert_eq!(change.state, Some(LlmEngineState::Waiting));
+        assert_eq!(change.waiting_on, Some(WaitingOn::operator()));
     }
 }

@@ -4,7 +4,7 @@ mod common;
 
 use common::{Harness, STUB_ID, agent};
 use serde_json::json;
-use tx_core::{EventType, IdleReason, LlmEngineHook, LlmEngineState};
+use tx_core::{EventType, LlmEngineHook, LlmEngineState, WaitingOn};
 
 fn hook(name: &str, payload: serde_json::Value, at: f64) -> LlmEngineHook {
     LlmEngineHook {
@@ -113,59 +113,60 @@ fn hooks_write_engine_data_under_the_engines_key() {
     assert_eq!(state_lines(&h), ["starting → idle"]);
 }
 
-/// The idle reason rides with `Idle`: a new reason is a state change of its own, any other
-/// state clears it, and the record carries it only while it is set.
+/// `waiting_on` rides with `Waiting`: changing what is awaited is a state change of its own, any
+/// other state clears it, and the record carries it only while it is set.
 #[test]
-fn an_idle_reason_lives_only_while_idle() {
+fn waiting_on_lives_only_while_waiting() {
     require_tmux!();
     let h = Harness::new();
     let core = h.open_with_engine();
     let id = core.create_agent(agent("a", &h.repository("a"))).unwrap();
-    let reason = |core: &tx_core::TxCore| core.get_agent(&id).unwrap().idle_reason;
-    let finished = json!({"idle_reason": "finished"});
-    let waiting = json!({"idle_reason": "waiting"});
+    let waiting_on = |core: &tx_core::TxCore| core.get_agent(&id).unwrap().waiting_on;
+    let operator = json!({"waiting_on": {"operator": true}});
+    let shell = json!({"waiting_on": {"shells": 1}});
 
-    core.hook(&id, hook("idle", finished.clone(), 10.0))
-        .unwrap();
-    assert_eq!(reason(&core), Some(IdleReason::Finished));
+    core.hook(&id, hook("idle", json!({}), 10.0)).unwrap();
+    assert_eq!(waiting_on(&core), None);
     core.hook(&id, hook("working", json!({}), 11.0)).unwrap();
-    assert_eq!(reason(&core), None);
-    core.hook(&id, hook("idle", waiting.clone(), 12.0)).unwrap();
-    // The same state and reason again: nothing is written or logged.
-    core.hook(&id, hook("idle", waiting.clone(), 13.0)).unwrap();
-    assert_eq!(reason(&core), Some(IdleReason::Waiting));
-    let record = String::from_utf8(h.record_bytes(&id)).unwrap();
-    assert!(record.contains(r#""idle_reason": "waiting""#), "{record}");
-    // A reason on a state other than `Idle` is dropped.
-    core.hook(&id, hook("working", waiting.clone(), 14.0))
+    assert_eq!(waiting_on(&core), None);
+    core.hook(&id, hook("waiting", operator.clone(), 12.0))
         .unwrap();
-    assert_eq!(reason(&core), None);
-    core.hook(&id, hook("idle", waiting, 15.0)).unwrap();
-    core.hook(&id, hook("idle", finished, 16.0)).unwrap();
-    // No reason given: not known.
-    core.hook(&id, hook("idle", json!({}), 17.0)).unwrap();
-    assert_eq!(reason(&core), None);
+    // The same state and waiting_on again: nothing is written or logged.
+    core.hook(&id, hook("waiting", operator.clone(), 13.0))
+        .unwrap();
+    assert_eq!(waiting_on(&core), Some(WaitingOn::operator()));
+    let record = String::from_utf8(h.record_bytes(&id)).unwrap();
+    assert!(record.contains(r#""operator": true"#), "{record}");
+    // A waiting_on on a state other than `Waiting` is dropped.
+    core.hook(&id, hook("working", operator.clone(), 14.0))
+        .unwrap();
+    assert_eq!(waiting_on(&core), None);
+    core.hook(&id, hook("waiting", operator, 15.0)).unwrap();
+    core.hook(&id, hook("waiting", shell, 16.0)).unwrap();
+    // No waiting_on given: cleared.
+    core.hook(&id, hook("waiting", json!({}), 17.0)).unwrap();
+    assert_eq!(waiting_on(&core), None);
 
     assert_eq!(
         state_lines(&h),
         [
-            "starting → idle (finished)",
-            "idle (finished) → working",
-            "working → idle (waiting)",
-            "idle (waiting) → working",
-            "working → idle (waiting)",
-            "idle (waiting) → idle (finished)",
-            "idle (finished) → idle",
+            "starting → idle",
+            "idle → working",
+            "working → waiting · needs you",
+            "waiting · needs you → working",
+            "working → waiting · needs you",
+            "waiting · needs you → waiting · 1 shell",
+            "waiting · 1 shell → waiting",
         ]
     );
 
-    core.hook(&id, hook("idle", json!({"idle_reason": "waiting"}), 18.0))
+    core.hook(&id, hook("waiting", json!({"waiting_on": {"operator": true}}), 18.0))
         .unwrap();
     let stopped = core.stop_agent(&id).unwrap();
     assert_eq!(stopped.state, LlmEngineState::Ended);
-    assert_eq!(stopped.idle_reason, None);
+    assert_eq!(stopped.waiting_on, None);
     let record = String::from_utf8(h.record_bytes(&id)).unwrap();
-    assert!(!record.contains("idle_reason"), "{record}");
+    assert!(!record.contains("waiting_on"), "{record}");
 }
 
 #[test]

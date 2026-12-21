@@ -43,9 +43,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_core::engine::{AgentSummary, DefinitionsRequest, EngineCheck, Finding};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WorkspaceAction,
-    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WorkspaceAction, engine_data,
+    hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const CURSOR_BIN: &str = "cursor-agent";
@@ -405,9 +405,7 @@ impl LlmEngine for CursorAdapter {
     /// on an approval, and the AskQuestion dialog fires no hook, so nothing says `Waiting`.
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
         let change = match hook.name.as_str() {
-            "workspaceOpen" | "sessionStart" | "stop" => {
-                LlmEngineChange::idle(IdleReason::Finished)
-            }
+            "workspaceOpen" | "sessionStart" | "stop" => LlmEngineChange::idle(),
             "beforeSubmitPrompt" | "preToolUse" | "postToolUse" => {
                 LlmEngineChange::to(LlmEngineState::Working)
             }

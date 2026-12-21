@@ -415,6 +415,7 @@ mod tests {
             tag: String::new(),
             state,
             waiting: false,
+            waiting_on: None,
             age_at: 0.0,
             branch: None,
             chats: 0,

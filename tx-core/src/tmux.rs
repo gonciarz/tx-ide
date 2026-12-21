@@ -5,9 +5,12 @@
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PASTE_BUFFER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::agent::AgentId;
 use crate::plugin::external::PLUGIN_GIVEN_ENV;
@@ -356,6 +359,66 @@ impl Tmux {
             ])?;
         }
         Ok(())
+    }
+
+    /// Pastes `text` verbatim into `pane` through a private named tmux buffer (`load-buffer -` +
+    /// `paste-buffer -d -p -r`). When the pane enables bracketed paste mode (`?2004h`, as TUI
+    /// engines do), tmux wraps the bytes in `\x1b[200~...\x1b[201~` and `-r` preserves `\n`, so
+    /// multi-line and large messages arrive intact without triggering premature submit; plain
+    /// shells receive the raw bytes verbatim.
+    pub fn paste_text(&self, pane: &str, text: &str) -> Result<(), TmuxError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let sequence = PASTE_BUFFER_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let buffer_name = format!("tx-msg-{}-{sequence}", std::process::id());
+        let load_args: [OsString; 4] = [
+            "load-buffer".into(),
+            "-b".into(),
+            buffer_name.clone().into(),
+            "-".into(),
+        ];
+        let mut child = self
+            .command(&load_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| TmuxError::Spawn {
+                binary: self.binary.to_string_lossy().into_owned(),
+                source,
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let output = child.wait_with_output().map_err(|source| TmuxError::Spawn {
+            binary: self.binary.to_string_lossy().into_owned(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Err(TmuxError::Failed {
+                args: load_args
+                    .iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            });
+        }
+        let paste_result = self.run(&[
+            "paste-buffer".into(),
+            "-d".into(),
+            "-p".into(),
+            "-r".into(),
+            "-b".into(),
+            buffer_name.clone().into(),
+            "-t".into(),
+            pane.into(),
+        ]);
+        if paste_result.is_err() {
+            let _ = self.run(&["delete-buffer".into(), "-b".into(), buffer_name.into()]);
+        }
+        paste_result.map(drop)
     }
 
     pub fn send_enter(&self, pane: &str) -> Result<(), TmuxError> {

@@ -401,7 +401,7 @@ impl From<ToolsReport> for EngineTools {
 mod tests {
     use super::*;
     use crate::engine::{EngineCheck, Finding, Key, LaunchPlan, WorkspaceAction};
-    use crate::state::{IdleReason, LlmEngineChange};
+    use crate::state::{LlmEngineChange, WaitingOn};
     use serde_json::json;
 
     const SESSION: &str = r#"{"version":2,"id":"a1","name":"worker","engine":"claude","working_directory":"/w","roles":["dev"],"state":"starting","created_at":1.5,"last_modified_at":2.5,"last_activity_at":null,"tags":["t"],"parent_id":null,"ext":{"claude":{"model":"opus"}}}"#;
@@ -669,12 +669,20 @@ mod tests {
         assert_eq!(written(&hook), text);
         assert_eq!(serde_json::from_str::<LlmEngineHook>(text).unwrap(), hook);
         assert_eq!(
-            written(&LlmEngineChange::idle(IdleReason::Finished)),
-            r#"{"state":"idle","idle_reason":"finished","engine_data":null}"#
+            written(&LlmEngineChange::idle()),
+            r#"{"state":"idle","engine_data":null}"#
+        );
+        assert_eq!(
+            written(&LlmEngineChange::needs_operator()),
+            r#"{"state":"waiting","waiting_on":{"operator":true},"engine_data":null}"#
+        );
+        assert_eq!(
+            written(&LlmEngineChange::waiting(Some(WaitingOn::new(1, 2)))),
+            r#"{"state":"waiting","waiting_on":{"shells":1,"subagents":2},"engine_data":null}"#
         );
         assert_eq!(
             written(&LlmEngineChange::NONE.engine_data(json!({"k": 1}))),
-            r#"{"state":null,"idle_reason":null,"engine_data":{"k":1}}"#
+            r#"{"state":null,"engine_data":{"k":1}}"#
         );
         assert_eq!(
             serde_json::from_str::<LlmEngineChange>("{}").unwrap(),

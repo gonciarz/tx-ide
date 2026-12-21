@@ -52,13 +52,13 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_core::engine::{
-    AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding, ToolsRequest,
+    ACTIVE_SHELLS_KEY, AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding,
+    ToolsRequest,
 };
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile,
-    SkillProvider, WorkspaceAction, engine_data, hook_shell_command, mirror_file,
-    mirror_file_exact, mirror_tree,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, SkillProvider, WaitingOn,
+    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact, mirror_tree,
 };
 
 pub const CLAUDE_BIN: &str = "claude";
@@ -585,37 +585,86 @@ impl LlmEngine for ClaudeAdapter {
 
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
         let field = |key: &str| hook.payload.get(key).and_then(Value::as_str);
-        let change = match hook.name.as_str() {
-            "SessionStart" | "Stop" | "StopFailure" => LlmEngineChange::idle(IdleReason::Finished),
+        let current = engine_data(self, session);
+        let is_subagent_tool =
+            field("agent_id").is_some_and(|identifier| !identifier.is_empty());
+
+        match hook.name.as_str() {
+            "SessionStart" => {
+                let updated = clear_active_shells(current);
+                let base = updated.as_ref().unwrap_or(current);
+                let engine_data = conversation_started(base, &hook.payload).or(updated);
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::idle()
+                }
+            }
+            "Stop" => handle_stop(current, &hook.payload),
+            "StopFailure" => LlmEngineChange {
+                engine_data: clear_active_shells(current),
+                ..LlmEngineChange::idle()
+            },
+            "UserPromptSubmit" => LlmEngineChange::to(LlmEngineState::Working),
+            // Subagents fire PreToolUse/PostToolUse on the parent's hooks with `agent_id` set;
+            // ignore them so a background subagent's tool call does not mark a Waiting parent
+            // Working or pollute foreground shell tracking.
+            "PreToolUse" if is_subagent_tool => LlmEngineChange::NONE,
+            "PostToolUse" if is_subagent_tool => LlmEngineChange::NONE,
             // Tool hooks fire only inside a turn: after a stop on the operator they mean the
             // operator answered.
-            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
-                LlmEngineChange::to(LlmEngineState::Working)
+            "PreToolUse" => {
+                let engine_data = if is_foreground_bash(&hook.payload) {
+                    let identifier = field("tool_use_id")
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("bash");
+                    update_active_shells(current, |shells| {
+                        if !shells.iter().any(|existing| existing == identifier) {
+                            shells.push(identifier.to_owned());
+                        }
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
+            }
+            "PostToolUse" => {
+                let engine_data = if field("tool_name") == Some("Bash") {
+                    let identifier = field("tool_use_id")
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("bash");
+                    update_active_shells(current, |shells| {
+                        shells.retain(|existing| existing != identifier);
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
             }
             // A tool stopped on the operator before it runs: an approval, and even with
             // permissions skipped, `AskUserQuestion` and `ExitPlanMode`.
-            "PermissionRequest" => LlmEngineChange::idle(IdleReason::Waiting),
+            "PermissionRequest" => LlmEngineChange::needs_operator(),
             "Notification"
                 if field("notification_type")
                     .is_some_and(|kind| MID_TURN_NOTIFICATIONS.contains(&kind)) =>
             {
-                LlmEngineChange::idle(IdleReason::Waiting)
+                LlmEngineChange::needs_operator()
             }
             "SessionEnd"
                 if !field("reason")
                     .is_some_and(|reason| CONTINUING_END_REASONS.contains(&reason)) =>
             {
-                LlmEngineChange::to(LlmEngineState::Ended)
+                LlmEngineChange {
+                    engine_data: clear_active_shells(current),
+                    ..LlmEngineChange::to(LlmEngineState::Ended)
+                }
             }
             _ => LlmEngineChange::NONE,
-        };
-        let engine_data = match hook.name.as_str() {
-            "SessionStart" => conversation_started(engine_data(self, session), &hook.payload),
-            _ => None,
-        };
-        LlmEngineChange {
-            engine_data,
-            ..change
         }
     }
 
@@ -838,6 +887,91 @@ pub fn conversation_started(current: &Value, payload: &Value) -> Option<Value> {
     data.insert(CONVERSATION_ID_KEY.into(), conversation_id.into());
     data.insert(TRANSCRIPT_PATH_KEY.into(), transcript_path.into());
     Some(Value::Object(data))
+}
+
+fn is_foreground_bash(payload: &Value) -> bool {
+    if payload.get("tool_name").and_then(Value::as_str) != Some("Bash") {
+        return false;
+    }
+    payload
+        .get("tool_input")
+        .and_then(|input| input.get("run_in_background"))
+        .and_then(Value::as_bool)
+        != Some(true)
+}
+
+fn update_active_shells(current: &Value, mutate: impl FnOnce(&mut Vec<String>)) -> Option<Value> {
+    let previous: Vec<String> = current
+        .get(ACTIVE_SHELLS_KEY)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let mut updated = previous.clone();
+    mutate(&mut updated);
+    if updated == previous && (current.get(ACTIVE_SHELLS_KEY).is_some() == !updated.is_empty()) {
+        return None;
+    }
+    let mut data = current.as_object().cloned().unwrap_or_default();
+    if updated.is_empty() {
+        data.remove(ACTIVE_SHELLS_KEY);
+    } else {
+        data.insert(ACTIVE_SHELLS_KEY.into(), updated.into());
+    }
+    Some(Value::Object(data))
+}
+
+fn clear_active_shells(current: &Value) -> Option<Value> {
+    update_active_shells(current, Vec::clear)
+}
+
+/// Inspects Claude's `Stop` payload (`background_tasks`) to choose `Waiting` vs `Idle(Finished)`.
+fn handle_stop(current: &Value, payload: &Value) -> LlmEngineChange {
+    let mut shells = 0u32;
+    let mut subagents = 0u32;
+    let mut any_running = false;
+    let mut running_shell_ids = Vec::new();
+
+    if let Some(tasks) = payload.get("background_tasks").and_then(Value::as_array) {
+        for task in tasks {
+            if task.get("status").and_then(Value::as_str) != Some("running") {
+                continue;
+            }
+            any_running = true;
+            match task.get("type").and_then(Value::as_str) {
+                Some("shell") => {
+                    shells += 1;
+                    if let Some(identifier) = task
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        running_shell_ids.push(identifier.to_owned());
+                    }
+                }
+                Some("subagent") => subagents += 1,
+                _ => {}
+            }
+        }
+    }
+
+    if any_running {
+        let waiting_on = WaitingOn::new(shells, subagents);
+        let engine_data = update_active_shells(current, |active| {
+            *active = running_shell_ids;
+        });
+        LlmEngineChange {
+            engine_data,
+            ..LlmEngineChange::waiting((!waiting_on.is_empty()).then_some(waiting_on))
+        }
+    } else {
+        LlmEngineChange {
+            engine_data: clear_active_shells(current),
+            ..LlmEngineChange::idle()
+        }
+    }
 }
 
 /// The `--tools` list: the agent definition's tools ([`BASE_TOOLS`] without one), plus `Skill`
@@ -1112,7 +1246,7 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state,
-            idle_reason: None,
+            waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,
@@ -1151,11 +1285,11 @@ mod tests {
     }
 
     fn finished() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Finished)
+        LlmEngineChange::idle()
     }
 
     fn waiting() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Waiting)
+        LlmEngineChange::needs_operator()
     }
 
     #[test]
@@ -1271,6 +1405,69 @@ mod tests {
                 LlmEngineChange::NONE,
             ),
         ]);
+    }
+
+    #[test]
+    fn background_tasks_and_foreground_shells_update_waiting_state() {
+        use LlmEngineState::*;
+        use serde_json::json;
+
+        // Foreground Bash adds and removes active_shells.
+        let started_bash = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "tu-1", "tool_input": {"command": "sleep 5"}}),
+            ),
+        );
+        assert_eq!(started_bash.state, Some(Working));
+        let data = started_bash.engine_data.unwrap();
+        assert_eq!(data[ACTIVE_SHELLS_KEY], json!(["tu-1"]));
+
+        let finished_bash = adapter().on_hook(
+            &session(Working, data),
+            &hook("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "tu-1"})),
+        );
+        assert_eq!(finished_bash.state, Some(Working));
+        assert!(finished_bash.engine_data.unwrap().get(ACTIVE_SHELLS_KEY).is_none());
+
+        // Stop with running background shell + subagent transitions to Waiting with counts.
+        let stop_waiting = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "Stop",
+                json!({
+                    "background_tasks": [
+                        {"id": "bg-shell-1", "type": "shell", "status": "running"},
+                        {"id": "bg-agent-1", "type": "subagent", "status": "running"},
+                        {"id": "bg-done", "type": "shell", "status": "completed"}
+                    ]
+                }),
+            ),
+        );
+        assert_eq!(stop_waiting.state, Some(Waiting));
+        assert_eq!(stop_waiting.waiting_on, Some(WaitingOn::new(1, 1)));
+        let waiting_data = stop_waiting.engine_data.unwrap();
+        assert_eq!(waiting_data[ACTIVE_SHELLS_KEY], json!(["bg-shell-1"]));
+
+        // Subagent's own PreToolUse/PostToolUse carries `agent_id` and is ignored.
+        let subagent_tool = adapter().on_hook(
+            &session(Waiting, waiting_data.clone()),
+            &hook(
+                "PreToolUse",
+                json!({"agent_id": "bg-agent-1", "tool_name": "Bash", "tool_use_id": "sub-1"}),
+            ),
+        );
+        assert_eq!(subagent_tool, LlmEngineChange::NONE);
+
+        // Final Stop with empty background_tasks clears active_shells and marks Idle(Finished).
+        let stop_done = adapter().on_hook(
+            &session(Working, waiting_data),
+            &hook("Stop", json!({"background_tasks": []})),
+        );
+        assert_eq!(stop_done.state, Some(Idle));
+        assert_eq!(stop_done.waiting_on, None);
+        assert!(stop_done.engine_data.unwrap().get(ACTIVE_SHELLS_KEY).is_none());
     }
 
     #[test]

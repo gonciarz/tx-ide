@@ -797,15 +797,21 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
                             "id": agent.id,
                             "name": agent.name,
                             "state": agent.state,
-                            "idle_reason": agent.idle_reason,
+                            "waiting_on": agent.waiting_on,
                             "working_directory": agent.working_directory,
                             "tags": tags,
                         }));
                     } else {
+                        let state_text = match (
+                            agent.state.as_str(),
+                            agent.waiting_on.and_then(tx_core::WaitingOn::summary),
+                        ) {
+                            ("waiting", Some(summary)) => format!("waiting · {summary}"),
+                            _ => agent.state.clone(),
+                        };
                         let _ = writeln!(
                             io.stdout,
-                            "{qualified}\t{}\t{}\t{}",
-                            agent.state,
+                            "{qualified}\t{state_text}\t{}\t{}",
                             tags.join(","),
                             agent.working_directory
                         );
@@ -1032,36 +1038,53 @@ enum SendOrigin<'a> {
 
 struct SendArguments<'a> {
     origin: SendOrigin<'a>,
+    no_wait: bool,
     target: &'a str,
     rest: &'a [String],
 }
 
 fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static str> {
-    const USAGE: &str =
-        "usage: tx remote send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>";
-    let (origin, remaining) = match argv.first().map(String::as_str) {
-        Some("--via") => {
-            let Some(name) = argv
-                .get(1)
-                .map(String::as_str)
-                .filter(|name| !name.is_empty())
-            else {
-                return Err(USAGE);
-            };
-            (SendOrigin::Via(name), &argv[2..])
+    const USAGE: &str = "usage: tx remote send [--via <name> | --from-agent <name>] [--no-wait] <host>:<agent> [--] <text...>";
+    let mut origin = SendOrigin::User;
+    let mut no_wait = false;
+    let mut remaining = argv;
+    loop {
+        match remaining.first().map(String::as_str) {
+            Some("--via") => {
+                if !matches!(origin, SendOrigin::User) {
+                    return Err(USAGE);
+                }
+                let Some(name) = remaining
+                    .get(1)
+                    .map(String::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return Err(USAGE);
+                };
+                origin = SendOrigin::Via(name);
+                remaining = &remaining[2..];
+            }
+            Some("--from-agent") => {
+                if !matches!(origin, SendOrigin::User) {
+                    return Err(USAGE);
+                }
+                let Some(name) = remaining
+                    .get(1)
+                    .map(String::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return Err(USAGE);
+                };
+                origin = SendOrigin::FromAgent(name);
+                remaining = &remaining[2..];
+            }
+            Some("--no-wait") => {
+                no_wait = true;
+                remaining = &remaining[1..];
+            }
+            _ => break,
         }
-        Some("--from-agent") => {
-            let Some(name) = argv
-                .get(1)
-                .map(String::as_str)
-                .filter(|name| !name.is_empty())
-            else {
-                return Err(USAGE);
-            };
-            (SendOrigin::FromAgent(name), &argv[2..])
-        }
-        _ => (SendOrigin::User, argv),
-    };
+    }
     let Some((target, rest)) = remaining.split_first() else {
         return Err(USAGE);
     };
@@ -1075,6 +1098,7 @@ fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static s
     }
     Ok(SendArguments {
         origin,
+        no_wait,
         target: target.as_str(),
         rest,
     })
@@ -1083,9 +1107,10 @@ fn parse_send_arguments(argv: &[String]) -> Result<SendArguments<'_>, &'static s
 fn build_forwarded_send_arguments<'a>(
     agent: &'a str,
     origin: &SendOrigin<'a>,
+    no_wait: bool,
     rest: &'a [String],
 ) -> Vec<&'a str> {
-    let flag_words = usize::from(!matches!(origin, SendOrigin::User)) * 2;
+    let flag_words = usize::from(!matches!(origin, SendOrigin::User)) * 2 + usize::from(no_wait);
     let mut forwarded = Vec::with_capacity(2 + flag_words + rest.len());
     forwarded.push("send");
     match origin {
@@ -1098,6 +1123,9 @@ fn build_forwarded_send_arguments<'a>(
             forwarded.push("--from-agent");
             forwarded.push(name);
         }
+    }
+    if no_wait {
+        forwarded.push("--no-wait");
     }
     forwarded.push(agent);
     for argument in rest {
@@ -1116,7 +1144,8 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     };
     let (host_name, agent) = parse_target(parsed.target).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let forwarded = build_forwarded_send_arguments(agent, &parsed.origin, parsed.rest);
+    let forwarded =
+        build_forwarded_send_arguments(agent, &parsed.origin, parsed.no_wait, parsed.rest);
     let output = ssh::run_tx(host_name, &host, &forwarded)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
@@ -1180,9 +1209,10 @@ mod tests {
         let plain = strings(&["studio:agent", "--", "hello world"]);
         let parsed = parse_send_arguments(&plain).unwrap();
         assert_eq!(parsed.origin, SendOrigin::User);
+        assert!(!parsed.no_wait);
         assert_eq!(parsed.target, "studio:agent");
         assert_eq!(
-            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.no_wait, parsed.rest),
             vec!["send", "agent", "--", "hello world"]
         );
 
@@ -1191,17 +1221,33 @@ mod tests {
         assert_eq!(parsed.origin, SendOrigin::Via("studio--plan"));
         assert_eq!(parsed.target, "studio:agent");
         assert_eq!(
-            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.no_wait, parsed.rest),
             vec!["send", "--via", "studio--plan", "agent", "--", "question"]
         );
 
-        let from_agent = strings(&["--from-agent", "local-a", "studio:agent", "--", "peer hi"]);
+        let from_agent = strings(&[
+            "--from-agent",
+            "local-a",
+            "--no-wait",
+            "studio:agent",
+            "--",
+            "peer hi",
+        ]);
         let parsed = parse_send_arguments(&from_agent).unwrap();
         assert_eq!(parsed.origin, SendOrigin::FromAgent("local-a"));
+        assert!(parsed.no_wait);
         assert_eq!(parsed.target, "studio:agent");
         assert_eq!(
-            build_forwarded_send_arguments("agent", &parsed.origin, parsed.rest),
-            vec!["send", "--from-agent", "local-a", "agent", "--", "peer hi"]
+            build_forwarded_send_arguments("agent", &parsed.origin, parsed.no_wait, parsed.rest),
+            vec![
+                "send",
+                "--from-agent",
+                "local-a",
+                "--no-wait",
+                "agent",
+                "--",
+                "peer hi"
+            ]
         );
     }
 

@@ -54,7 +54,7 @@ const KEYS: [(&str, &str); 14] = [
     ("", ""),
     (
         "legend",
-        "● working  ○ idle  × ended  ▖ starting  ▲ needs you  ◇ you",
+        "● working  ◷ waiting  ○ idle  × ended  ▖ starting  ▲ needs you  ◇ you",
     ),
 ];
 /// Seconds of one breath of a working node's border.
@@ -173,6 +173,7 @@ fn glyph(state: NodeState) -> &'static str {
         NodeState::Operator => glyphs.operator,
         NodeState::Starting => glyphs.starting,
         NodeState::Working => glyphs.working,
+        NodeState::Waiting => glyphs.waiting,
         NodeState::Idle => glyphs.idle,
         NodeState::Ended => glyphs.ended,
         NodeState::NeedsYou => glyphs.needs_you,
@@ -192,6 +193,7 @@ fn state_role(state: NodeState) -> Role {
     match state {
         NodeState::Operator => Role::Text,
         NodeState::Working => Role::Working,
+        NodeState::Waiting => Role::Info,
         NodeState::NeedsYou => Role::Signal,
         NodeState::Starting | NodeState::Idle | NodeState::Ended => Role::Muted,
     }
@@ -340,6 +342,11 @@ fn header_line(app: &App) -> Paragraph<'static> {
         Span::styled(glyphs.working, role(Role::Working)),
         Span::styled(format!(" {} working · ", count(NodeState::Working)), dim()),
     ];
+    let waiting_tasks = count(NodeState::Waiting);
+    if waiting_tasks > 0 {
+        spans.push(Span::styled(glyphs.waiting, role(Role::Info)));
+        spans.push(Span::styled(format!(" {waiting_tasks} waiting · "), dim()));
+    }
     let waiting = count(NodeState::NeedsYou);
     if waiting > 0 {
         spans.push(Span::styled(glyphs.needs_you, bold(Role::Signal)));
@@ -1101,6 +1108,7 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
     } else {
         match state {
             NodeState::Working => style_of_color(breathing(app.clock)).add_modifier(Modifier::BOLD),
+            NodeState::Waiting => bold(Role::Info),
             NodeState::NeedsYou => bold(Role::Signal),
             NodeState::Operator => bold(Role::Text),
             NodeState::Starting | NodeState::Idle | NodeState::Ended => {
@@ -1149,8 +1157,15 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
         return;
     }
     let since = node.last_activity.unwrap_or(node.created_at);
+    let state_word = if matches!(state, NodeState::Waiting | NodeState::NeedsYou) {
+        node.waiting_on
+            .and_then(tx_core::WaitingOn::summary)
+            .unwrap_or_else(|| state.word().to_owned())
+    } else {
+        state.word().to_owned()
+    };
     let status = Line::from(vec![
-        Span::styled(state.word(), role(state_role(state))),
+        Span::styled(state_word, role(state_role(state))),
         Span::styled(format!(" · {}", age(app.graph.now - since)), dim()),
     ]);
     Paragraph::new(status).render(status_area, buffer);

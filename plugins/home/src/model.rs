@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-use tx_core::LlmEngineState;
+use tx_core::{LlmEngineState, WaitingOn};
 
 /// A repository's main checkout: its directory name and path.
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,8 @@ pub struct AgentRow {
     pub state: LlmEngineState,
     /// Idle on the operator: an approval, a question, a plan to accept.
     pub waiting: bool,
+    /// Background shells/subagents awaited while `state == Waiting`.
+    pub waiting_on: Option<WaitingOn>,
     /// Last activity, else creation, epoch seconds.
     pub age_at: f64,
     pub branch: Option<String>,
@@ -1018,6 +1020,7 @@ pub(crate) mod tests {
             tag: "agent".into(),
             state,
             waiting: false,
+            waiting_on: None,
             age_at,
             branch: None,
             chats: 1,

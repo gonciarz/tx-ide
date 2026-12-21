@@ -581,7 +581,7 @@ while IFS= read -r line; do
   case "$line" in
     '{"method":"configure"'*) echo '{"ok":{"configured":true}}' ;;
     '{"method":"start"'*|'{"method":"resume"'*|'{"method":"fork"'*) echo '{"ok":{"program":"sleep","args":["600"]}}' ;;
-    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle","idle_reason":"finished"}}' ;;
+    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle"}}' ;;
     *) echo '{"ok":null}' ;;
   esac
 done"#;

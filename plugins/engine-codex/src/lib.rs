@@ -43,13 +43,14 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tx_core::engine::{
-    AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding, ToolsRequest,
+    ACTIVE_SHELLS_KEY, AgentSummary, DefinitionsRequest, EngineCheck, EngineTools, Finding,
+    ToolsRequest,
 };
 use tx_core::harness::{AUTHORIZATION_HEADER, McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile,
-    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, WaitingOn, WorkspaceAction,
+    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const CODEX_BIN: &str = "codex";
@@ -175,6 +176,8 @@ pub const TRANSCRIPT_PATH_KEY: &str = "transcript_path";
 pub const MODEL_KEY: &str = "model";
 pub const EFFORT_KEY: &str = "effort";
 pub const COMMAND_KEY: &str = "command";
+/// Subagent thread ids currently running under this Codex session (`SubagentStart` / `SubagentStop`).
+pub const ACTIVE_SUBAGENTS_KEY: &str = "active_subagents";
 
 /// A reasoning-effort tier, as `model_reasoning_effort` accepts them. The CLI passes the string
 /// through; the API refuses anything else (codex-cli 0.164.0: "Supported values are: 'none',
@@ -259,7 +262,7 @@ pub struct CodexOptions {
 }
 /// The hooks wired per launch, one `-c hooks.<Event>=…` each; each runs
 /// `<hook_command> <Event>`. Codex skips them without `--dangerously-bypass-hook-trust`.
-pub const HOOK_EVENTS: [&str; 8] = [
+pub const HOOK_EVENTS: [&str; 10] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -268,6 +271,8 @@ pub const HOOK_EVENTS: [&str; 8] = [
     "Stop",
     "Interrupt",
     "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
 ];
 
 /// The tool through which the model asks the operator a question and waits for the answer.
@@ -545,31 +550,119 @@ impl LlmEngine for CodexAdapter {
             .to_vec()
     }
 
-    /// A turn stops on the operator (`Idle`, waiting) at an approval (`PermissionRequest`,
-    /// which tx's bypass flag keeps from firing) or at the model's question (`PreToolUse` of
-    /// [`QUESTION_TOOL`]); the next `PostToolUse` means they answered. Unverified: no Codex was
-    /// at hand, so both come from reading Codex 0.169's source, not from a captured payload.
-    /// `SessionEnd` changes nothing: Codex also fires it after 30 min idle while the process
-    /// lives, and its payload cannot tell the two apart; core ends the session when the process
-    /// is gone.
+    /// Hook-driven state machine for `codex-cli` (verified on 0.179.0):
+    /// - `PermissionRequest` / `PreToolUse(request_user_input)` → `Waiting` (`operator: true`).
+    /// - `SubagentStart` / `SubagentStop` track running subagents in `ext.codex.active_subagents`,
+    ///   so parent `Stop` while subagents run enters `Waiting { subagents: N }`, and the last
+    ///   `SubagentStop` while `Waiting` settles cleanly back to `Idle`.
+    /// - Subagent `PreToolUse`/`PostToolUse` carry `agent_id` and are ignored so subagent tool
+    ///   calls never flip a waiting parent back to `Working`.
+    /// - Foreground `Bash` tool calls (`tool_use_id` present) are tracked in `active_shells` for
+    ///   peer `tx send` shell-wait and cleared on `PostToolUse`, `Stop`, `Interrupt`, or
+    ///   `SessionStart` (Codex fires no hook when a yielded background terminal exits).
+    /// - `SessionEnd` changes nothing: Codex also fires it after 30 min idle while the process
+    ///   lives; core ends the session when the process is gone.
     fn on_hook(&self, session: &Agent, hook: &LlmEngineHook) -> LlmEngineChange {
-        let asks = hook.payload.get("tool_name").and_then(Value::as_str) == Some(QUESTION_TOOL);
-        let change = match hook.name.as_str() {
-            "SessionStart" | "Stop" | "Interrupt" => LlmEngineChange::idle(IdleReason::Finished),
-            "PermissionRequest" => LlmEngineChange::idle(IdleReason::Waiting),
-            "PreToolUse" if asks => LlmEngineChange::idle(IdleReason::Waiting),
-            "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
-                LlmEngineChange::to(LlmEngineState::Working)
+        let field = |key: &str| hook.payload.get(key).and_then(Value::as_str);
+        let current = engine_data(self, session);
+        let agent_id = field("agent_id").filter(|value| !value.is_empty());
+
+        match hook.name.as_str() {
+            "SessionStart" => {
+                let cleared = clear_tracking(current, true);
+                let base = cleared.as_ref().unwrap_or(current);
+                let engine_data = conversation_started(base, &hook.payload).or(cleared);
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::idle()
+                }
             }
+            "SubagentStart" => {
+                let Some(subagent_id) = agent_id else {
+                    return LlmEngineChange::NONE;
+                };
+                update_subagents(session, current, |subagents| {
+                    if !subagents.iter().any(|existing| existing == subagent_id) {
+                        subagents.push(subagent_id.to_owned());
+                    }
+                })
+            }
+            "SubagentStop" => {
+                let Some(subagent_id) = agent_id else {
+                    return LlmEngineChange::NONE;
+                };
+                update_subagents(session, current, |subagents| {
+                    subagents.retain(|existing| existing != subagent_id);
+                })
+            }
+            "PreToolUse" | "PostToolUse" if agent_id.is_some() => LlmEngineChange::NONE,
+            "PermissionRequest" => {
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                LlmEngineChange::waiting(Some(WaitingOn {
+                    operator: true,
+                    shells: 0,
+                    subagents,
+                }))
+            }
+            "PreToolUse" if field("tool_name") == Some(QUESTION_TOOL) => {
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                LlmEngineChange::waiting(Some(WaitingOn {
+                    operator: true,
+                    shells: 0,
+                    subagents,
+                }))
+            }
+            "PreToolUse" => {
+                let engine_data = if field("tool_name") == Some("Bash")
+                    && let Some(identifier) = field("tool_use_id").filter(|value| !value.is_empty())
+                {
+                    update_list(current, ACTIVE_SHELLS_KEY, |shells| {
+                        if !shells.iter().any(|existing| existing == identifier) {
+                            shells.push(identifier.to_owned());
+                        }
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
+            }
+            "PostToolUse" => {
+                let engine_data = if field("tool_name") == Some("Bash")
+                    && let Some(identifier) = field("tool_use_id").filter(|value| !value.is_empty())
+                {
+                    update_list(current, ACTIVE_SHELLS_KEY, |shells| {
+                        shells.retain(|existing| existing != identifier);
+                    })
+                } else {
+                    None
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..LlmEngineChange::to(LlmEngineState::Working)
+                }
+            }
+            "UserPromptSubmit" => LlmEngineChange::to(LlmEngineState::Working),
+            "Stop" => {
+                let engine_data = clear_tracking(current, false);
+                let subagents = string_list(current, ACTIVE_SUBAGENTS_KEY).len() as u32;
+                let base_change = if subagents > 0 {
+                    LlmEngineChange::waiting(Some(WaitingOn::new(0, subagents)))
+                } else {
+                    LlmEngineChange::idle()
+                };
+                LlmEngineChange {
+                    engine_data,
+                    ..base_change
+                }
+            }
+            "Interrupt" => LlmEngineChange {
+                engine_data: clear_tracking(current, false),
+                ..LlmEngineChange::idle()
+            },
             _ => LlmEngineChange::NONE,
-        };
-        let engine_data = match hook.name.as_str() {
-            "SessionStart" => conversation_started(engine_data(self, session), &hook.payload),
-            _ => None,
-        };
-        LlmEngineChange {
-            engine_data,
-            ..change
         }
     }
 
@@ -706,10 +799,13 @@ pub fn conversation_started(current: &Value, payload: &Value) -> Option<Value> {
 }
 
 /// `data` with the fork's own conversation replacing the source's: keeps launch options,
-/// drops the source's `conversation_id` and `transcript_path`, and records the new ones.
+/// drops the source's `conversation_id`, `transcript_path`, and live shell/subagent tracking, and
+/// records the new ones.
 fn with_forked_conversation(data: &Value, forked: &app_server::ForkedThread) -> Value {
     let mut map = data.as_object().cloned().unwrap_or_default();
     map.insert(CONVERSATION_ID_KEY.into(), forked.id.clone().into());
+    map.remove(ACTIVE_SHELLS_KEY);
+    map.remove(ACTIVE_SUBAGENTS_KEY);
     match &forked.transcript_path {
         Some(path) => {
             map.insert(TRANSCRIPT_PATH_KEY.into(), path.clone().into());
@@ -719,6 +815,77 @@ fn with_forked_conversation(data: &Value, forked: &app_server::ForkedThread) -> 
         }
     }
     Value::Object(map)
+}
+
+fn string_list(current: &Value, key: &str) -> Vec<String> {
+    current
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn update_list(
+    current: &Value,
+    key: &str,
+    mutate: impl FnOnce(&mut Vec<String>),
+) -> Option<Value> {
+    let previous = string_list(current, key);
+    let mut updated = previous.clone();
+    mutate(&mut updated);
+    if updated == previous && (current.get(key).is_some() == !updated.is_empty()) {
+        return None;
+    }
+    let mut data = current.as_object().cloned().unwrap_or_default();
+    if updated.is_empty() {
+        data.remove(key);
+    } else {
+        data.insert(key.into(), updated.into());
+    }
+    Some(Value::Object(data))
+}
+
+fn clear_tracking(current: &Value, include_subagents: bool) -> Option<Value> {
+    let has_shells = current.get(ACTIVE_SHELLS_KEY).is_some();
+    let has_subagents = include_subagents && current.get(ACTIVE_SUBAGENTS_KEY).is_some();
+    if !has_shells && !has_subagents {
+        return None;
+    }
+    let mut data = current.as_object().cloned().unwrap_or_default();
+    data.remove(ACTIVE_SHELLS_KEY);
+    if include_subagents {
+        data.remove(ACTIVE_SUBAGENTS_KEY);
+    }
+    Some(Value::Object(data))
+}
+
+fn update_subagents(
+    session: &Agent,
+    current: &Value,
+    mutate: impl FnOnce(&mut Vec<String>),
+) -> LlmEngineChange {
+    let Some(updated_data) = update_list(current, ACTIVE_SUBAGENTS_KEY, mutate) else {
+        return LlmEngineChange::NONE;
+    };
+    if session.state == LlmEngineState::Waiting {
+        let subagents = string_list(&updated_data, ACTIVE_SUBAGENTS_KEY).len() as u32;
+        let waiting_on = WaitingOn {
+            operator: session.needs_operator(),
+            shells: 0,
+            subagents,
+        };
+        if waiting_on.is_empty() {
+            LlmEngineChange::idle().engine_data(updated_data)
+        } else {
+            LlmEngineChange::waiting(Some(waiting_on)).engine_data(updated_data)
+        }
+    } else {
+        LlmEngineChange::NONE.engine_data(updated_data)
+    }
 }
 
 /// `hooks.<event>=[{matcher="",hooks=[{type="command",command="…"}]}]`, TOML inline. The
@@ -992,7 +1159,7 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state,
-            idle_reason: None,
+            waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,
@@ -1031,11 +1198,11 @@ mod tests {
     }
 
     fn finished() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Finished)
+        LlmEngineChange::idle()
     }
 
     fn waiting() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Waiting)
+        LlmEngineChange::needs_operator()
     }
 
     #[test]
@@ -1099,6 +1266,84 @@ mod tests {
                 LlmEngineChange::NONE,
             ),
         ]);
+    }
+
+    #[test]
+    fn subagents_and_foreground_shells_track_waiting_state() {
+        use LlmEngineState::*;
+        use serde_json::json;
+
+        // Foreground Bash adds and removes active_shells.
+        let started_bash = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "exec-1", "tool_input": {"command": "sleep 3"}}),
+            ),
+        );
+        assert_eq!(started_bash.state, Some(Working));
+        let data = started_bash.engine_data.unwrap();
+        assert_eq!(data[ACTIVE_SHELLS_KEY], json!(["exec-1"]));
+
+        let finished_bash = adapter().on_hook(
+            &session(Working, data),
+            &hook(
+                "PostToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": "exec-1"}),
+            ),
+        );
+        assert_eq!(finished_bash.state, Some(Working));
+        assert!(
+            finished_bash
+                .engine_data
+                .unwrap()
+                .get(ACTIVE_SHELLS_KEY)
+                .is_none()
+        );
+
+        // SubagentStart records the subagent; parent Stop enters Waiting { subagents: 1 }.
+        let sub_start = adapter().on_hook(
+            &session(Working, json!({})),
+            &hook(
+                "SubagentStart",
+                json!({"agent_id": "sub-1", "agent_type": "default"}),
+            ),
+        );
+        assert_eq!(sub_start.state, None);
+        let data = sub_start.engine_data.unwrap();
+        assert_eq!(data[ACTIVE_SUBAGENTS_KEY], json!(["sub-1"]));
+
+        let parent_stop = adapter().on_hook(&session(Working, data.clone()), &hook("Stop", json!({})));
+        assert_eq!(parent_stop.state, Some(Waiting));
+        assert_eq!(parent_stop.waiting_on, Some(WaitingOn::new(0, 1)));
+
+        // Subagent's own PreToolUse/PostToolUse carries `agent_id` and is ignored.
+        let sub_tool = adapter().on_hook(
+            &session(Waiting, data.clone()),
+            &hook(
+                "PreToolUse",
+                json!({"agent_id": "sub-1", "tool_name": "Bash", "tool_use_id": "exec-sub"}),
+            ),
+        );
+        assert_eq!(sub_tool, LlmEngineChange::NONE);
+
+        // SubagentStop while parent is Waiting empties active_subagents and settles to Idle.
+        let sub_stop = adapter().on_hook(
+            &session(Waiting, data),
+            &hook(
+                "SubagentStop",
+                json!({"agent_id": "sub-1", "agent_type": "default"}),
+            ),
+        );
+        assert_eq!(sub_stop.state, Some(Idle));
+        assert_eq!(sub_stop.waiting_on, None);
+        assert!(
+            sub_stop
+                .engine_data
+                .unwrap()
+                .get(ACTIVE_SUBAGENTS_KEY)
+                .is_none()
+        );
     }
 
     #[test]

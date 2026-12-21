@@ -636,3 +636,75 @@ fn location_of_a_terminal_record_is_not_running_even_if_tmux_has_its_id() {
     ));
     assert_eq!(core.get_agent(&id).unwrap().state, LlmEngineState::Ended);
 }
+
+#[test]
+fn peer_send_waits_for_running_shell_and_preserves_multiline_payload() {
+    require_tmux!();
+    let h = Harness::new();
+    let core = h.open_with_engine();
+    let repo = h.repository("a");
+    let sender = core.create_agent(agent("sender", &repo)).unwrap();
+    let recipient = core.create_agent(agent("recipient", &repo)).unwrap();
+    let cwd = core.get_agent(&recipient).unwrap().working_directory;
+    assert!(wait_for(Duration::from_secs(5), || cwd
+        .join("env.txt")
+        .exists()));
+
+    // Put recipient into Waiting on a running shell.
+    core.hook(
+        &recipient,
+        tx_core::LlmEngineHook {
+            name: "waiting".into(),
+            payload: serde_json::json!({"waiting_on": {"shells": 1, "subagents": 0}}),
+            at: 10.0,
+        },
+    )
+    .unwrap();
+    assert!(core.get_agent(&recipient).unwrap().has_running_shell());
+
+    // Operator sends and --no-wait peer sends deliver immediately without blocking.
+    let operator_start = std::time::Instant::now();
+    core.send_message(&recipient, "urgent-user", SendOptions::default())
+        .unwrap();
+    core.send_message(
+        &recipient,
+        "urgent-peer",
+        SendOptions::from_agent(sender.clone()).shell_wait(None),
+    )
+    .unwrap();
+    assert!(operator_start.elapsed() < Duration::from_secs(2));
+
+    // A default peer send blocks while the shell is running, then delivers once the shell finishes.
+    let hook_core = h.open_with_engine();
+    let release_recipient = recipient.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        hook_core
+            .hook(
+                &release_recipient,
+                tx_core::LlmEngineHook {
+                    name: "idle".into(),
+                    payload: serde_json::json!({}),
+                    at: 11.0,
+                },
+            )
+            .unwrap();
+    });
+
+    let peer_start = std::time::Instant::now();
+    core.send_message(
+        &recipient,
+        "line one\nline two",
+        SendOptions::from_agent(sender).shell_wait(Some(Duration::from_secs(5))),
+    )
+    .unwrap();
+    let elapsed = peer_start.elapsed();
+    releaser.join().unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(400),
+        "peer send should wait for running shell, elapsed={elapsed:?}"
+    );
+    assert!(wait_for(Duration::from_secs(5), || typed(&cwd)
+        .contains("line one\nline two")));
+    assert!(typed(&cwd).contains("<from-agent session=\"sender\">line one\nline two</from-agent>"));
+}

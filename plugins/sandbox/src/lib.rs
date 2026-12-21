@@ -58,6 +58,7 @@ subcommands:
     --engine-homes isolated|host   isolate engine config dirs via config.yaml env (default: isolated)
     --clone REPO                   locally clone REPO into <data>/repos/ with origin removed (repeatable)
   attach <name>                    attach terminal to <name>'s IDE (`TX_APPNAME=<name> tx ui attach`)
+  exec <name> [--] <tx-args...>    run sandbox's tx binary with inherited TX_*/TMUX scrubbed
   clone <name> <repo>              locally clone <repo> into <name>'s repos/ with origin removed
   refresh <name>                   re-sync overlaid binaries/plugins and re-run tx update
   ls [--json]                      list sandboxes and their live status
@@ -143,6 +144,7 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
         }
         "create" => command_create(rest),
         "attach" => command_attach(rest),
+        "exec" => command_exec(rest),
         "clone" => command_clone(rest),
         "refresh" => command_refresh(rest),
         "ls" => command_ls(rest),
@@ -679,6 +681,31 @@ fn write_sandbox_config_yaml(
         );
     }
 
+    if directories.data.join("shipped/assistant").is_dir() {
+        let mut plugins = document
+            .get(serde_norway::Value::String("plugins".to_owned()))
+            .and_then(serde_norway::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        let mut assistant = plugins
+            .get(serde_norway::Value::String("assistant".to_owned()))
+            .and_then(serde_norway::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        assistant.insert(
+            serde_norway::Value::String("enabled".to_owned()),
+            serde_norway::Value::Bool(false),
+        );
+        plugins.insert(
+            serde_norway::Value::String("assistant".to_owned()),
+            serde_norway::Value::Mapping(assistant),
+        );
+        document.insert(
+            serde_norway::Value::String("plugins".to_owned()),
+            serde_norway::Value::Mapping(plugins),
+        );
+    }
+
     if options.fake_engine {
         let mut agent = document
             .get(serde_norway::Value::String("agent".to_owned()))
@@ -1082,6 +1109,28 @@ fn command_attach(arguments: &[String]) -> Result<u8, Error> {
         .exec();
     Err(Error::failed(format!(
         "cannot exec {} ui attach: {error}",
+        metadata.tx_bin.display()
+    )))
+}
+
+fn command_exec(arguments: &[String]) -> Result<u8, Error> {
+    let Some((name, rest)) = arguments.split_first() else {
+        return Err(Error::usage("exec needs a sandbox name and tx arguments"));
+    };
+    let rest = if rest.first().map(String::as_str) == Some("--") {
+        &rest[1..]
+    } else {
+        rest
+    };
+    if rest.is_empty() {
+        return Err(Error::usage("exec needs a tx verb and arguments"));
+    }
+    let (_, metadata) = load_sandbox(name)?;
+    let error = build_sandbox_command(&metadata.tx_bin, &metadata.name)
+        .args(rest)
+        .exec();
+    Err(Error::failed(format!(
+        "cannot exec {}: {error}",
         metadata.tx_bin.display()
     )))
 }

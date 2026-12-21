@@ -451,3 +451,44 @@ fn refuses_to_touch_live_tx_ide() {
         );
     }
 }
+
+#[test]
+fn assistant_is_disabled_by_default_and_exec_scrubs_inherited_env() {
+    let cli = Cli::with_plugins(&["sandbox"]);
+    // Install a stub `assistant` plugin in the live plugin root so the sandbox sees it.
+    tx_tests::write_plugin(
+        &cli.plugin_dirs[0],
+        "assistant",
+        "api: 1\nid: assistant\ndescription: Stub assistant.\n",
+        &[],
+    );
+
+    run_sandbox(&cli, &["create", "noassist", "--installed"], &[]);
+    let config =
+        tx_core::host::user_config::load(&cli.dir.path().join("xdg/config/noassist/config.yaml"))
+            .unwrap();
+    let entries = tx_core::host::user_config::entries(&config.plugins);
+    assert!(
+        !entries["assistant"].enabled,
+        "assistant should be disabled by default in sandboxes"
+    );
+
+    // `tx sandbox exec` scrubs inherited live TX_* variables even without TX_ORIGIN_APPNAME
+    // (protecting un-rebased worktree binaries).
+    let live_without_origin = [
+        ("TX_APPNAME", "tx-ide"),
+        ("TX_SESSION_ID", "00000000-0000-4000-8000-000000000099"),
+        ("TMUX", "/tmp/fake-live.sock,123,0"),
+    ];
+    let config_path = run_sandbox(
+        &cli,
+        &["exec", "noassist", "--", "config", "--path"],
+        &live_without_origin,
+    );
+    assert_eq!(
+        PathBuf::from(config_path.trim()),
+        cli.dir.path().join("xdg/config/noassist/config.yaml")
+    );
+
+    run_sandbox(&cli, &["rm", "noassist"], &[]);
+}

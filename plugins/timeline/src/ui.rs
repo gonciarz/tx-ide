@@ -10,7 +10,7 @@ use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
-use tx_client::theme::{Role, Theme, active};
+use tx_client::theme::{ColorDepth, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 
 use super::app::{App, Geometry, RowItem};
@@ -181,31 +181,31 @@ fn draw_legend(app: &App, buffer: &mut Buffer, y: u16) {
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let items = if ascii {
         [
-            ("-", Role::Working, "work"),
-            ("-", Role::Info, "shell"),
-            ("-", Role::Accent, "subagent"),
-            ("-", Role::Signal, "needs you"),
-            (".", Role::Muted, "idle"),
+            ("-", theme.style(Role::Working), "work"),
+            ("-", theme.style(Role::Info), "shell"),
+            ("-", theme.style(Role::Accent), "subagent"),
+            ("-", operator_bar_style(theme, Modifier::empty()), "needs you"),
+            (".", theme.style(Role::Muted), "idle"),
         ]
     } else {
         [
-            ("⠉", Role::Working, "work"),
-            ("⠒", Role::Info, "shell"),
-            ("⠤", Role::Accent, "subagent"),
-            ("━", Role::Signal, "needs you"),
-            ("╌", Role::Muted, "idle"),
+            ("⠉", theme.style(Role::Working), "work"),
+            ("⠒", theme.style(Role::Info), "shell"),
+            ("⠤", theme.style(Role::Accent), "subagent"),
+            ("━", operator_bar_style(theme, Modifier::empty()), "needs you"),
+            ("╌", theme.style(Role::Muted), "idle"),
         ]
     };
     let mut x = app.geometry.axis.x;
     let label_style = theme.style(Role::Muted);
-    for (index, (glyph, role, label)) in items.iter().enumerate() {
+    for (index, (glyph, style, label)) in items.iter().enumerate() {
         let gap = if index == 0 { 0u16 } else { 2u16 };
         let entry_width = gap + 2 + label.len() as u16;
         if x + entry_width > limit {
             break;
         }
         x += gap;
-        put(buffer, x, y, glyph, theme.style(*role));
+        put(buffer, x, y, glyph, *style);
         buffer.set_stringn(x + 2, y, label, label.len(), label_style);
         x += 2 + label.len() as u16;
     }
@@ -296,13 +296,27 @@ fn draw_rows(app: &App, buffer: &mut Buffer) {
     draw_message_arrows(app, buffer, &lane_row);
 }
 
+/// Bar style for `needs you` (`Operator`) spans. `Role::Signal` uses reverse video on light
+/// and unknown-polarity `terminal` themes so short badges stay legible, which would turn a
+/// multi-column bar into a solid inverted block; substitute a readable amber foreground instead.
+fn operator_bar_style(theme: &Theme, dim: Modifier) -> Style {
+    let signal = theme.style(Role::Signal);
+    if signal.add_modifier.contains(Modifier::REVERSED) && theme.depth != ColorDepth::None {
+        let color = theme
+            .map_color(Color::Indexed(172))
+            .unwrap_or(Color::Yellow);
+        Style::new().fg(color).add_modifier(Modifier::BOLD | dim)
+    } else {
+        signal.add_modifier(dim)
+    }
+}
+
 fn activity_style(theme: &Theme, kind: ActivityKind, dim: Modifier) -> Style {
-    let role = match kind {
-        ActivityKind::Shell => Role::Info,
-        ActivityKind::Subagent => Role::Accent,
-        ActivityKind::Operator => Role::Signal,
-    };
-    theme.style(role).add_modifier(dim)
+    match kind {
+        ActivityKind::Shell => theme.style(Role::Info).add_modifier(dim),
+        ActivityKind::Subagent => theme.style(Role::Accent).add_modifier(dim),
+        ActivityKind::Operator => operator_bar_style(theme, dim),
+    }
 }
 
 fn engine_icon(theme: &Theme, engine: &str) -> (&'static str, Style) {
@@ -859,5 +873,19 @@ mod tests {
         assert!(!without_icons.contains('✦'), "{without_icons}");
         assert!(!without_icons.contains('✳'), "{without_icons}");
         assert!(!without_icons.contains('⬡'), "{without_icons}");
+    }
+
+    #[test]
+    fn operator_bar_never_uses_reverse_video_on_unknown_or_light_polarity() {
+        use tx_client::theme::Polarity;
+        for polarity in [Polarity::Unknown, Polarity::Light, Polarity::Dark] {
+            let theme = Theme::terminal(polarity, ColorDepth::Truecolor);
+            let style = operator_bar_style(&theme, Modifier::empty());
+            assert!(
+                !style.add_modifier.contains(Modifier::REVERSED),
+                "polarity {polarity:?} should not invert bar cells: {style:?}"
+            );
+            assert!(style.fg.is_some());
+        }
     }
 }

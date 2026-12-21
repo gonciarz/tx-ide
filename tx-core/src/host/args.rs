@@ -26,8 +26,6 @@ pub struct Global {
     pub plugin_dirs: Vec<PathBuf>,
     pub env: Vec<(String, String)>,
     pub config: Option<PathBuf>,
-    /// Ignore `remotes:` from `config.yaml` (`--no-remotes`).
-    pub no_remotes: bool,
 }
 
 /// `KEY=VALUE` of `--env`; the key is not empty.
@@ -61,11 +59,6 @@ pub fn parse_global(arguments: &[String]) -> Result<(Global, usize), UsageError>
             "--plugin-dir" => global.plugin_dirs.push(value()?.into()),
             "--env" => global.env.push(env_pair(value()?)?),
             "--config" => global.config = Some(value()?.into()),
-            "--no-remotes" => {
-                global.no_remotes = true;
-                index += 1;
-                continue;
-            }
             _ => break,
         }
         index += 2;

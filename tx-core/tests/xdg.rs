@@ -50,8 +50,7 @@ impl Sandbox {
             .env_remove("TX_SESSION_ID")
             .env_remove("TX_TMUX_SOCKET")
             .env_remove("TX_APPNAME")
-            .env_remove("TX_ORIGIN_APPNAME")
-            .env_remove("TX_NO_REMOTES");
+            .env_remove("TX_ORIGIN_APPNAME");
         for key in [
             "TX_CONFIG_DIR",
             "TX_DATA_DIR",
@@ -474,65 +473,4 @@ fn changing_tx_appname_inside_a_session_ignores_inherited_live_directories() {
         test_config.join("config.yaml")
     );
     assert!(!live_data.exists());
-}
-
-#[test]
-fn no_remotes_flag_and_env_suppress_configured_remotes() {
-    let sandbox = Sandbox::new();
-    common_cli::write_plugin(
-        &sandbox.shipped_root(),
-        "remote",
-        "api: 1\nid: remote\ndescription: Stub remote.\nverbs:\n  - name: remote\n    usage: \"remote\"\n    bin: remote-stub\n",
-        &[("remote-stub", "exit 0")],
-    );
-    let config_directory = sandbox.home().join(".config/tx-ide");
-    std::fs::create_dir_all(&config_directory).unwrap();
-    std::fs::write(
-        config_directory.join("config.yaml"),
-        "remotes:\n  vps: user@example.invalid\n",
-    )
-    .unwrap();
-    let cache = sandbox.home().join(".cache/tx-ide/remotes");
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::write(
-        cache.join("vps.json"),
-        serde_json::json!({
-            "host": "vps",
-            "ssh": "user@example.invalid",
-            "fetched_at": 1700000000.0,
-            "agents": [{
-                "host": "vps",
-                "target": "vps:remote-one",
-                "remote_tag": "remote:vps",
-                "agent": {
-                    "version": 2,
-                    "id": "00000000-0000-4000-8000-000000000002",
-                    "name": "remote-one",
-                    "engine": "fake",
-                    "working_directory": "/tmp/r",
-                    "roles": [],
-                    "state": "idle",
-                    "created_at": 100.0,
-                    "last_modified_at": 100.0,
-                    "tags": []
-                }
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    // Without --no-remotes, `tx ls --all --json` reads the cached remote agent.
-    let with_remotes: serde_json::Value =
-        serde_json::from_str(&sandbox.ok(&["ls", "--all", "--json"], &[])).unwrap();
-    assert_eq!(with_remotes.as_array().unwrap().len(), 1);
-    // With --no-remotes or TX_NO_REMOTES=1, configured remotes are ignored.
-    let via_flag: serde_json::Value =
-        serde_json::from_str(&sandbox.ok(&["--no-remotes", "ls", "--all", "--json"], &[])).unwrap();
-    assert!(via_flag.as_array().unwrap().is_empty(), "{via_flag}");
-    let via_env: serde_json::Value = serde_json::from_str(&sandbox.ok(
-        &["ls", "--all", "--json"],
-        &[("TX_NO_REMOTES", "1")],
-    ))
-    .unwrap();
-    assert!(via_env.as_array().unwrap().is_empty(), "{via_env}");
 }

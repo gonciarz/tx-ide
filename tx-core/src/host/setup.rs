@@ -22,9 +22,6 @@ pub const APPNAME_ENV: &str = "TX_APPNAME";
 /// those inherited instance variables are ignored so switching `TX_APPNAME` inside an agent never
 /// hits the parent instance.
 pub const ORIGIN_APPNAME_ENV: &str = "TX_ORIGIN_APPNAME";
-/// When set to a truthy value (not empty, `"0"`, or `"false"`), `remotes:` from `config.yaml` are
-/// ignored.
-pub const NO_REMOTES_ENV: &str = "TX_NO_REMOTES";
 pub const DEFAULT_APPNAME: &str = "tx-ide";
 
 /// Instance-scoped variables exported by a running `tx` instance that must be ignored when
@@ -306,13 +303,6 @@ fn switched_instance(
         .is_some_and(|origin| origin.as_os_str() != OsStr::new(application))
 }
 
-fn is_truthy(value: Option<OsString>) -> bool {
-    value.is_some_and(|text| {
-        let text = text.to_string_lossy();
-        !text.is_empty() && text != "0" && !text.eq_ignore_ascii_case("false")
-    })
-}
-
 /// Every global flag has a variable that stands for it when the flag is absent (flag, then
 /// variable, then default), so that a child `tx` or a plugin program opens the core its parent
 /// opened.
@@ -335,10 +325,6 @@ pub fn core_config_in(
         // exports, so changing `TX_APPNAME` inside a session drops the parent's inherited paths.
         .env(APPNAME_ENV, &application)
         .env(ORIGIN_APPNAME_ENV, &application);
-    let no_remotes = global.no_remotes || is_truthy(environment(NO_REMOTES_ENV));
-    if no_remotes {
-        config = config.no_remotes(true).env(NO_REMOTES_ENV, "1");
-    }
     if let Some(profile_dirs) = named_dirs(&global.profile_dirs, PROFILE_PATH_ENV, &effective) {
         config = config.profile_dirs(profile_dirs);
     }
@@ -478,9 +464,6 @@ fn exec_context_in(
         crate::core::TMUX_SOCKET_ENV,
         config.socket_path().to_string_lossy().into_owned(),
     );
-    if config.no_remotes {
-        set(NO_REMOTES_ENV, "1".to_owned());
-    }
     if let Some(roots) = &config.plugin_dirs {
         set(PLUGIN_PATH_ENV, path_list(roots));
     }
@@ -567,15 +550,10 @@ impl Installation {
     /// [`Self::read`] from an already resolved config.
     pub fn read_with(global: &Global, mut config: CoreConfig) -> Result<Self, Failure> {
         let file = load_config(global, &config)?;
-        let remotes = if config.no_remotes {
-            BTreeMap::new()
-        } else {
-            file.remotes.clone()
-        };
         config = config
             .harnesses(file.harnesses.iter().cloned().map(expand_home))
             .trusted_projects(file.trusted_projects.iter().cloned().map(expand_home))
-            .remotes(remotes);
+            .remotes(file.remotes.clone());
         let index = Index::read(&config, crate::VERSION);
         let entries = crate::plugin::index::entries_with_defaults(
             &index,
@@ -1203,26 +1181,5 @@ mod tests {
             resolved.directories.config,
             Path::new("/home/u/.config/tx-test")
         );
-    }
-
-    #[test]
-    fn no_remotes_flag_and_env_propagate_and_suppress_remotes() {
-        let from_flag = config(
-            &Global {
-                no_remotes: true,
-                ..Global::default()
-            },
-            &[],
-        );
-        assert!(from_flag.no_remotes);
-        assert_eq!(exported(&from_flag, NO_REMOTES_ENV), Some("1"));
-        assert!(from_flag.cli_arguments().contains(&"--no-remotes".to_owned()));
-
-        let from_env = config(&Global::default(), &[(NO_REMOTES_ENV, "1")]);
-        assert!(from_env.no_remotes);
-        assert_eq!(exported(&from_env, NO_REMOTES_ENV), Some("1"));
-
-        let disabled = config(&Global::default(), &[(NO_REMOTES_ENV, "0")]);
-        assert!(!disabled.no_remotes);
     }
 }

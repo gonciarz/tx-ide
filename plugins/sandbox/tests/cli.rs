@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tx_tests::Cli;
 
-fn sandbox_root(cli: &Cli) -> PathBuf {
-    cli.dir.path().join("sandboxes")
+fn state_home(cli: &Cli) -> PathBuf {
+    cli.dir.path().join("xdg-state")
 }
 
 fn wait_for_file(path: &Path) -> String {
@@ -25,10 +25,10 @@ fn wait_for_file(path: &Path) -> String {
 }
 
 fn run_sandbox(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
-    let root = sandbox_root(cli);
+    let state = state_home(cli);
     let mut full_args = vec!["sandbox"];
     full_args.extend_from_slice(args);
-    let mut env = vec![("TX_SANDBOX_ROOT", root.to_str().unwrap())];
+    let mut env = vec![("XDG_STATE_HOME", state.to_str().unwrap())];
     env.extend_from_slice(extra_env);
     let output = cli.run(&full_args, &env, "");
     assert!(
@@ -100,10 +100,6 @@ fn sandbox_is_isolated_from_live_and_starts_its_own_agent_and_server() {
         .collect();
     assert_eq!(env_map.get("TX_APPNAME"), Some(&"tx-sandbox-alpha"));
     assert_eq!(env_map.get("TX_ORIGIN_APPNAME"), Some(&"tx-sandbox-alpha"));
-    assert_eq!(
-        env_map.get("COMPOSE_PROJECT_NAME"),
-        Some(&"tx-sandbox-alpha")
-    );
     assert_eq!(
         PathBuf::from(env_map["TX_DATA_DIR"]),
         alpha_dir.join("data")
@@ -199,13 +195,13 @@ fn two_sandboxes_do_not_pollute_each_other() {
 }
 
 #[test]
-fn remotes_are_seeded_disabled_by_default_and_opt_in_per_host() {
+fn remotes_are_never_copied_from_live_config() {
     let cli = Cli::with_plugins(&["sandbox"]);
     cli.write_yaml(
-        "remotes:\n  vps-wiktor: wiktor@vps.invalid\n  studio:\n    ssh: studio.invalid\n    tag: mac\n",
+        "theme: tokyo-night\nremotes:\n  vps-wiktor: wiktor@vps.invalid\n  studio:\n    ssh: studio.invalid\n    tag: mac\n",
     );
 
-    // Default: all seeded remotes are disabled.
+    // Default: clean config with zero remotes.
     let safe_dir = PathBuf::from(
         run_sandbox(&cli, &["create", "safe", "--installed"], &[])
             .trim()
@@ -213,39 +209,29 @@ fn remotes_are_seeded_disabled_by_default_and_opt_in_per_host() {
     );
     let safe_config =
         tx_core::host::user_config::load(&safe_dir.join("config/config.yaml")).unwrap();
-    assert_eq!(safe_config.remotes.len(), 2);
-    assert!(!safe_config.remotes["vps-wiktor"].enabled);
-    assert!(!safe_config.remotes["studio"].enabled);
-    assert_eq!(safe_config.remotes["studio"].tag.as_deref(), Some("mac"));
+    assert!(safe_config.remotes.is_empty(), "{:?}", safe_config.remotes);
 
-    // Opt-in one host with `--remote vps-wiktor`: only that host is enabled.
-    let opted_dir = PathBuf::from(
+    // Even with `--copy-config`, non-remote settings copy over while `remotes:` is stripped.
+    let copied_dir = PathBuf::from(
         run_sandbox(
             &cli,
-            &["create", "opted", "--installed", "--remote", "vps-wiktor"],
+            &["create", "copied", "--installed", "--copy-config"],
             &[],
         )
         .trim()
         .to_owned(),
     );
-    let opted_config =
-        tx_core::host::user_config::load(&opted_dir.join("config/config.yaml")).unwrap();
-    assert!(opted_config.remotes["vps-wiktor"].enabled);
-    assert!(!opted_config.remotes["studio"].enabled);
-
-    // Hard block with `--no-remotes`: TX_NO_REMOTES=1 is exported even if config is edited.
-    let locked_dir = PathBuf::from(
-        run_sandbox(&cli, &["create", "locked", "--installed", "--no-remotes"], &[])
-            .trim()
-            .to_owned(),
+    let copied_config =
+        tx_core::host::user_config::load(&copied_dir.join("config/config.yaml")).unwrap();
+    assert_eq!(copied_config.theme.name, "tokyo-night");
+    assert!(
+        copied_config.remotes.is_empty(),
+        "{:?}",
+        copied_config.remotes
     );
-    let env_out = run_sandbox(&cli, &["env", "locked"], &[]);
-    assert!(env_out.contains("export TX_NO_REMOTES='1'"), "{env_out}");
 
     run_sandbox(&cli, &["rm", "safe"], &[]);
-    run_sandbox(&cli, &["rm", "opted"], &[]);
-    run_sandbox(&cli, &["rm", "locked"], &[]);
-    assert!(!locked_dir.exists());
+    run_sandbox(&cli, &["rm", "copied"], &[]);
 }
 
 #[test]

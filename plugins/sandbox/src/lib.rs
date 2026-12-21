@@ -1,6 +1,6 @@
 //! Isolated `tx-ide` sandbox instances: one directory per sandbox, short `/tmp` tmux socket,
 //! automatic worktree binary overlay over the installed plugins, isolated engine config homes,
-//! throwaway/cloned git repositories, and safe-by-default remotes (all seeded `enabled: false`).
+//! throwaway/cloned git repositories, and a clean config with no remotes copied by default.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -14,14 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tx_core::config::{MAX_SOCKET_PATH_BYTES, SOCKET_FILE};
 use tx_core::host::bundle::Stamp;
-use tx_core::host::setup::{APPNAME_ENV, NO_REMOTES_ENV, ORIGIN_APPNAME_ENV, SESSION_ENV_ENV};
+use tx_core::host::setup::{APPNAME_ENV, ORIGIN_APPNAME_ENV, SESSION_ENV_ENV};
 use tx_core::host::user_config;
 use tx_core::plugin::{MANIFEST_FILE, Manifest, PLUGIN_API};
 use tx_core::sdk::TX_BIN_ENV;
 
-pub const SANDBOX_ROOT_ENV: &str = "TX_SANDBOX_ROOT";
-pub const SANDBOX_NAME_ENV: &str = "TX_SANDBOX";
-
+const APPNAME_PREFIX: &str = "tx-sandbox-";
 const METADATA_FILE: &str = "sandbox.json";
 const MAX_NAME_LEN: usize = 48;
 
@@ -51,7 +49,6 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "TX_SESSION_ENV",
     "TX_PLUGIN_GIVEN",
     "TX_PLUGIN_TRACE",
-    "TX_NO_REMOTES",
     "TX_PLUGIN_API",
     "TX_PLUGIN_ID",
     "TX_PLUGIN_DIR",
@@ -69,9 +66,7 @@ subcommands:
     --target-dir DIR                                Cargo target directory (default: $CARGO_TARGET_DIR or <repo>/target)
     --profile debug|release                         build profile to overlay (default: newest of debug/release)
     --installed                                     use the installed tx and plugins (ignore current worktree)
-    --copy-config                                   copy live config.yaml (all remotes forced disabled)
-    --remote HOST                                   enable one seeded remote host on creation (repeatable)
-    --no-remotes                                    hard-block all remotes (sets TX_NO_REMOTES=1)
+    --copy-config                                   copy live config.yaml (with remotes: stripped)
     --fake-engine                                   install zero-auth stand-in `fake` engine as default
     --engine-homes isolated|host                    isolate engine config dirs (default: isolated)
     --clone REPO                                    locally clone REPO into sandbox repos/ with origin removed (repeatable)
@@ -105,7 +100,6 @@ pub struct SandboxMetadata {
     pub source_target: Option<PathBuf>,
     pub source_profile: Option<String>,
     pub source_shipped: Option<PathBuf>,
-    pub no_remotes: bool,
     pub engine_homes: EngineHomes,
     pub fake_engine: bool,
     pub engine_env: BTreeMap<String, PathBuf>,
@@ -119,8 +113,6 @@ pub struct CreateOptions {
     pub profile: Option<String>,
     pub installed: bool,
     pub copy_config: bool,
-    pub enable_remotes: Vec<String>,
-    pub no_remotes: bool,
     pub fake_engine: bool,
     pub engine_homes: EngineHomes,
     pub clones: Vec<PathBuf>,
@@ -206,9 +198,6 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 }
 
 pub fn sandboxes_root() -> PathBuf {
-    if let Some(root) = non_empty_env(SANDBOX_ROOT_ENV) {
-        return absolute_path(PathBuf::from(root));
-    }
     if let Some(state_home) = non_empty_env("XDG_STATE_HOME") {
         return absolute_path(PathBuf::from(state_home)).join("tx-sandboxes");
     }
@@ -225,8 +214,8 @@ pub fn sandbox_dir(name: &str) -> PathBuf {
 pub fn run_dir_for(name: &str) -> PathBuf {
     // SAFETY: `geteuid` is always safe to call and returns the process's effective user id.
     let uid = unsafe { libc::geteuid() };
-    if let Some(custom_root) = non_empty_env(SANDBOX_ROOT_ENV) {
-        let tag = short_hash(&absolute_path(PathBuf::from(custom_root)));
+    if let Some(state_home) = non_empty_env("XDG_STATE_HOME") {
+        let tag = short_hash(&absolute_path(PathBuf::from(state_home)));
         return PathBuf::from(format!("/tmp/tx-sb-{uid}-{tag}")).join(name);
     }
     PathBuf::from(format!("/tmp/tx-sb-{uid}")).join(name)
@@ -267,7 +256,11 @@ fn absolute_path(path: PathBuf) -> PathBuf {
 }
 
 fn appname_for(name: &str) -> String {
-    format!("tx-sandbox-{name}")
+    format!("{APPNAME_PREFIX}{name}")
+}
+
+fn inside_sandbox() -> bool {
+    non_empty_env(APPNAME_ENV).is_some_and(|appname| appname.starts_with(APPNAME_PREFIX))
 }
 
 fn metadata_path(directory: &Path) -> PathBuf {
@@ -331,7 +324,7 @@ fn fallback_tx_bin() -> Result<PathBuf, Error> {
 
 /// Finds the live installation's config directory (avoiding chaining if invoked inside another sandbox).
 fn source_config_dir() -> PathBuf {
-    if non_empty_env(SANDBOX_NAME_ENV).is_none()
+    if !inside_sandbox()
         && let Some(dir) = non_empty_env("TX_CONFIG_DIR")
     {
         return absolute_path(PathBuf::from(dir));
@@ -354,7 +347,7 @@ fn source_shipped_dir() -> Option<PathBuf> {
                 .any(|entry| entry.path().join(MANIFEST_FILE).is_file())
         })
     };
-    if non_empty_env(SANDBOX_NAME_ENV).is_none() {
+    if !inside_sandbox() {
         if let Some(data_dir) = non_empty_env("TX_DATA_DIR") {
             let shipped = absolute_path(PathBuf::from(data_dir)).join("shipped");
             if has_bundles(&shipped) {
@@ -697,32 +690,19 @@ fn install_fake_engine(directory: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Seeds `<sandbox>/config/config.yaml`: clean defaults (or copied live config when
-/// `options.copy_config` is true), with all live `remotes:` entries rewritten to `enabled: false`
-/// unless explicitly named in `options.enable_remotes`.
+/// Writes `<sandbox>/config/config.yaml`: clean defaults by default (never copies `remotes:`),
+/// or copies live `config.yaml` with `remotes:` stripped when `options.copy_config` is true.
 fn write_sandbox_config_yaml(
     directory: &Path,
     options: &CreateOptions,
     has_default_definition: bool,
-) -> Result<Vec<String>, Error> {
-    let live_config_path = source_config_dir().join(user_config::FILE_NAME);
-    let live_parsed = user_config::load(&live_config_path).unwrap_or_default();
-
-    for host in &options.enable_remotes {
-        if !live_parsed.remotes.contains_key(host) {
-            return Err(Error::failed(format!(
-                "--remote {host:?} not found in {}",
-                live_config_path.display()
-            )));
-        }
-    }
-
-    let mut seeded_remotes = Vec::new();
+) -> Result<(), Error> {
     let config_dir = directory.join("config");
     std::fs::create_dir_all(&config_dir)
         .map_err(|error| Error::failed(format!("{}: {error}", config_dir.display())))?;
     let target_path = config_dir.join(user_config::FILE_NAME);
 
+    let live_config_path = source_config_dir().join(user_config::FILE_NAME);
     let mut document = if options.copy_config && live_config_path.is_file() {
         let text = std::fs::read_to_string(&live_config_path)
             .map_err(|error| Error::failed(format!("{}: {error}", live_config_path.display())))?;
@@ -730,6 +710,8 @@ fn write_sandbox_config_yaml(
     } else {
         serde_norway::Mapping::new()
     };
+    // Never inherit live remotes into a sandbox; add any test/dev remotes explicitly later.
+    document.remove(serde_norway::Value::String("remotes".to_owned()));
 
     if options.fake_engine {
         let mut agent = document
@@ -761,47 +743,8 @@ fn write_sandbox_config_yaml(
         );
     }
 
-    if !live_parsed.remotes.is_empty() {
-        let mut remotes_map = serde_norway::Mapping::new();
-        for (host_name, host) in &live_parsed.remotes {
-            let enabled = options.enable_remotes.iter().any(|wanted| wanted == host_name);
-            let mut entry = serde_norway::Mapping::new();
-            entry.insert(
-                serde_norway::Value::String("ssh".to_owned()),
-                serde_norway::Value::String(host.ssh.clone()),
-            );
-            entry.insert(
-                serde_norway::Value::String("enabled".to_owned()),
-                serde_norway::Value::Bool(enabled),
-            );
-            if host.tx != "tx" {
-                entry.insert(
-                    serde_norway::Value::String("tx".to_owned()),
-                    serde_norway::Value::String(host.tx.clone()),
-                );
-            }
-            if let Some(tag) = &host.tag {
-                entry.insert(
-                    serde_norway::Value::String("tag".to_owned()),
-                    serde_norway::Value::String(tag.clone()),
-                );
-            }
-            remotes_map.insert(
-                serde_norway::Value::String(host_name.clone()),
-                serde_norway::Value::Mapping(entry),
-            );
-            seeded_remotes.push(host_name.clone());
-        }
-        document.insert(
-            serde_norway::Value::String("remotes".to_owned()),
-            serde_norway::Value::Mapping(remotes_map),
-        );
-    } else {
-        document.remove(serde_norway::Value::String("remotes".to_owned()));
-    }
-
     let mut content = String::from(
-        "# Managed by `tx sandbox`. Seeded remotes start disabled; enable one with `tx remote enable <host>`.\n",
+        "# Managed by `tx sandbox`. No remotes are copied by default; edit this file to add any.\n",
     );
     if !document.is_empty() {
         let yaml = serde_norway::to_string(&document)
@@ -813,7 +756,7 @@ fn write_sandbox_config_yaml(
     // Verify the generated config parses cleanly under tx-core's strict schema.
     user_config::load(&target_path)
         .map_err(|error| Error::failed(format!("generated config is invalid: {error}")))?;
-    Ok(seeded_remotes)
+    Ok(())
 }
 
 fn write_sandbox_tmux_conf(directory: &Path, name: &str) -> Result<(), Error> {
@@ -934,12 +877,7 @@ pub fn sandbox_environment(directory: &Path, metadata: &SandboxMetadata) -> Vec<
             TX_BIN_ENV.to_owned(),
             metadata.tx_bin.to_string_lossy().into_owned(),
         ),
-        (SANDBOX_NAME_ENV.to_owned(), metadata.name.clone()),
-        ("COMPOSE_PROJECT_NAME".to_owned(), appname),
     ];
-    if metadata.no_remotes {
-        env.push((NO_REMOTES_ENV.to_owned(), "1".to_owned()));
-    }
     if !metadata.engine_env.is_empty() {
         let mut session_map = serde_json::Map::new();
         for (key, path) in &metadata.engine_env {
@@ -1071,7 +1009,6 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<SandboxMetadata
         source_target,
         source_profile,
         source_shipped,
-        no_remotes: options.no_remotes,
         engine_homes: options.engine_homes,
         fake_engine: options.fake_engine,
         engine_env: BTreeMap::new(),
@@ -1090,9 +1027,8 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<SandboxMetadata
     metadata.engine_env = engine_env;
 
     write_sandbox_tmux_conf(&directory, name)?;
-    // Write a minimal placeholder config before `tx update`, then finalize config.yaml once
-    // shipped harness definitions are known.
-    let seeded_remotes = write_sandbox_config_yaml(&directory, options, true)?;
+    // Write config before `tx update`, then finalize if shipped default definition is absent.
+    write_sandbox_config_yaml(&directory, options, true)?;
     run_sandbox_update(&directory, &metadata)?;
 
     if options.fake_engine {
@@ -1121,20 +1057,8 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<SandboxMetadata
     } else {
         format!("overlaid [{}]", metadata.overlaid_bins.join(", "))
     };
-    let remotes_summary = if metadata.no_remotes {
-        "hard-blocked (TX_NO_REMOTES=1)".to_owned()
-    } else if !options.enable_remotes.is_empty() {
-        format!("enabled [{}]", options.enable_remotes.join(", "))
-    } else if seeded_remotes.is_empty() {
-        "none".to_owned()
-    } else {
-        format!(
-            "all disabled ({}; enable with `tx remote enable <host>`)",
-            seeded_remotes.join(", ")
-        )
-    };
     eprintln!(
-        "sandbox {name}: ready ({overlay_summary}; {} plugins; remotes: {remotes_summary})",
+        "sandbox {name}: ready ({overlay_summary}; {} plugins; remotes: none)",
         report.installed_plugins
     );
     eprintln!("  dir:     {}", directory.display());
@@ -1219,14 +1143,6 @@ fn command_create(arguments: &[String]) -> Result<u8, Error> {
                 options.copy_config = true;
                 index += 1;
             }
-            "--remote" | "--enable-remote" => {
-                options.enable_remotes.push(next_value(word, index)?);
-                index += 2;
-            }
-            "--no-remotes" => {
-                options.no_remotes = true;
-                index += 1;
-            }
             "--fake-engine" => {
                 options.fake_engine = true;
                 index += 1;
@@ -1263,11 +1179,6 @@ fn command_create(arguments: &[String]) -> Result<u8, Error> {
         }
     }
     let name = name.ok_or_else(|| Error::usage("create needs a sandbox name"))?;
-    if options.no_remotes && !options.enable_remotes.is_empty() {
-        return Err(Error::usage(
-            "--no-remotes and --remote cannot be combined",
-        ));
-    }
     create_sandbox(&name, &options)?;
     println!("{}", sandbox_dir(&name).display());
     Ok(0)
@@ -1462,7 +1373,6 @@ fn command_ls(arguments: &[String]) -> Result<u8, Error> {
                     "tx_bin": metadata.tx_bin,
                     "source_repo": metadata.source_repo,
                     "overlaid_bins": metadata.overlaid_bins,
-                    "no_remotes": metadata.no_remotes,
                     "engine_homes": metadata.engine_homes,
                     "fake_engine": metadata.fake_engine,
                 })

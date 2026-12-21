@@ -625,6 +625,19 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
 /// arrived —
 /// small glyphs, plain weight, so the arrows sit under the bars rather than over them. The
 /// selected message is amber and bold; a bar the line crosses keeps its heavy horizontal (`┿`).
+/// Quiet mid-grey for unselected message/spawn arrows so semantic bar colours lead the eye.
+fn arrow_style(theme: &Theme) -> Style {
+    let rgb = if theme.polarity == Polarity::Light {
+        Color::Rgb(110, 116, 130)
+    } else {
+        Color::Rgb(148, 154, 168)
+    };
+    match theme.map_color(rgb) {
+        Some(color) => Style::new().fg(color),
+        None => theme.style(Role::Muted),
+    }
+}
+
 fn draw_message_arrows(app: &App, buffer: &mut Buffer, lane_row: &[Option<u16>]) {
     let theme = active();
     let canvas = app.geometry.canvas;
@@ -646,9 +659,9 @@ fn draw_message_arrows(app: &App, buffer: &mut Buffer, lane_row: &[Option<u16>])
         let x = canvas.x + column as u16;
         let selected = app.message == Some(index);
         let style = if selected {
-            theme.style(Role::Signal).add_modifier(Modifier::BOLD)
+            bar_style(theme, BarState::Operator, Modifier::BOLD)
         } else {
-            theme.style(Role::Text)
+            arrow_style(theme)
         };
         match edge.from.and_then(|from| lane_row[from]) {
             Some(from_row) if from_row != to_row => {

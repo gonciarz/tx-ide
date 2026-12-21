@@ -12,16 +12,17 @@ each later round:
 SELF=$(tx whoami)
 tx artifact create --kind diff --title "$SELF review" --cwd <worktree>   # first round; prints the id
 tx artifact modify <id>                                                   # later rounds: rewrite the patch
-tx artifact open <id>                                                     # a bound nvim diffview view
 ```
 
+- Tell the operator the artifact title so they can open it via `prefix+a` (or `A` in any list).
+  Only run `tx artifact open <id>` if the operator explicitly asks you to open it.
 - The base is pinned at create time to the **merge-base** with the default branch (pass
   `--base <sha>` to choose another). Never base on `main` itself — once main moves ahead,
   every commit you don't have shows as a deletion.
-- `open` rewrites the patch and opens a view of kind `diff` running `DiffviewOpen <base>` in the
+- Opening rewrites the patch and opens a view of kind `diff` running `DiffviewOpen <base>` in the
   worktree. Without Neovim integration or Diffview, the editor shows the saved patch.
-  `--tag <tag>` gives the view your scope tag, so the pair surfaces together in the
-  operator's filters.
+  When running `tx artifact open <id>` by request, `--tag <tag>` gives the view your scope tag, so
+  the pair surfaces together in the operator's filters.
 - The patch under `tx artifact path <id>` outlives the worktree: opened after the worktree is
   gone, tx checks the base out into a temporary worktree and applies the patch.
   `tx artifact close <id>` removes that temporary worktree once the view is done.

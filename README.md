@@ -78,7 +78,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 
 - **The agent graph** (`prefix+g`): agents arranged by lineage depth with live pulsing edges for
   every message between them and you. Send (`s`), fork (`f`), stop (`x`), respawn (`r`), open
-  artifacts (`a`) or jump (`Enter`) straight from the graph.
+  artifacts (`A`) or jump (`Enter`) straight from the graph.
 
 <p align="center">
   <img src="docs/media/swarm-graph.gif" alt="The live agent graph (prefix+g) showing messages pulsing between the operator and agents" width="880">
@@ -262,7 +262,7 @@ re-bind keys.
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 
 In the home: `j`/`k` move, `Enter` attaches (or resumes an ended agent), `→`/`←` unfold history,
-`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `a` artifacts, `t`/`T`
+`Tab` expands ended agents, `n` new agent, `x` stop, `r` resume/restart, `A` artifacts, `t`/`T`
 timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` inside `w` starts
 `layout-author`), `b` next backdrop, `p` plugins, `?` key sheet, `q` closes the popup.
 

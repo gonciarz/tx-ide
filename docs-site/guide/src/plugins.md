@@ -309,7 +309,7 @@ milestone:0.2 is:open "free text"`; Enter keeps the filter, Esc clears it; the h
 what it hides). `L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,
 tagged and prompted with it; Enter, a and p show the agent working on it as the timeline shows a
-lane; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
+lane, and `A` opens its artifacts; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
 editor in the view), `x` closes or reopens, `m` assigns you or unassigns you, `r` fetches now
 (every 60 s otherwise), `?` lists the keys. prefix+b opens the resident board of the pane's checkout in a popup (q detaches, it
 stays warm; one resident per repository). `--snapshot` prints one frame as text. Tier `ui` (it
@@ -361,7 +361,7 @@ window (`--last`, default 1h), brighter the busier, with the count on the edge. 
 agents active in the window and the ancestors that connect them are shown; `--tag` and `--group`
 narrow it, and `g` cycles the group. It is live: each new message travels its edge as a pulse.
 From 130 columns a sidebar shows the selected agent. Keys act through `tx`: `s` sends a line as
-you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `a` opens its artifacts, Enter
+you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `A` opens its artifacts, Enter
 jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
 stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.

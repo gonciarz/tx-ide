@@ -362,7 +362,8 @@ fn worktree_overlay_picks_up_built_binaries() {
 }
 
 #[test]
-fn ui_dev_instance_generates_tmux_conf_pointing_only_at_instance() {
+fn ui_dev_instance_generates_tmux_conf_and_starts_discoverable_home_view() {
+    tx_tests::require_tmux!();
     let cli = Cli::with_plugins(&["dev", "ui"]);
     let data_dir = PathBuf::from(run_dev(&cli, &["create", "uitest"], &[]).trim().to_owned());
     let tmux_conf = std::fs::read_to_string(data_dir.join("tmux.conf")).unwrap();
@@ -381,7 +382,75 @@ fn ui_dev_instance_generates_tmux_conf_pointing_only_at_instance() {
         )),
         "{tmux_conf}"
     );
+
+    // The server starts automatically with an attachable `home` view and `dev:uitest` mark so
+    // `prefix+s` can discover and enter it immediately.
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &[])).unwrap();
+    let row = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "uitest")
+        .expect("uitest in dev ls");
+    assert_eq!(row["running"], true, "{row}");
+
+    let socket = PathBuf::from(row["socket"].as_str().unwrap());
+    let probe = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["-N", "-S"])
+        .arg(&socket)
+        .args([
+            "list-sessions",
+            "-F",
+            "#{@tx-mark}\t#{@tx-view}\t#{@tx-view-kind}\t#{session_name}",
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    let sessions = String::from_utf8_lossy(&probe.stdout);
+    assert!(
+        sessions.lines().any(|line| line == "dev:uitest\t1\thome\thome"),
+        "expected attachable home view with dev:uitest mark:\n{sessions}"
+    );
+
     run_dev(&cli, &["rm", "uitest"], &[]);
+}
+
+#[test]
+fn worktree_overlay_skips_tx_binary_without_origin_guard() {
+    let cli = Cli::with_plugins(&["dev"]);
+    let fake_repo = cli.dir.path().join("old-repo");
+    std::fs::create_dir_all(fake_repo.join("tx-core")).unwrap();
+    std::fs::create_dir_all(fake_repo.join("plugins")).unwrap();
+    std::fs::write(
+        fake_repo.join("tx-core/Cargo.toml"),
+        "[package]\nname = \"tx-core\"\n",
+    )
+    .unwrap();
+    let target_debug = fake_repo.join("target/debug");
+    std::fs::create_dir_all(&target_debug).unwrap();
+    // Stand-in for an older `tx` binary that ignores TX_ORIGIN_APPNAME and obeys TX_CONFIG_DIR.
+    let old_tx = target_debug.join("tx");
+    std::fs::write(&old_tx, "#!/bin/sh\necho \"$TX_CONFIG_DIR/config.yaml\"\n").unwrap();
+    std::fs::set_permissions(
+        &old_tx,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    run_dev_in(&cli, &fake_repo, &["create", "guarded"], &[]);
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &[])).unwrap();
+    let row = &listed[0];
+    assert_eq!(row["overlaid_bins"], serde_json::json!([]));
+    assert_ne!(
+        PathBuf::from(row["tx_bin"].as_str().unwrap()),
+        old_tx,
+        "must not overlay a tx binary that lacks TX_ORIGIN_APPNAME support"
+    );
+
+    run_dev(&cli, &["rm", "guarded"], &[]);
 }
 
 #[test]

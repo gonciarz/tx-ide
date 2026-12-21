@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use tx_client::theme::MARK;
 use tx_client::views::ViewKind;
 use wait_timeout::ChildExt;
 
@@ -22,6 +23,7 @@ pub(super) struct Instance {
     pub socket: String,
     pub server: u32,
     pub switch_key: String,
+    pub mark: String,
     pub views: Vec<View>,
 }
 
@@ -61,17 +63,18 @@ fn tmux(socket: &str, arguments: &[&str]) -> Option<String> {
 }
 
 const TX_FILTER: &str = "#{&&:#{@tx-bin},#{&&:#{@tx-data},#{@tx-arguments}}}";
-const FORMAT: &str = "#{pid}\t#{?@tx-key-ui-views,#{@tx-key-ui-views},#{@tx-key-ide-views}}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{session_name}";
+const FORMAT: &str = "#{pid}\t#{?@tx-key-ui-views,#{@tx-key-ui-views},#{@tx-key-ide-views}}\t#{@tx-mark}\t#{prefix}\t#{session_id}\t#{session_last_attached}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{session_name}";
 
 impl Instance {
     pub fn read(socket: &str) -> Option<Self> {
         let listing = tmux(socket, &["list-sessions", "-f", TX_FILTER, "-F", FORMAT])?;
         let (server, rest) = listing.split_once('\t')?;
-        let (switch_key, _) = rest.split_once('\t')?;
+        let (switch_key, rest) = rest.split_once('\t')?;
+        let (mark, _) = rest.split_once('\t')?;
         let mut views = Vec::new();
         for line in listing.lines() {
-            let fields: Vec<_> = line.splitn(8, '\t').collect();
-            let [_, _, prefix, id, last, "1", kind, name] = fields.as_slice() else {
+            let fields: Vec<_> = line.splitn(9, '\t').collect();
+            let [_, _, _, prefix, id, last, "1", kind, name] = fields.as_slice() else {
                 continue;
             };
             if !kind.parse::<ViewKind>().is_ok_and(ViewKind::is_attachable) {
@@ -88,6 +91,7 @@ impl Instance {
             socket: socket.to_owned(),
             server: server.parse().ok()?,
             switch_key: switch_key.to_owned(),
+            mark: mark.trim().to_owned(),
             views,
         })
     }
@@ -102,6 +106,9 @@ impl Instance {
     }
 
     pub fn label(&self) -> &str {
+        if !self.mark.is_empty() && self.mark != MARK {
+            return &self.mark;
+        }
         self.socket
             .strip_suffix("/tmux.sock")
             .unwrap_or(&self.socket)
@@ -154,4 +161,35 @@ pub(super) fn discover(local: Instance) -> Vec<Instance> {
         });
     }
     instances
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(socket: &str, mark: &str) -> Instance {
+        Instance {
+            socket: socket.to_owned(),
+            server: 1,
+            switch_key: "s".to_owned(),
+            mark: mark.to_owned(),
+            views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn label_prefers_custom_mark_and_falls_back_to_socket_dir() {
+        assert_eq!(
+            instance("/tmp/timeline-ui.u/tmux.sock", "dev:timeline-ui").label(),
+            "dev:timeline-ui"
+        );
+        assert_eq!(
+            instance("/tmp/tx-ide.u/tmux.sock", MARK).label(),
+            "/tmp/tx-ide.u"
+        );
+        assert_eq!(
+            instance("/tmp/tx-ide.u/tmux.sock", "").label(),
+            "/tmp/tx-ide.u"
+        );
+    }
 }

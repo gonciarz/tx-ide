@@ -35,15 +35,20 @@ tx dev rm <name>                       # stop and delete all five XDG directorie
    ```
    Rebuilding a plugin updates its symlink automatically; re-run `TX_APPNAME=test-home tx update`
    if manifests, keys, or `tmux.conf` changed.
-3. Drive the instance directly with `TX_APPNAME=<name>` — even from inside a live `tx-ide` agent
-   (`tx` drops inherited live `TX_*` variables automatically whenever `TX_APPNAME` changes):
-   ```bash
-   TX_APPNAME=test-home tx ls
-   TX_APPNAME=test-home tx create worker --cwd ~/.local/share/test-home/repos/scratch --prompt "hi"
-   TX_APPNAME=test-home tx ui attach
-   ```
-   If you edited `tx-core`, invoke `TX_APPNAME=test-home ./target/debug/tx ...` from outside the
-   instance (sessions inside the instance already use the overlaid binary via `TX_BIN`).
+3. Connect or drive the instance:
+   - **Operator in `tx-ide`:** `tx dev create <name>` starts the dev tmux server in the background
+     with its `home` view open (leaving focus alone), so press **`prefix+s`** and pick
+     `dev:<name>` (`home`) to switch into it without nesting tmux.
+   - **External terminal (outside tmux):** `TX_APPNAME=<name> tx ui attach`.
+   - **Agents / scripts:** drive it directly with `TX_APPNAME=<name>` — even from inside a live
+     `tx-ide` agent (`tx` drops inherited live `TX_*` variables automatically whenever `TX_APPNAME`
+     changes):
+     ```bash
+     TX_APPNAME=test-home tx ls
+     TX_APPNAME=test-home tx create worker --cwd ~/.local/share/test-home/repos/scratch --prompt "hi"
+     ```
+     If you edited `tx-core`, invoke `TX_APPNAME=test-home ./target/debug/tx ...` from outside the
+     instance (sessions inside the instance already use the overlaid binary via `TX_BIN`).
 4. Stop (keeps logs/files) or remove (deletes all five XDG directories) when done:
    ```bash
    tx dev stop test-home

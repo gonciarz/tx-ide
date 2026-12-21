@@ -1,13 +1,13 @@
 [package]
-name = "tx-sandbox"
+name = "tx-dev"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "tx-core plugin: `tx sandbox`, isolated tx-ide sandbox instances with worktree binary overlay and safe-by-default remotes."
+description = "tx-core plugin: `tx dev`, isolated tx-ide dev instances backed by standard TX_APPNAME XDG directories."
 
 [[bin]]
-name = "tx-sandbox"
+name = "tx-dev"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,17 +1,16 @@
-//! Isolated `tx-ide` sandbox instances backed by standard `TX_APPNAME` XDG directories.
+//! Isolated `tx-ide` dev instances backed by standard `TX_APPNAME` XDG directories.
 //!
-//! `tx sandbox create <name>` bootstraps the standard XDG directories for `TX_APPNAME=<name>`
+//! `tx dev create <name>` bootstraps the standard XDG directories for `TX_APPNAME=<name>`
 //! (overlaying any worktree-built binaries over the installed plugins, writing a clean
-//! `config.yaml` with zero remotes and isolated engine homes, and running `tx update` to generate
-//! a sandbox-local `tmux.conf`). Once created, both humans and agents interact with it using plain
-//! `TX_APPNAME=<name> tx ...` (or plain `tx ...` inside any session of `<name>`), without needing
-//! to know it is a sandbox.
+//! `config.yaml` with zero remotes, `assistant` disabled, and isolated engine homes, and running
+//! `tx update` to generate an instance-local `tmux.conf`). Once created, both humans and agents
+//! interact with it via plain `TX_APPNAME=<name> tx ...` (or plain `tx ...` inside any session of
+//! `<name>`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,12 +24,12 @@ use tx_core::host::user_config;
 use tx_core::plugin::{MANIFEST_FILE, Manifest, PLUGIN_API};
 use tx_core::sdk::TX_BIN_ENV;
 
-const METADATA_FILE: &str = "sandbox.json";
+const METADATA_FILE: &str = "dev-instance.json";
 
 const FAKE_ENGINE_MANIFEST: &str = "\
 api: 1
 id: engine-fake
-description: Stand-in engine for sandbox testing (zero auth, zero API calls).
+description: Stand-in engine for dev instance testing (zero auth, zero API calls).
 engine:
   kind: fake
   bin: engine-fake
@@ -42,9 +41,9 @@ const FAKE_ENGINE_SCRIPT: &str =
     include_str!("../../../tx-core/tests/fixtures/engine-fake/bin/engine-fake");
 
 pub const USAGE: &str = "\
-usage: tx sandbox <subcommand> ...
+usage: tx dev <subcommand> ...
 
-Once created, use the sandbox like any normal tx instance with `TX_APPNAME=<name> tx ...`
+Once created, use the instance like any normal tx server with `TX_APPNAME=<name> tx ...`
 (and plain `tx ...` inside any session of `<name>`).
 
 subcommands:
@@ -56,12 +55,7 @@ subcommands:
     --copy-config                  copy live config.yaml (with remotes: stripped)
     --fake-engine                  install zero-auth stand-in `fake` engine as default
     --engine-homes isolated|host   isolate engine config dirs via config.yaml env (default: isolated)
-    --clone REPO                   locally clone REPO into <data>/repos/ with origin removed (repeatable)
-  attach <name>                    attach terminal to <name>'s IDE (`TX_APPNAME=<name> tx ui attach`)
-  exec <name> [--] <tx-args...>    run sandbox's tx binary with inherited TX_*/TMUX scrubbed
-  clone <name> <repo>              locally clone <repo> into <name>'s repos/ with origin removed
-  refresh <name>                   re-sync overlaid binaries/plugins and re-run tx update
-  ls [--json]                      list sandboxes and their live status
+  ls [--json]                      list dev instances and their live status
   stop <name>                      stop all agents, watchers, and tmux server (keep files)
   rm <name>                        stop and delete all five XDG directories for <name>
 ";
@@ -75,7 +69,7 @@ pub enum EngineHomes {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SandboxMetadata {
+pub struct InstanceMetadata {
     pub version: u32,
     pub name: String,
     pub created_at: u64,
@@ -99,18 +93,17 @@ pub struct CreateOptions {
     pub copy_config: bool,
     pub fake_engine: bool,
     pub engine_homes: EngineHomes,
-    pub clones: Vec<PathBuf>,
 }
 
 pub fn run(arguments: &[String]) -> u8 {
     match dispatch(arguments) {
         Ok(code) => code,
         Err(Error::Usage(message)) => {
-            eprintln!("tx sandbox: {message}\n{USAGE}");
+            eprintln!("tx dev: {message}\n{USAGE}");
             2
         }
         Err(Error::Failed(message)) => {
-            eprintln!("tx sandbox: {message}");
+            eprintln!("tx dev: {message}");
             1
         }
     }
@@ -143,10 +136,6 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
             Ok(0)
         }
         "create" => command_create(rest),
-        "attach" => command_attach(rest),
-        "exec" => command_exec(rest),
-        "clone" => command_clone(rest),
-        "refresh" => command_refresh(rest),
         "ls" => command_ls(rest),
         "stop" => command_stop(rest),
         "rm" => command_rm(rest),
@@ -163,12 +152,12 @@ pub fn validate_name(name: &str) -> Result<(), String> {
             .all(|character| character.is_ascii_alphanumeric() || "_.-".contains(character))
     {
         return Err(format!(
-            "sandbox name {name:?} must match [A-Za-z0-9_.-]+ (valid TX_APPNAME)"
+            "instance name {name:?} must match [A-Za-z0-9_.-]+ (valid TX_APPNAME)"
         ));
     }
     if name == DEFAULT_APPNAME {
         return Err(format!(
-            "cannot use {DEFAULT_APPNAME:?} as a sandbox name (that is the live instance)"
+            "cannot use {DEFAULT_APPNAME:?} as a dev instance name (that is the live instance)"
         ));
     }
     Ok(())
@@ -191,7 +180,7 @@ fn directories_for(name: &str) -> Result<Directories, Error> {
     if socket.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
         let excess = socket.as_os_str().len() - MAX_SOCKET_PATH_BYTES;
         return Err(Error::failed(format!(
-            "tmux socket path {} is {} bytes (max {MAX_SOCKET_PATH_BYTES}); shorten the sandbox name by at least {excess} characters",
+            "tmux socket path {} is {} bytes (max {MAX_SOCKET_PATH_BYTES}); shorten the instance name by at least {excess} characters",
             socket.display(),
             socket.as_os_str().len()
         )));
@@ -226,24 +215,24 @@ fn metadata_path(directories: &Directories) -> PathBuf {
     directories.state.join(METADATA_FILE)
 }
 
-fn load_sandbox(name: &str) -> Result<(Directories, SandboxMetadata), Error> {
+fn load_instance(name: &str) -> Result<(Directories, InstanceMetadata), Error> {
     let directories = directories_for(name)?;
     let path = metadata_path(&directories);
     let text = std::fs::read_to_string(&path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             Error::failed(format!(
-                "sandbox {name:?} does not exist (create it with `tx sandbox create {name}`)"
+                "dev instance {name:?} does not exist (create it with `tx dev create {name}`)"
             ))
         } else {
             Error::failed(format!("{}: {error}", path.display()))
         }
     })?;
-    let metadata: SandboxMetadata = serde_json::from_str(&text)
+    let metadata: InstanceMetadata = serde_json::from_str(&text)
         .map_err(|error| Error::failed(format!("{}: {error}", path.display())))?;
     Ok((directories, metadata))
 }
 
-fn save_metadata(directories: &Directories, metadata: &SandboxMetadata) -> Result<(), Error> {
+fn save_metadata(directories: &Directories, metadata: &InstanceMetadata) -> Result<(), Error> {
     std::fs::create_dir_all(&directories.state)
         .map_err(|error| Error::failed(format!("{}: {error}", directories.state.display())))?;
     let path = metadata_path(directories);
@@ -409,7 +398,10 @@ struct SyncReport {
     skipped_plugins: Vec<String>,
 }
 
-fn sync_shipped(directories: &Directories, metadata: &SandboxMetadata) -> Result<SyncReport, Error> {
+fn sync_shipped(
+    directories: &Directories,
+    metadata: &InstanceMetadata,
+) -> Result<SyncReport, Error> {
     let shipped_dir = directories.data.join("shipped");
     std::fs::create_dir_all(&shipped_dir)
         .map_err(|error| Error::failed(format!("{}: {error}", shipped_dir.display())))?;
@@ -641,9 +633,10 @@ fn install_fake_engine(directories: &Directories) -> Result<(), Error> {
 }
 
 /// Writes `<config>/config.yaml`: clean defaults (or copied live config with `remotes:` stripped
-/// when `options.copy_config` is true), plus `env:` entries for isolated engine config dirs so
-/// plain `TX_APPNAME=<name> tx ...` isolates engines automatically without any wrapper.
-fn write_sandbox_config_yaml(
+/// when `options.copy_config` is true), `plugins.assistant.enabled: false` (when `assistant` is
+/// installed), and `env:` entries for isolated engine homes so plain `TX_APPNAME=<name> tx ...`
+/// works cleanly without any wrapper.
+fn write_instance_config_yaml(
     directories: &Directories,
     options: &CreateOptions,
     engine_env: &BTreeMap<String, PathBuf>,
@@ -737,7 +730,7 @@ fn write_sandbox_config_yaml(
     }
 
     let mut content = String::from(
-        "# Managed by `tx sandbox`. No remotes are copied by default; edit this file to add any.\n",
+        "# Managed by `tx dev`. No remotes are copied by default; edit this file to add any.\n",
     );
     if !document.is_empty() {
         let yaml = serde_norway::to_string(&document)
@@ -751,15 +744,15 @@ fn write_sandbox_config_yaml(
     Ok(())
 }
 
-fn write_sandbox_tmux_conf(directories: &Directories, name: &str) -> Result<(), Error> {
+fn write_instance_tmux_conf(directories: &Directories, name: &str) -> Result<(), Error> {
     let path = directories.config.join("tmux.conf");
     if path.exists() {
         return Ok(());
     }
     let text = format!(
-        "# tx sandbox visual indicator (keeps this server distinct from live tx-ide)\n\
-         set -g @tx-mark \"sandbox:{name}\"\n\
-         set -g status-left \"#[bg=colour214,fg=colour0,bold] sandbox:{name} #[default]\"\n"
+        "# tx dev visual indicator (keeps this server distinct from live tx-ide)\n\
+         set -g @tx-mark \"dev:{name}\"\n\
+         set -g status-left \"#[bg=colour214,fg=colour0,bold] dev:{name} #[default]\"\n"
     );
     std::fs::write(&path, text)
         .map_err(|error| Error::failed(format!("{}: {error}", path.display())))
@@ -772,7 +765,7 @@ fn init_scratch_repo(directories: &Directories) -> Result<PathBuf, Error> {
     }
     std::fs::create_dir_all(&repo)
         .map_err(|error| Error::failed(format!("{}: {error}", repo.display())))?;
-    std::fs::write(repo.join("README.md"), "# tx sandbox scratch repository\n")
+    std::fs::write(repo.join("README.md"), "# tx dev scratch repository\n")
         .map_err(|error| Error::failed(format!("{}: {error}", repo.display())))?;
     for args in [
         &["init", "-q", "-b", "main"][..],
@@ -785,10 +778,10 @@ fn init_scratch_repo(directories: &Directories) -> Result<PathBuf, Error> {
             .args(args)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "tx-sandbox")
-            .env("GIT_AUTHOR_EMAIL", "sandbox@tx.local")
-            .env("GIT_COMMITTER_NAME", "tx-sandbox")
-            .env("GIT_COMMITTER_EMAIL", "sandbox@tx.local")
+            .env("GIT_AUTHOR_NAME", "tx-dev")
+            .env("GIT_AUTHOR_EMAIL", "dev@tx.local")
+            .env("GIT_COMMITTER_NAME", "tx-dev")
+            .env("GIT_COMMITTER_EMAIL", "dev@tx.local")
             .output()
             .map_err(|error| Error::failed(format!("git {args:?}: {error}")))?;
         if !output.status.success() {
@@ -801,46 +794,9 @@ fn init_scratch_repo(directories: &Directories) -> Result<PathBuf, Error> {
     Ok(repo)
 }
 
-fn clone_repo_into_sandbox(directories: &Directories, source: &Path) -> Result<PathBuf, Error> {
-    let source = absolute_path(source.to_path_buf());
-    let base_name = source
-        .file_name()
-        .ok_or_else(|| Error::failed(format!("cannot name clone for {}", source.display())))?
-        .to_string_lossy()
-        .into_owned();
-    let repos_dir = directories.data.join("repos");
-    std::fs::create_dir_all(&repos_dir)
-        .map_err(|error| Error::failed(format!("{}: {error}", repos_dir.display())))?;
-    let mut destination = repos_dir.join(&base_name);
-    let mut suffix = 2u32;
-    while destination.exists() {
-        destination = repos_dir.join(format!("{base_name}-{suffix}"));
-        suffix += 1;
-    }
-    let output = Command::new("git")
-        .args(["clone", "--local", "--quiet"])
-        .arg(&source)
-        .arg(&destination)
-        .output()
-        .map_err(|error| Error::failed(format!("git clone {}: {error}", source.display())))?;
-    if !output.status.success() {
-        return Err(Error::failed(format!(
-            "git clone {}: {}",
-            source.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(&destination)
-        .args(["remote", "remove", "origin"])
-        .output();
-    Ok(destination)
-}
-
 /// Starts `program` against the standard XDG directories of `TX_APPNAME=<name>`, dropping `TMUX`,
 /// `TMUX_PANE`, and every inherited `TX_*` variable first.
-fn build_sandbox_command(program: &Path, name: &str) -> Command {
+fn build_instance_command(program: &Path, name: &str) -> Command {
     let mut command = Command::new(program);
     for (key, _) in std::env::vars_os() {
         if key == "TMUX" || key == "TMUX_PANE" || key.to_string_lossy().starts_with("TX_") {
@@ -851,8 +807,8 @@ fn build_sandbox_command(program: &Path, name: &str) -> Command {
     command
 }
 
-fn run_sandbox_update(metadata: &SandboxMetadata) -> Result<(), Error> {
-    let output = build_sandbox_command(&metadata.tx_bin, &metadata.name)
+fn run_instance_update(metadata: &InstanceMetadata) -> Result<(), Error> {
+    let output = build_instance_command(&metadata.tx_bin, &metadata.name)
         .arg("update")
         .stdin(Stdio::null())
         .output()
@@ -864,7 +820,7 @@ fn run_sandbox_update(metadata: &SandboxMetadata) -> Result<(), Error> {
         })?;
     if !output.status.success() {
         return Err(Error::failed(format!(
-            "sandbox `tx update` failed:\n{}{}",
+            "dev instance `tx update` failed:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         )));
@@ -878,16 +834,19 @@ fn dir_is_non_empty(path: &Path) -> bool {
         .is_some_and(|mut entries| entries.next().is_some())
 }
 
-fn create_sandbox(name: &str, options: &CreateOptions) -> Result<(Directories, SandboxMetadata), Error> {
+fn create_instance(
+    name: &str,
+    options: &CreateOptions,
+) -> Result<(Directories, InstanceMetadata), Error> {
     let directories = directories_for(name)?;
     if metadata_path(&directories).exists() {
         return Err(Error::failed(format!(
-            "sandbox {name:?} already exists (use `tx sandbox rm {name}` first or `tx sandbox refresh {name}`)"
+            "dev instance {name:?} already exists (use `tx dev rm {name}` first)"
         )));
     }
     if dir_is_non_empty(&directories.data) || dir_is_non_empty(&directories.config) {
         return Err(Error::failed(format!(
-            "non-sandbox instance already exists for TX_APPNAME={name} ({} / {}); choose another name",
+            "non-dev instance already exists for TX_APPNAME={name} ({} / {}); choose another name",
             directories.config.display(),
             directories.data.display()
         )));
@@ -932,7 +891,7 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<(Directories, S
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
 
-    let mut metadata = SandboxMetadata {
+    let mut metadata = InstanceMetadata {
         version: 1,
         name: name.to_owned(),
         created_at,
@@ -957,9 +916,9 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<(Directories, S
 
     let (engine_env, unisolated_engines) = discover_engine_homes(&directories, options.engine_homes)?;
 
-    write_sandbox_tmux_conf(&directories, name)?;
-    write_sandbox_config_yaml(&directories, options, &engine_env, true)?;
-    run_sandbox_update(&metadata)?;
+    write_instance_tmux_conf(&directories, name)?;
+    write_instance_config_yaml(&directories, options, &engine_env, true)?;
+    run_instance_update(&metadata)?;
 
     if options.fake_engine {
         let has_developer = directories
@@ -967,16 +926,11 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<(Directories, S
             .join("harness/agents/developer.md")
             .is_file();
         if !has_developer {
-            write_sandbox_config_yaml(&directories, options, &engine_env, false)?;
+            write_instance_config_yaml(&directories, options, &engine_env, false)?;
         }
     }
 
     let scratch = init_scratch_repo(&directories)?;
-    let mut cloned = Vec::new();
-    for repo in &options.clones {
-        cloned.push(clone_repo_into_sandbox(&directories, repo)?);
-    }
-
     save_metadata(&directories, &metadata)?;
 
     let overlay_summary = if metadata.overlaid_bins.is_empty() {
@@ -994,15 +948,12 @@ fn create_sandbox(name: &str, options: &CreateOptions) -> Result<(Directories, S
         "tx".to_owned()
     };
     eprintln!(
-        "sandbox {name}: ready ({overlay_summary}; {} plugins; remotes: none)",
+        "dev instance {name}: ready ({overlay_summary}; {} plugins; remotes: none)",
         report.installed_plugins
     );
     eprintln!("  use:     TX_APPNAME={name} {tx_cmd} ...");
     eprintln!("  attach:  TX_APPNAME={name} {tx_cmd} ui attach");
     eprintln!("  scratch: {}", scratch.display());
-    for repo in cloned {
-        eprintln!("  cloned:  {}", repo.display());
-    }
     if !unisolated_engines.is_empty() {
         eprintln!(
             "  note:    engines without config_dir_env still use $HOME: {}",
@@ -1075,10 +1026,6 @@ fn command_create(arguments: &[String]) -> Result<u8, Error> {
                 };
                 index += 2;
             }
-            "--clone" => {
-                options.clones.push(PathBuf::from(next_value(word, index)?));
-                index += 2;
-            }
             other if other.starts_with('-') => {
                 return Err(Error::usage(format!("create: unknown flag {other:?}")));
             }
@@ -1093,77 +1040,9 @@ fn command_create(arguments: &[String]) -> Result<u8, Error> {
             }
         }
     }
-    let name = name.ok_or_else(|| Error::usage("create needs a sandbox name"))?;
-    let (directories, _) = create_sandbox(&name, &options)?;
+    let name = name.ok_or_else(|| Error::usage("create needs an instance name"))?;
+    let (directories, _) = create_instance(&name, &options)?;
     println!("{}", directories.data.display());
-    Ok(0)
-}
-
-fn command_attach(arguments: &[String]) -> Result<u8, Error> {
-    let [name] = arguments else {
-        return Err(Error::usage("attach takes exactly one sandbox name"));
-    };
-    let (_, metadata) = load_sandbox(name)?;
-    let error = build_sandbox_command(&metadata.tx_bin, &metadata.name)
-        .args(["ui", "attach"])
-        .exec();
-    Err(Error::failed(format!(
-        "cannot exec {} ui attach: {error}",
-        metadata.tx_bin.display()
-    )))
-}
-
-fn command_exec(arguments: &[String]) -> Result<u8, Error> {
-    let Some((name, rest)) = arguments.split_first() else {
-        return Err(Error::usage("exec needs a sandbox name and tx arguments"));
-    };
-    let rest = if rest.first().map(String::as_str) == Some("--") {
-        &rest[1..]
-    } else {
-        rest
-    };
-    if rest.is_empty() {
-        return Err(Error::usage("exec needs a tx verb and arguments"));
-    }
-    let (_, metadata) = load_sandbox(name)?;
-    let error = build_sandbox_command(&metadata.tx_bin, &metadata.name)
-        .args(rest)
-        .exec();
-    Err(Error::failed(format!(
-        "cannot exec {}: {error}",
-        metadata.tx_bin.display()
-    )))
-}
-
-fn command_clone(arguments: &[String]) -> Result<u8, Error> {
-    let [name, repo] = arguments else {
-        return Err(Error::usage("clone takes <name> <repo>"));
-    };
-    let (directories, _) = load_sandbox(name)?;
-    let cloned = clone_repo_into_sandbox(&directories, Path::new(repo))?;
-    println!("{}", cloned.display());
-    Ok(0)
-}
-
-fn command_refresh(arguments: &[String]) -> Result<u8, Error> {
-    let [name] = arguments else {
-        return Err(Error::usage("refresh takes exactly one sandbox name"));
-    };
-    let (directories, mut metadata) = load_sandbox(name)?;
-    let report = sync_shipped(&directories, &metadata)?;
-    metadata.tx_bin = report.tx_bin;
-    metadata.overlaid_bins = report.overlaid_bins;
-    run_sandbox_update(&metadata)?;
-    save_metadata(&directories, &metadata)?;
-    let overlaid = if metadata.overlaid_bins.is_empty() {
-        "none".to_owned()
-    } else {
-        metadata.overlaid_bins.join(", ")
-    };
-    println!(
-        "refreshed sandbox {name} ({} plugins; overlaid: {overlaid})",
-        report.installed_plugins
-    );
     Ok(0)
 }
 
@@ -1184,8 +1063,8 @@ fn server_running(directories: &Directories) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn running_agent_ids(metadata: &SandboxMetadata) -> Vec<String> {
-    let output = build_sandbox_command(&metadata.tx_bin, &metadata.name)
+fn running_agent_ids(metadata: &InstanceMetadata) -> Vec<String> {
+    let output = build_instance_command(&metadata.tx_bin, &metadata.name)
         .args(["ls", "--json"])
         .stdin(Stdio::null())
         .output();
@@ -1210,14 +1089,14 @@ fn command_ls(arguments: &[String]) -> Result<u8, Error> {
         _ => return Err(Error::usage("ls takes optional --json")),
     };
     let state_base = state_base_dir();
-    let mut sandboxes = Vec::new();
+    let mut instances = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&state_base) {
         for entry in entries.flatten() {
             let path = entry.path().join(METADATA_FILE);
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(metadata) = serde_json::from_str::<SandboxMetadata>(&text) else {
+            let Ok(metadata) = serde_json::from_str::<InstanceMetadata>(&text) else {
                 continue;
             };
             let Ok(directories) = directories_for(&metadata.name) else {
@@ -1229,13 +1108,13 @@ fn command_ls(arguments: &[String]) -> Result<u8, Error> {
             } else {
                 0
             };
-            sandboxes.push((directories, metadata, running, agents));
+            instances.push((directories, metadata, running, agents));
         }
     }
-    sandboxes.sort_by(|left, right| left.1.name.cmp(&right.1.name));
+    instances.sort_by(|left, right| left.1.name.cmp(&right.1.name));
 
     if json {
-        let rows: Vec<serde_json::Value> = sandboxes
+        let rows: Vec<serde_json::Value> = instances
             .iter()
             .map(|(directories, metadata, running, agents)| {
                 serde_json::json!({
@@ -1258,16 +1137,16 @@ fn command_ls(arguments: &[String]) -> Result<u8, Error> {
             .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&rows).expect("serialize sandbox list")
+            serde_json::to_string_pretty(&rows).expect("serialize dev instance list")
         );
         return Ok(0);
     }
 
-    if sandboxes.is_empty() {
-        println!("no sandboxes");
+    if instances.is_empty() {
+        println!("no dev instances");
         return Ok(0);
     }
-    for (directories, metadata, running, agents) in sandboxes {
+    for (directories, metadata, running, agents) in instances {
         let status = if running {
             format!("running ({agents} agents)")
         } else {
@@ -1300,7 +1179,7 @@ fn stop_remote_watchers(directories: &Directories) {
         if let Ok(pid) = text.trim().parse::<libc::pid_t>()
             && pid > 0
         {
-            // SAFETY: sending SIGTERM to the sandbox's own recorded artifact watcher PID.
+            // SAFETY: sending SIGTERM to the instance's own recorded artifact watcher PID.
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -1309,10 +1188,10 @@ fn stop_remote_watchers(directories: &Directories) {
     }
 }
 
-fn stop_sandbox_instance(directories: &Directories, metadata: &SandboxMetadata) -> Result<(), Error> {
+fn stop_dev_instance(directories: &Directories, metadata: &InstanceMetadata) -> Result<(), Error> {
     if server_running(directories) {
         for agent_id in running_agent_ids(metadata) {
-            let _ = build_sandbox_command(&metadata.tx_bin, &metadata.name)
+            let _ = build_instance_command(&metadata.tx_bin, &metadata.name)
                 .args(["stop", &agent_id])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1338,20 +1217,20 @@ fn stop_sandbox_instance(directories: &Directories, metadata: &SandboxMetadata) 
 
 fn command_stop(arguments: &[String]) -> Result<u8, Error> {
     let [name] = arguments else {
-        return Err(Error::usage("stop takes exactly one sandbox name"));
+        return Err(Error::usage("stop takes exactly one instance name"));
     };
-    let (directories, metadata) = load_sandbox(name)?;
-    stop_sandbox_instance(&directories, &metadata)?;
-    println!("stopped sandbox {name}");
+    let (directories, metadata) = load_instance(name)?;
+    stop_dev_instance(&directories, &metadata)?;
+    println!("stopped dev instance {name}");
     Ok(0)
 }
 
 fn command_rm(arguments: &[String]) -> Result<u8, Error> {
     let [name] = arguments else {
-        return Err(Error::usage("rm takes exactly one sandbox name"));
+        return Err(Error::usage("rm takes exactly one instance name"));
     };
-    let (directories, metadata) = load_sandbox(name)?;
-    stop_sandbox_instance(&directories, &metadata)?;
+    let (directories, metadata) = load_instance(name)?;
+    stop_dev_instance(&directories, &metadata)?;
     for dir in [
         &directories.config,
         &directories.data,
@@ -1364,7 +1243,7 @@ fn command_rm(arguments: &[String]) -> Result<u8, Error> {
                 .map_err(|error| Error::failed(format!("remove {}: {error}", dir.display())))?;
         }
     }
-    println!("removed sandbox {name}");
+    println!("removed dev instance {name}");
     Ok(0)
 }
 
@@ -1374,7 +1253,7 @@ mod tests {
 
     #[test]
     fn name_validation_accepts_tx_appnames_and_rejects_live_or_escapes() {
-        for good in ["test", "qa-42", "my.sandbox_1", "A"] {
+        for good in ["test", "qa-42", "my.dev_1", "A"] {
             assert!(validate_name(good).is_ok(), "{good:?}");
         }
         for bad in ["", ".", "..", "../escape", "a b", "a/b", DEFAULT_APPNAME] {

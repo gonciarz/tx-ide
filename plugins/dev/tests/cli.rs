@@ -1,7 +1,7 @@
-//! End-to-end tests for the `sandbox` plugin: `tx sandbox create <name>` bootstraps the standard
-//! XDG directories for `TX_APPNAME=<name>`, and both humans and agents then interact with it via
-//! plain `TX_APPNAME=<name> tx ...` with zero wrapper, zero live leakage, zero copied remotes,
-//! worktree binary overlay, and isolated engine config homes.
+//! End-to-end tests for the `dev` plugin: `tx dev create <name>` bootstraps the standard XDG
+//! directories for `TX_APPNAME=<name>`, and both humans and agents then use plain
+//! `TX_APPNAME=<name> tx ...` with zero wrapper, zero live leakage, zero copied remotes,
+//! `assistant` disabled by default, worktree binary overlays, and isolated engine homes.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,9 +34,9 @@ fn wait_for_file(path: &Path) -> String {
     panic!("{} never appeared", path.display());
 }
 
-fn run_sandbox(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+fn run_dev(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     let xdg = xdg_env(cli);
-    let mut full_args = vec!["sandbox"];
+    let mut full_args = vec!["dev"];
     full_args.extend_from_slice(args);
     let mut env: Vec<(&str, &str)> = xdg
         .iter()
@@ -53,8 +53,8 @@ fn run_sandbox(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// Runs plain `TX_APPNAME=<name> tx <args...>` directly (no `tx sandbox` wrapper!) from an
-/// environment that still carries inherited live `tx-ide` variables.
+/// Runs plain `TX_APPNAME=<name> tx <args...>` directly from an environment that still carries
+/// inherited live `tx-ide` variables.
 fn run_as_appname(cli: &Cli, name: &str, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     let xdg = xdg_env(cli);
     let mut command = Command::new(tx_tests::tx_bin());
@@ -95,7 +95,7 @@ fn run_as_appname(cli: &Cli, name: &str, args: &[&str], extra_env: &[(&str, &str
 fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     tx_tests::require_tmux!();
     tx_tests::require_python3!();
-    let cli = Cli::with_plugins(&["sandbox"]);
+    let cli = Cli::with_plugins(&["dev"]);
 
     let live_env = [
         ("TX_ORIGIN_APPNAME", "tx-ide"),
@@ -105,7 +105,7 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     ];
 
     let data_dir = PathBuf::from(
-        run_sandbox(
+        run_dev(
             &cli,
             &["create", "alpha", "--installed", "--fake-engine"],
             &live_env,
@@ -115,12 +115,11 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     );
     let xdg = cli.dir.path().join("xdg");
     assert_eq!(data_dir, xdg.join("data/alpha"));
-    assert!(xdg.join("state/alpha/sandbox.json").is_file());
+    assert!(xdg.join("state/alpha/dev-instance.json").is_file());
     assert!(xdg.join("data/alpha/update-version").is_file());
     assert!(xdg.join("config/alpha/tmux.conf").is_file());
     assert!(xdg.join("data/alpha/repos/scratch/.git").is_dir());
 
-    // Use plain `TX_APPNAME=alpha tx ...` directly — no `tx sandbox` wrapper!
     let scratch = data_dir.join("repos/scratch");
     run_as_appname(
         &cli,
@@ -138,11 +137,9 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
         &[],
     );
 
-    // Live core must have zero agents.
     let live_agents: serde_json::Value = serde_json::from_str(&cli.ok(&["ls", "--json"])).unwrap();
     assert!(live_agents.as_array().unwrap().is_empty(), "{live_agents}");
 
-    // Sandbox sees its own agent, and the agent's env belongs strictly to `alpha`.
     let shown: serde_json::Value =
         serde_json::from_str(&run_as_appname(&cli, "alpha", &["show", "probe"], &[])).unwrap();
     let worktree = PathBuf::from(shown["working_directory"].as_str().unwrap());
@@ -159,24 +156,21 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
         Some(&"00000000-0000-4000-8000-000000000099")
     );
 
-    // `ls --json` reports `alpha` running with 1 agent.
     let listed: serde_json::Value =
-        serde_json::from_str(&run_sandbox(&cli, &["ls", "--json"], &live_env)).unwrap();
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &live_env)).unwrap();
     let rows = listed.as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "alpha");
     assert_eq!(rows[0]["running"], true);
     assert_eq!(rows[0]["agents"], 1);
 
-    // `stop` stops the server but preserves files on disk.
-    run_sandbox(&cli, &["stop", "alpha"], &live_env);
-    assert!(xdg.join("state/alpha/sandbox.json").is_file());
+    run_dev(&cli, &["stop", "alpha"], &live_env);
+    assert!(xdg.join("state/alpha/dev-instance.json").is_file());
     let after_stop: serde_json::Value =
-        serde_json::from_str(&run_sandbox(&cli, &["ls", "--json"], &live_env)).unwrap();
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &live_env)).unwrap();
     assert_eq!(after_stop[0]["running"], false);
 
-    // `rm` removes all five XDG directories for `alpha`.
-    run_sandbox(&cli, &["rm", "alpha"], &live_env);
+    run_dev(&cli, &["rm", "alpha"], &live_env);
     assert!(!xdg.join("config/alpha").exists());
     assert!(!xdg.join("data/alpha").exists());
     assert!(!xdg.join("state/alpha").exists());
@@ -185,18 +179,18 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
 }
 
 #[test]
-fn two_sandboxes_do_not_pollute_each_other() {
+fn two_dev_instances_do_not_pollute_each_other() {
     tx_tests::require_tmux!();
     tx_tests::require_python3!();
-    let cli = Cli::with_plugins(&["sandbox"]);
+    let cli = Cli::with_plugins(&["dev"]);
 
     let one_data = PathBuf::from(
-        run_sandbox(&cli, &["create", "one", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "one", "--installed", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
     let two_data = PathBuf::from(
-        run_sandbox(&cli, &["create", "two", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "two", "--installed", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
@@ -234,29 +228,36 @@ fn two_sandboxes_do_not_pollute_each_other() {
         serde_json::from_str(&run_as_appname(&cli, "two", &["show", "worker"], &[])).unwrap();
     assert_ne!(one_record["id"], two_record["id"]);
 
-    run_sandbox(&cli, &["stop", "one"], &[]);
+    run_dev(&cli, &["stop", "one"], &[]);
     let two_ls: serde_json::Value =
         serde_json::from_str(&run_as_appname(&cli, "two", &["ls", "--json"], &[])).unwrap();
     assert_eq!(two_ls.as_array().unwrap().len(), 1);
 
-    run_sandbox(&cli, &["rm", "one"], &[]);
-    run_sandbox(&cli, &["rm", "two"], &[]);
+    run_dev(&cli, &["rm", "one"], &[]);
+    run_dev(&cli, &["rm", "two"], &[]);
 }
 
 #[test]
-fn remotes_are_never_copied_from_live_config() {
-    let cli = Cli::with_plugins(&["sandbox"]);
+fn remotes_are_never_copied_and_assistant_is_disabled_by_default() {
+    let cli = Cli::with_plugins(&["dev"]);
+    tx_tests::write_plugin(
+        &cli.plugin_dirs[0],
+        "assistant",
+        "api: 1\nid: assistant\ndescription: Stub assistant.\n",
+        &[],
+    );
     cli.write_yaml(
         "theme: tokyo-night\nremotes:\n  vps-wiktor: wiktor@vps.invalid\n  studio:\n    ssh: studio.invalid\n    tag: mac\n",
     );
 
-    run_sandbox(&cli, &["create", "safe", "--installed"], &[]);
+    run_dev(&cli, &["create", "safe", "--installed"], &[]);
     let xdg = cli.dir.path().join("xdg");
     let safe_config =
         tx_core::host::user_config::load(&xdg.join("config/safe/config.yaml")).unwrap();
     assert!(safe_config.remotes.is_empty(), "{:?}", safe_config.remotes);
+    assert!(!tx_core::host::user_config::entries(&safe_config.plugins)["assistant"].enabled);
 
-    run_sandbox(&cli, &["create", "copied", "--installed", "--copy-config"], &[]);
+    run_dev(&cli, &["create", "copied", "--installed", "--copy-config"], &[]);
     let copied_config =
         tx_core::host::user_config::load(&xdg.join("config/copied/config.yaml")).unwrap();
     assert_eq!(copied_config.theme.name, "tokyo-night");
@@ -265,20 +266,20 @@ fn remotes_are_never_copied_from_live_config() {
         "{:?}",
         copied_config.remotes
     );
+    assert!(!tx_core::host::user_config::entries(&copied_config.plugins)["assistant"].enabled);
 
-    run_sandbox(&cli, &["rm", "safe"], &[]);
-    run_sandbox(&cli, &["rm", "copied"], &[]);
+    run_dev(&cli, &["rm", "safe"], &[]);
+    run_dev(&cli, &["rm", "copied"], &[]);
 }
 
 #[test]
-fn engine_homes_are_isolated_via_config_yaml_even_under_plain_tx_appname() {
+fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
     tx_tests::require_tmux!();
     tx_tests::require_python3!();
-    let cli = Cli::with_plugins(&["sandbox"]);
+    let cli = Cli::with_plugins(&["dev"]);
 
-    let shipped_root = &cli.plugin_dirs[0];
     tx_tests::write_plugin(
-        shipped_root,
+        &cli.plugin_dirs[0],
         "engine-synth",
         "api: 1\nid: engine-synth\ndescription: Synthetic engine.\n\
          engine:\n  kind: synth\n  bin: synth-bin\n  config_dir_env: SYNTH_ENGINE_HOME\n",
@@ -286,13 +287,12 @@ fn engine_homes_are_isolated_via_config_yaml_even_under_plain_tx_appname() {
     );
 
     let iso_data = PathBuf::from(
-        run_sandbox(&cli, &["create", "iso", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "iso", "--installed", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
     let expected_home = cli.dir.path().join("xdg/state/iso/engines/synth");
 
-    // Plain `TX_APPNAME=iso tx create ...` automatically injects SYNTH_ENGINE_HOME from config.yaml!
     run_as_appname(
         &cli,
         "iso",
@@ -317,8 +317,7 @@ fn engine_homes_are_isolated_via_config_yaml_even_under_plain_tx_appname() {
         "{env_text}"
     );
 
-    // With `--engine-homes host`, config.yaml has no SYNTH_ENGINE_HOME override.
-    run_sandbox(
+    run_dev(
         &cli,
         &["create", "hostmode", "--installed", "--engine-homes", "host"],
         &[],
@@ -328,13 +327,13 @@ fn engine_homes_are_isolated_via_config_yaml_even_under_plain_tx_appname() {
             .unwrap();
     assert!(!host_config.env.contains_key("SYNTH_ENGINE_HOME"));
 
-    run_sandbox(&cli, &["rm", "iso"], &[]);
-    run_sandbox(&cli, &["rm", "hostmode"], &[]);
+    run_dev(&cli, &["rm", "iso"], &[]);
+    run_dev(&cli, &["rm", "hostmode"], &[]);
 }
 
 #[test]
-fn worktree_overlay_uses_built_binaries_and_clone_strips_origin() {
-    let cli = Cli::with_plugins(&["sandbox"]);
+fn worktree_overlay_picks_up_built_binaries() {
+    let cli = Cli::with_plugins(&["dev"]);
 
     let fake_repo = cli.dir.path().join("fake-repo");
     std::fs::create_dir_all(fake_repo.join("tx-core")).unwrap();
@@ -361,11 +360,11 @@ fn worktree_overlay_uses_built_binaries_and_clone_strips_origin() {
     )
     .unwrap();
 
-    run_sandbox(
+    run_dev(
         &cli,
         &[
             "create",
-            "dev",
+            "dev1",
             "--from-repo",
             fake_repo.to_str().unwrap(),
             "--profile",
@@ -373,44 +372,23 @@ fn worktree_overlay_uses_built_binaries_and_clone_strips_origin() {
         ],
         &[],
     );
-    assert_eq!(run_as_appname(&cli, "dev", &["hello"], &[]).trim(), "overlaid-v1");
+    assert_eq!(run_as_appname(&cli, "dev1", &["hello"], &[]).trim(), "overlaid-v1");
 
     let listed: serde_json::Value =
-        serde_json::from_str(&run_sandbox(&cli, &["ls", "--json"], &[])).unwrap();
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &[])).unwrap();
     assert_eq!(listed[0]["overlaid_bins"], serde_json::json!(["tx-hello"]));
 
-    // Updating the overlaid binary in target/debug takes effect immediately via symlink.
     std::fs::write(&binary, "#!/bin/sh\necho overlaid-v2\n").unwrap();
-    assert_eq!(run_as_appname(&cli, "dev", &["hello"], &[]).trim(), "overlaid-v2");
+    assert_eq!(run_as_appname(&cli, "dev1", &["hello"], &[]).trim(), "overlaid-v2");
 
-    // `clone` makes a local clone with `origin` removed so nothing can push to the host repo.
-    let host_repo = cli.repository("host-repo");
-    let cloned = PathBuf::from(
-        run_sandbox(&cli, &["clone", "dev", host_repo.to_str().unwrap()], &[])
-            .trim()
-            .to_owned(),
-    );
-    assert!(cloned.join(".git").is_dir());
-    let remotes = Command::new("git")
-        .arg("-C")
-        .arg(&cloned)
-        .arg("remote")
-        .output()
-        .unwrap();
-    assert!(
-        String::from_utf8_lossy(&remotes.stdout).trim().is_empty(),
-        "origin should be stripped: {}",
-        String::from_utf8_lossy(&remotes.stdout)
-    );
-
-    run_sandbox(&cli, &["rm", "dev"], &[]);
+    run_dev(&cli, &["rm", "dev1"], &[]);
 }
 
 #[test]
-fn ui_sandbox_generates_tmux_conf_pointing_only_at_sandbox() {
-    let cli = Cli::with_plugins(&["sandbox", "ui"]);
+fn ui_dev_instance_generates_tmux_conf_pointing_only_at_instance() {
+    let cli = Cli::with_plugins(&["dev", "ui"]);
     let data_dir = PathBuf::from(
-        run_sandbox(&cli, &["create", "uitest", "--installed"], &[])
+        run_dev(&cli, &["create", "uitest", "--installed"], &[])
             .trim()
             .to_owned(),
     );
@@ -421,7 +399,7 @@ fn ui_sandbox_generates_tmux_conf_pointing_only_at_sandbox() {
     );
     assert!(
         !tmux_conf.contains(&cli.state().to_string_lossy().into_owned()),
-        "sandbox tmux.conf must never reference the live state dir:\n{tmux_conf}"
+        "dev instance tmux.conf must never reference the live state dir:\n{tmux_conf}"
     );
     assert!(
         tmux_conf.contains(&format!(
@@ -430,19 +408,19 @@ fn ui_sandbox_generates_tmux_conf_pointing_only_at_sandbox() {
         )),
         "{tmux_conf}"
     );
-    run_sandbox(&cli, &["rm", "uitest"], &[]);
+    run_dev(&cli, &["rm", "uitest"], &[]);
 }
 
 #[test]
 fn refuses_to_touch_live_tx_ide() {
-    let cli = Cli::with_plugins(&["sandbox"]);
+    let cli = Cli::with_plugins(&["dev"]);
     let xdg = xdg_env(&cli);
     let env: Vec<(&str, &str)> = xdg
         .iter()
         .map(|(key, value)| (*key, value.to_str().unwrap()))
         .collect();
     for verb in ["create", "stop", "rm"] {
-        let output = cli.run(&["sandbox", verb, "tx-ide"], &env, "");
+        let output = cli.run(&["dev", verb, "tx-ide"], &env, "");
         assert_eq!(output.status.code(), Some(2), "{verb}: {output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("cannot use \"tx-ide\""),
@@ -450,45 +428,4 @@ fn refuses_to_touch_live_tx_ide() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-}
-
-#[test]
-fn assistant_is_disabled_by_default_and_exec_scrubs_inherited_env() {
-    let cli = Cli::with_plugins(&["sandbox"]);
-    // Install a stub `assistant` plugin in the live plugin root so the sandbox sees it.
-    tx_tests::write_plugin(
-        &cli.plugin_dirs[0],
-        "assistant",
-        "api: 1\nid: assistant\ndescription: Stub assistant.\n",
-        &[],
-    );
-
-    run_sandbox(&cli, &["create", "noassist", "--installed"], &[]);
-    let config =
-        tx_core::host::user_config::load(&cli.dir.path().join("xdg/config/noassist/config.yaml"))
-            .unwrap();
-    let entries = tx_core::host::user_config::entries(&config.plugins);
-    assert!(
-        !entries["assistant"].enabled,
-        "assistant should be disabled by default in sandboxes"
-    );
-
-    // `tx sandbox exec` scrubs inherited live TX_* variables even without TX_ORIGIN_APPNAME
-    // (protecting un-rebased worktree binaries).
-    let live_without_origin = [
-        ("TX_APPNAME", "tx-ide"),
-        ("TX_SESSION_ID", "00000000-0000-4000-8000-000000000099"),
-        ("TMUX", "/tmp/fake-live.sock,123,0"),
-    ];
-    let config_path = run_sandbox(
-        &cli,
-        &["exec", "noassist", "--", "config", "--path"],
-        &live_without_origin,
-    );
-    assert_eq!(
-        PathBuf::from(config_path.trim()),
-        cli.dir.path().join("xdg/config/noassist/config.yaml")
-    );
-
-    run_sandbox(&cli, &["rm", "noassist"], &[]);
 }

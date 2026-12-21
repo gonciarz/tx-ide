@@ -33,7 +33,7 @@ use super::cache::TranscriptCache;
 use super::clock;
 use super::metadata::Metadata;
 use super::rows::{BLURB_CAP, EV_TEXT, Kind, Row, cap, milestone_label};
-use super::turns::Turns;
+use super::turns::{Activities, ActivityKind, ActivitySpan, Turns};
 
 pub const ASSISTANT_NAME: &str = "tx-assistant";
 pub const SEG_GAP_MIN: f64 = 180.0;
@@ -120,6 +120,8 @@ pub struct Lane {
     /// Exact turn spans (the agent held the floor), minutes, merged across the lane's
     /// transcripts; a live turn runs to `now`. Not in the reference payload.
     pub work: Vec<(f64, f64)>,
+    /// Background shell, subagent, and operator-wait spans, window minutes, sorted by start.
+    pub activities: Vec<ActivitySpan>,
     pub events: Vec<Event>,
     /// Every parsed row, time-sorted; epoch seconds.
     pub rows: Vec<Row>,
@@ -251,6 +253,17 @@ impl Payload {
                             .collect(),
                     ),
                 );
+                if !lane.activities.is_empty() {
+                    object.insert(
+                        "activities".into(),
+                        Value::Array(
+                            lane.activities
+                                .iter()
+                                .map(|span| json!([span.kind.as_str(), span.start, span.end]))
+                                .collect(),
+                        ),
+                    );
+                }
                 object.insert("waiting".into(), Value::Bool(lane.waiting));
                 if let Some(waiting_on) = lane.waiting_on {
                     object.insert("waiting_on".into(), json!(waiting_on));
@@ -340,6 +353,22 @@ impl Payload {
                 Some(work_value) => parse_spans(Some(work_value)),
                 None => fsegs.clone(),
             };
+            let activities = session
+                .get("activities")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|entry| {
+                            let fields = entry.as_array()?;
+                            let kind = ActivityKind::parse(fields.first()?.as_str()?)?;
+                            let start = fields.get(1)?.as_f64()? + shift;
+                            let end = fields.get(2)?.as_f64()? + shift;
+                            Some(ActivitySpan { kind, start, end })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let metadata = session
                 .get("metadata")
                 .and_then(Value::as_object)
@@ -420,6 +449,7 @@ impl Payload {
                 segs,
                 fsegs,
                 work,
+                activities,
                 events,
                 rows: Vec::new(),
             });
@@ -541,6 +571,200 @@ fn work_spans(
         .filter(|(_, close)| minutes(*close) >= 0.0)
         .map(|(start, close)| (round2(minutes(start).max(0.0)), round2(minutes(close))))
         .collect()
+}
+
+/// Live counts of active background tasks reported on the agent record (`waiting_on` plus
+/// engine `active_shells` / `active_subagents`).
+fn live_activity_counts(primary: &Agent, live: bool) -> (bool, u32, u32) {
+    if !live {
+        return (false, 0, 0);
+    }
+    let waiting_on = (primary.state == LlmEngineState::Waiting)
+        .then_some(primary.waiting_on)
+        .flatten();
+    let operator = primary.needs_operator();
+    let engine_list_len = |key: &str| -> u32 {
+        primary
+            .ext
+            .get(primary.engine.as_str())
+            .and_then(|block| block.get(key))
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len() as u32)
+    };
+    let shells = waiting_on
+        .map_or(0, |value| value.shells)
+        .max(engine_list_len(tx_core::engine::ACTIVE_SHELLS_KEY));
+    let subagents = waiting_on
+        .map_or(0, |value| value.subagents)
+        .max(engine_list_len("active_subagents"));
+    (operator, shells, subagents)
+}
+
+/// The lane's background shell, subagent, and operator-wait spans in window minutes.
+fn activity_spans(
+    activity_logs: &[Activities],
+    primary: &Agent,
+    live: bool,
+    end: f64,
+    now: f64,
+    minutes: &impl Fn(f64) -> f64,
+) -> Vec<ActivitySpan> {
+    let (live_operator, live_shells, live_subagents) = live_activity_counts(primary, live);
+    let mut spans: Vec<ActivitySpan> = Vec::new();
+    let mut open_operator = 0u32;
+    let mut open_shells = 0u32;
+    let mut open_subagents = 0u32;
+
+    for log in activity_logs {
+        spans.extend(log.spans.iter().cloned());
+        for open in log.open.values() {
+            let live_confirmed = match open.kind {
+                ActivityKind::Operator => {
+                    open_operator += 1;
+                    live_operator
+                }
+                ActivityKind::Shell => {
+                    open_shells += 1;
+                    live_shells > 0
+                }
+                ActivityKind::Subagent => {
+                    open_subagents += 1;
+                    live_subagents > 0
+                }
+            };
+            let close = if live_confirmed {
+                end.min(now)
+            } else {
+                end.min(log.last_at + HOLD_CAP_S).min(now)
+            };
+            if close > open.start {
+                spans.push(ActivitySpan {
+                    kind: open.kind,
+                    start: open.start,
+                    end: close,
+                });
+            }
+        }
+    }
+
+    // If live hooks report waiting_on before the transcript flushes a matching open entry,
+    // synthesize the missing active span(s) from the record's latest activity timestamp to now.
+    let synthetic_start = primary
+        .last_activity_at
+        .unwrap_or(primary.last_modified_at)
+        .min(now);
+    if now > synthetic_start {
+        if live_operator && open_operator == 0 {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Operator,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+        for _ in open_shells..live_shells {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Shell,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+        for _ in open_subagents..live_subagents {
+            spans.push(ActivitySpan {
+                kind: ActivityKind::Subagent,
+                start: synthetic_start,
+                end: now,
+            });
+        }
+    }
+
+    let mut converted: Vec<ActivitySpan> = spans
+        .into_iter()
+        .filter(|span| minutes(span.end) >= 0.0 && span.end > span.start)
+        .map(|span| ActivitySpan {
+            kind: span.kind,
+            start: round2(minutes(span.start).max(0.0)),
+            end: round2(minutes(span.end)),
+        })
+        .collect();
+    converted.sort_by(|left, right| {
+        left.start
+            .total_cmp(&right.start)
+            .then_with(|| left.end.total_cmp(&right.end))
+    });
+    converted
+}
+
+/// Maximum extra sub-rows beneath a lane's primary row.
+pub const MAX_SUBROWS: usize = 4;
+/// Overlap tolerance in minutes (~9 s) so a background task launched at the end of a turn
+/// right before the agent goes idle stays compact on the primary row.
+pub const CONCURRENT_OVERLAP_MINUTES: f64 = 0.15;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackedLane {
+    /// Spans rendered on Row 0 (operator waits + non-overlapping shell/subagent waits).
+    pub primary: Vec<ActivitySpan>,
+    /// Stacked sub-rows (Row 1..=MAX_SUBROWS) for overlapping background tasks.
+    pub subrows: Vec<Vec<ActivitySpan>>,
+    /// Count of overlapping spans omitted past `MAX_SUBROWS`.
+    pub overflow: usize,
+}
+
+fn overlaps_substantially(left_start: f64, left_end: f64, right_start: f64, right_end: f64) -> bool {
+    let overlap = left_end.min(right_end) - left_start.max(right_start);
+    overlap > CONCURRENT_OVERLAP_MINUTES
+}
+
+/// Packs a lane's visible activity spans into Row 0 (when sequential) and stacked sub-rows
+/// (when overlapping with agent work or with another background task).
+pub fn pack_lane_activities(
+    work: &[(f64, f64)],
+    activities: &[ActivitySpan],
+    window_start: f64,
+    now: f64,
+) -> PackedLane {
+    let mut packed = PackedLane::default();
+    let mut background: Vec<ActivitySpan> = Vec::new();
+    for span in activities {
+        if span.end < window_start || span.start > now {
+            continue;
+        }
+        if span.kind == ActivityKind::Operator {
+            packed.primary.push(span.clone());
+        } else {
+            background.push(span.clone());
+        }
+    }
+    background.sort_by(|left, right| {
+        left.start
+            .total_cmp(&right.start)
+            .then_with(|| left.end.total_cmp(&right.end))
+    });
+    for span in background {
+        let conflicts_with_work = work
+            .iter()
+            .any(|(begin, end)| overlaps_substantially(span.start, span.end, *begin, *end));
+        let conflicts_with_primary = packed
+            .primary
+            .iter()
+            .any(|other| overlaps_substantially(span.start, span.end, other.start, other.end));
+        if !conflicts_with_work && !conflicts_with_primary {
+            packed.primary.push(span);
+            continue;
+        }
+        let existing = packed.subrows.iter_mut().find(|row| {
+            row.last()
+                .is_none_or(|last| !overlaps_substantially(span.start, span.end, last.start, last.end))
+        });
+        if let Some(row) = existing {
+            row.push(span);
+        } else if packed.subrows.len() < MAX_SUBROWS {
+            packed.subrows.push(vec![span]);
+        } else {
+            packed.overflow += 1;
+        }
+    }
+    packed
 }
 
 /// xterm-256 index → `#rrggbb` (the reference's `_cube_to_hex`).
@@ -705,6 +929,7 @@ struct LaneSeed {
 struct LaneData {
     rows: Vec<Row>,
     turns: Vec<Turns>,
+    activities: Vec<Activities>,
     peers: Vec<super::cache::Peer>,
 }
 
@@ -783,6 +1008,7 @@ impl Builder {
         let mut data = LaneData {
             rows: Vec::new(),
             turns: Vec::new(),
+            activities: Vec::new(),
             peers: Vec::new(),
         };
         let mut seen = HashSet::new();
@@ -792,6 +1018,7 @@ impl Builder {
             {
                 data.rows.extend_from_slice(self.cache.rows(path));
                 data.turns.extend(self.cache.turns(path).cloned());
+                data.activities.extend(self.cache.activities(path).cloned());
                 data.peers.extend_from_slice(self.cache.peers(path));
             }
         }
@@ -829,7 +1056,16 @@ impl Builder {
         for seed in &seeds {
             seed_data.push(self.lane_data(seed, transcripts));
         }
-        for (seed, LaneData { rows, turns, peers }) in seeds.iter().zip(seed_data) {
+        for (
+            seed,
+            LaneData {
+                rows,
+                turns,
+                activities: activity_logs,
+                peers,
+            },
+        ) in seeds.iter().zip(seed_data)
+        {
             let records = &seed.records;
             let tags: HashSet<&str> = records
                 .iter()
@@ -892,6 +1128,14 @@ impl Builder {
                 fsegs.push((0.0, 1.0));
             }
             let work = work_spans(&turns, kill.unwrap_or(now), now, &minutes);
+            let activities = activity_spans(
+                &activity_logs,
+                primary,
+                live,
+                kill.unwrap_or(now),
+                now,
+                &minutes,
+            );
 
             let mut events = Vec::new();
             let mut per_minute: HashMap<i64, usize> = HashMap::new();
@@ -1028,6 +1272,7 @@ impl Builder {
                 segs,
                 fsegs,
                 work,
+                activities,
                 events,
                 rows,
             });
@@ -1268,6 +1513,7 @@ mod tests {
                 segs: vec![(1.0, 20.0)],
                 fsegs: vec![(1.0, 20.0)],
                 work: vec![(1.0, 5.0)],
+                activities: Vec::new(),
                 events: Vec::new(),
                 rows: Vec::new(),
             }],
@@ -1305,6 +1551,11 @@ mod tests {
                 segs: vec![(2.0, 25.0)],
                 fsegs: vec![(2.0, 25.0)],
                 work: vec![(2.0, 4.0), (10.0, 12.0)],
+                activities: vec![ActivitySpan {
+                    kind: ActivityKind::Shell,
+                    start: 3.95,
+                    end: 10.0,
+                }],
                 events: Vec::new(),
                 rows: Vec::new(),
             }],
@@ -1331,6 +1582,14 @@ mod tests {
         let merged = &local.lanes[1];
         assert_eq!(merged.name, "studio:remote-agy");
         assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
+        assert_eq!(
+            merged.activities,
+            vec![ActivitySpan {
+                kind: ActivityKind::Shell,
+                start: 3.95,
+                end: 10.0,
+            }]
+        );
         assert_eq!(merged.metadata.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(merged.metadata.effort.as_deref(), Some("high"));
         assert_eq!(merged.metadata.context_tokens, Some(12_000));
@@ -1339,5 +1598,56 @@ mod tests {
         assert_eq!(local.edges.len(), 1);
         assert_eq!(local.edges[0].from, Some(0));
         assert_eq!(local.edges[0].to, 1);
+    }
+
+    #[test]
+    fn pack_lane_activities_keeps_sequential_waits_on_primary_and_stacks_overlaps() {
+        // Sequential: work ends at 10.0, shell launched 3s earlier (9.95..15.0) while agent waits.
+        let sequential = pack_lane_activities(
+            &[(8.0, 10.0), (15.0, 16.0)],
+            &[ActivitySpan {
+                kind: ActivityKind::Shell,
+                start: 9.95,
+                end: 15.0,
+            }],
+            0.0,
+            20.0,
+        );
+        assert_eq!(sequential.primary.len(), 1);
+        assert!(sequential.subrows.is_empty());
+        assert_eq!(sequential.overflow, 0);
+
+        // Concurrent: agent keeps working while shell runs, plus two overlapping subagents.
+        let concurrent = pack_lane_activities(
+            &[(1.0, 8.0)],
+            &[
+                ActivitySpan {
+                    kind: ActivityKind::Shell,
+                    start: 2.0,
+                    end: 6.0,
+                },
+                ActivitySpan {
+                    kind: ActivityKind::Subagent,
+                    start: 3.0,
+                    end: 9.0,
+                },
+                ActivitySpan {
+                    kind: ActivityKind::Subagent,
+                    start: 4.0,
+                    end: 7.0,
+                },
+                ActivitySpan {
+                    kind: ActivityKind::Operator,
+                    start: 5.0,
+                    end: 5.5,
+                },
+            ],
+            0.0,
+            20.0,
+        );
+        assert_eq!(concurrent.primary.len(), 1);
+        assert_eq!(concurrent.primary[0].kind, ActivityKind::Operator);
+        assert_eq!(concurrent.subrows.len(), 3);
+        assert_eq!(concurrent.overflow, 0);
     }
 }

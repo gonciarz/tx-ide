@@ -16,7 +16,7 @@ use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
-use super::model::{Edge, EdgeKind, Lane, Payload};
+use super::model::{Edge, EdgeKind, Lane, PackedLane, Payload, pack_lane_activities};
 use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
@@ -30,6 +30,7 @@ pub const FINE_TIER_MAX: f64 = 10.0;
 pub enum RowItem {
     Group(usize),
     Lane(usize),
+    SubLane { lane: usize, subrow: usize },
 }
 
 /// Where the last frame put things; mouse hits resolve against it.
@@ -268,13 +269,29 @@ impl App {
 
     // ----- rows ------------------------------------------------------------------------------
 
-    /// A lane with no segment of the current tier in the viewport.
+    /// Packs a lane's visible waiting/background activity spans into its primary row and any
+    /// concurrent sub-rows.
+    pub fn packed_lane(&self, lane: &Lane) -> PackedLane {
+        let work = if lane.work.is_empty() {
+            lane.segs.as_slice()
+        } else {
+            lane.work.as_slice()
+        };
+        pack_lane_activities(work, &lane.activities, self.observation_start(), self.now)
+    }
+
+    /// A lane with no work segment or activity span in the viewport.
     pub fn lane_dim(&self, lane: &Lane) -> bool {
         let (left, right) = (self.left, self.right());
-        !self
+        let has_work = self
             .segments(lane)
             .iter()
-            .any(|(begin, end)| *end >= left && *begin <= right)
+            .any(|(begin, end)| *end >= left && *begin <= right);
+        let has_activity = lane
+            .activities
+            .iter()
+            .any(|span| span.end >= left && span.start <= right);
+        !has_work && !has_activity
     }
 
     pub fn lane_matches(&self, lane: &Lane) -> bool {
@@ -287,7 +304,7 @@ impl App {
             .any(|field| field.to_lowercase().contains(&needle))
     }
 
-    /// Group headers and recently active lanes, after the sys / idle toggles.
+    /// Group headers and recently active lanes (with any concurrent sub-rows), after toggles.
     pub fn rows(&self) -> Vec<RowItem> {
         let mut rows = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
@@ -297,7 +314,14 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(_, lane)| lane.group == group.key)
-                .filter(|(_, lane)| lane.b >= self.observation_start() && lane.a <= self.now)
+                .filter(|(_, lane)| {
+                    let latest = lane
+                        .activities
+                        .iter()
+                        .map(|span| span.end)
+                        .fold(lane.b, f64::max);
+                    latest >= self.observation_start() && lane.a <= self.now
+                })
                 .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
                 .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
                 .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
@@ -307,7 +331,16 @@ impl App {
                 continue;
             }
             rows.push(RowItem::Group(group_index));
-            rows.extend(lanes.into_iter().map(RowItem::Lane));
+            for lane_index in lanes {
+                rows.push(RowItem::Lane(lane_index));
+                let subrow_count = self.packed_lane(&self.payload.lanes[lane_index]).subrows.len();
+                for subrow in 0..subrow_count {
+                    rows.push(RowItem::SubLane {
+                        lane: lane_index,
+                        subrow,
+                    });
+                }
+            }
         }
         rows
     }
@@ -317,7 +350,7 @@ impl App {
             .into_iter()
             .filter_map(|row| match row {
                 RowItem::Lane(index) => Some(index),
-                RowItem::Group(_) => None,
+                RowItem::Group(_) | RowItem::SubLane { .. } => None,
             })
             .collect()
     }
@@ -348,11 +381,18 @@ impl App {
         let Some(row) = rows.iter().position(|row| *row == RowItem::Lane(cursor)) else {
             return;
         };
+        let last_row = rows
+            .iter()
+            .rposition(|item| {
+                *item == RowItem::Lane(cursor)
+                    || matches!(item, RowItem::SubLane { lane, .. } if *lane == cursor)
+            })
+            .unwrap_or(row);
         let height = usize::from(self.geometry.lanes.height.max(1));
         if row < self.row_scroll {
             self.row_scroll = row.saturating_sub(1);
-        } else if row >= self.row_scroll + height {
-            self.row_scroll = row + 1 - height;
+        } else if last_row >= self.row_scroll + height {
+            self.row_scroll = (last_row + 1 - height).min(row);
         }
     }
 
@@ -679,7 +719,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match self.row_at(row) {
-                    Some(RowItem::Lane(index)) => {
+                    Some(RowItem::Lane(index) | RowItem::SubLane { lane: index, .. }) => {
                         self.cursor = Some(index);
                         self.message = None;
                         if column >= self.geometry.canvas.x {
@@ -857,6 +897,7 @@ mod tests {
             segs: vec![(a, b)],
             fsegs: vec![(a, b)],
             work: vec![(a, b)],
+            activities: Vec::new(),
             events: Vec::new(),
             rows: Vec::new(),
         }

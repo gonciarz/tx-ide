@@ -18,7 +18,7 @@ use tx_chat::messages::{Recipient, Via, parse_message};
 
 use super::metadata::Metadata;
 use super::rows::{Kind, Row, is_antigravity_entry, parse_entry, peer_parts};
-use super::turns::Turns;
+use super::turns::{Activities, Turns};
 
 /// One peer-agent message received in a transcript.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +72,7 @@ struct Entry {
     rows: Vec<Row>,
     metadata: Metadata,
     turns: Turns,
+    activities: Activities,
     peers: Vec<Peer>,
 }
 
@@ -89,6 +90,11 @@ impl TranscriptCache {
     /// Turn spans collected with the most recent read of this transcript.
     pub fn turns(&self, path: &Path) -> Option<&Turns> {
         self.entries.get(path).map(|entry| &entry.turns)
+    }
+
+    /// Background shell, subagent, and operator spans collected with the most recent read.
+    pub fn activities(&self, path: &Path) -> Option<&Activities> {
+        self.entries.get(path).map(|entry| &entry.activities)
     }
 
     /// Peer messages collected with the most recent read of this transcript.
@@ -111,23 +117,25 @@ impl TranscriptCache {
         if fresh {
             return &self.entries[path].rows;
         }
-        let (start, mut rows, mut metadata, mut turns, mut peers) = match self.entries.remove(path)
-        {
-            Some(entry) if size >= entry.offset => (
-                entry.offset,
-                entry.rows,
-                entry.metadata,
-                entry.turns,
-                entry.peers,
-            ),
-            _ => (
-                0,
-                Vec::new(),
-                Metadata::default(),
-                Turns::default(),
-                Vec::new(),
-            ),
-        };
+        let (start, mut rows, mut metadata, mut turns, mut activities, mut peers) =
+            match self.entries.remove(path) {
+                Some(entry) if size >= entry.offset => (
+                    entry.offset,
+                    entry.rows,
+                    entry.metadata,
+                    entry.turns,
+                    entry.activities,
+                    entry.peers,
+                ),
+                _ => (
+                    0,
+                    Vec::new(),
+                    Metadata::default(),
+                    Turns::default(),
+                    Activities::default(),
+                    Vec::new(),
+                ),
+            };
         let mut chunk = Vec::new();
         let read = File::open(path).and_then(|mut file| {
             file.seek(SeekFrom::Start(start))?;
@@ -147,6 +155,7 @@ impl TranscriptCache {
                 peers_of(&entry, &rows[first..], &mut peers);
                 metadata.update(&entry);
                 turns.update(&entry);
+                activities.update(&entry);
             }
         }
         self.entries.insert(
@@ -158,6 +167,7 @@ impl TranscriptCache {
                 rows,
                 metadata,
                 turns,
+                activities,
                 peers,
             },
         );

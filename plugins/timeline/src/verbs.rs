@@ -16,7 +16,9 @@ use tx_client::tmux::{Ui, shell_quote};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
+use crate::focus;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
+use crate::peek;
 use crate::{PLUGIN_ID, run};
 
 pub const RESIDENT_VERB: &str = "_timeline-resident";
@@ -30,9 +32,11 @@ const POPUP_COLUMNS: &str = "118";
 const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
-usage: tx timeline [--days N] [--last DURATION] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
+       tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]
        tx timeline health
 ";
+const PEEK_USAGE: &str = "usage: tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -83,6 +87,8 @@ pub struct Options {
     pub rows: u16,
     /// Epoch seconds the view takes as now; the clock unless given (reproducible output).
     pub now: Option<f64>,
+    /// Shared focus channel key (`--key NAME`); `None` uses the default channel.
+    pub key: Option<String>,
     /// Emit extended remote-sync fields (`work`, `waiting`, `waiting_on`, `metadata`).
     pub extended: bool,
 }
@@ -96,6 +102,7 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
         columns: DEFAULT_SNAPSHOT_COLUMNS,
         rows: DEFAULT_SNAPSHOT_ROWS,
         now: None,
+        key: None,
         extended: false,
     };
     let mut argv = argv.iter();
@@ -135,8 +142,61 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
             "--now" => {
                 options.now = Some(positive(value).ok_or_else(|| bad("expected epoch seconds"))?)
             }
+            "--key" => {
+                focus::validate_key(value)?;
+                options.key = Some(value.clone());
+            }
             _ => unreachable!("allowed flags are matched above"),
         }
+    }
+    Ok(options)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeekOptions {
+    pub key: Option<String>,
+    pub interactive: bool,
+    pub open: bool,
+    pub detach: bool,
+    pub show: Show,
+}
+
+pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
+    let mut options = PeekOptions {
+        key: None,
+        interactive: false,
+        open: false,
+        detach: false,
+        show: Show::Focus,
+    };
+    let mut show_given = false;
+    let mut iter = argv.iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--interactive" => options.interactive = true,
+            "--open" => options.open = true,
+            "--detach" => options.detach = true,
+            "--key" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "argument --key: expected a value".to_owned())?;
+                focus::validate_key(value)?;
+                options.key = Some(value.clone());
+            }
+            "--show" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "argument --show: expected a value".to_owned())?;
+                options.show = Show::parse(value).ok_or_else(|| {
+                    format!("argument --show: expected focus, attach-to or popup, got '{value}'")
+                })?;
+                show_given = true;
+            }
+            _ => return Err(format!("unknown argument '{flag}'")),
+        }
+    }
+    if (options.detach || show_given) && !options.open {
+        return Err("--detach and --show require --open".to_owned());
     }
     Ok(options)
 }
@@ -160,9 +220,9 @@ impl Verb for Timeline {
 
     fn usage(&self) -> &'static str {
         if self.resident {
-            "_timeline-resident [--last DURATION]   the popup's resident timeline; q detaches (internal)"
+            "_timeline-resident [--last DURATION] [--key NAME]   the popup's resident timeline; q detaches (internal)"
         } else {
-            "timeline [--last DURATION] [--snapshot] | health   swimlanes of session activity (q quits)"
+            "timeline [--last DURATION] [--key NAME] [--snapshot] | peek [--key NAME] [--open] | health   swimlanes of session activity (q quits)"
         }
     }
 
@@ -174,9 +234,35 @@ impl Verb for Timeline {
             }
             return health(core, io);
         }
+        if !self.resident && argv.first().map(String::as_str) == Some("peek") {
+            let options = match parse_peek_options(&argv[1..]) {
+                Ok(options) => options,
+                Err(message) => {
+                    say(io.stderr, &format!("tx timeline peek: {message}\n{PEEK_USAGE}"))?;
+                    return Ok(2);
+                }
+            };
+            if options.open {
+                let printed = peek::open_session(
+                    core,
+                    options.key.as_deref(),
+                    options.interactive,
+                    options.detach,
+                    options.show,
+                )
+                .map_err(VerbError::Failed)?;
+                if let Some(session_name) = printed {
+                    writeln!(io.stdout, "{session_name}").map_err(failed)?;
+                }
+                return Ok(0);
+            }
+            peek::run(core, options.key.as_deref(), options.interactive).map_err(failed)?;
+            return Ok(0);
+        }
         let allowed = [
             "--days",
             "--last",
+            "--key",
             "--snapshot",
             "--cols",
             "--rows",
@@ -208,7 +294,8 @@ impl Verb for Timeline {
             return Ok(0);
         }
         let resident = self.resident.then_some(POPUP_SESSION);
-        run::run(core, builder, options.days, flags, resident).map_err(failed)?;
+        run::run(core, builder, options.days, flags, resident, options.key.as_deref())
+            .map_err(failed)?;
         Ok(0)
     }
 }

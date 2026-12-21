@@ -12,7 +12,7 @@ use tx_core::{
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
-use tx_client::tmux::{SHOWS_OPTION, Ui};
+use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
 use tx_client::views::{
     REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
 };
@@ -185,10 +185,23 @@ impl Verb for PaneLabel {
         let ui = Ui::from_core(core);
         let theme = active();
         let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
+        let pane_badge = ui.pane_option(pane, BADGE_OPTION);
         let label = if let Some(remote) = remote {
             format!("(r) {remote}")
         } else if let Some((inner_name, tx_id)) = inner {
-            nested_label(core, &ui, theme, &inner_name, tx_id.as_deref())
+            nested_label(
+                core,
+                &ui,
+                theme,
+                &inner_name,
+                tx_id.as_deref(),
+                pane_badge.as_deref(),
+            )
+        } else if let Some(chips) = badge_chips(pane_badge.as_deref(), None) {
+            format!(
+                "#[{}]waiting#[default] #[align=right]{chips}",
+                theme.tmux_fg_style(Role::Muted),
+            )
         } else {
             format!(
                 "#[{}]{}#[default]",
@@ -223,6 +236,29 @@ impl Verb for LabelProgram {
     }
 }
 
+/// Parses comma-separated `@tx-badge` values from pane and/or session options, deduplicates in
+/// order, and renders each as an accented pill chip.
+fn badge_chips(pane_badges: Option<&str>, session_badges: Option<&str>) -> Option<String> {
+    let mut items: Vec<&str> = Vec::new();
+    for raw in [pane_badges, session_badges].into_iter().flatten() {
+        for part in raw.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            if !items.contains(&part) {
+                items.push(part);
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .into_iter()
+            .map(|text| format!("#[#{{@tx-chip-style}}] {text} #[default]"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 /// A pane's header: the agent's state, its name, how long it has been in that state, its tags.
 /// The state leads, so it is found at the left of a header however wide the pane is. The raw
 /// tmux name when the session has no record.
@@ -232,31 +268,53 @@ fn nested_label(
     theme: &tx_client::theme::Theme,
     inner: &str,
     tx_id: Option<&str>,
+    pane_badge: Option<&str>,
 ) -> String {
+    let session_badge = ui.session_option(inner, BADGE_OPTION);
+    let chips = badge_chips(pane_badge, session_badge.as_deref());
+    let shown = ui.session_option(inner, SHOWS_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
         .or_else(|| core.resolve(inner).and_then(|id| core.get_agent(&id)).ok())
         .or_else(|| {
-            ui.session_option(inner, SHOWS_OPTION)
-                .and_then(|shown| core.resolve(&shown).and_then(|id| core.get_agent(&id)).ok())
+            shown
+                .as_deref()
+                .and_then(|target| core.resolve(target).and_then(|id| core.get_agent(&id)).ok())
         });
-    let Some(session) = session else {
-        if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner) {
-            return remote_label;
+    let body = match session {
+        Some(session) => {
+            let mut label = format!(
+                "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
+                state_mark(&session, theme),
+                session.name,
+                state_age(&session, events::now())
+            );
+            for tag in &session.tags {
+                label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+            }
+            label
         }
-        return format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]");
+        None => {
+            if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
+                shown
+                    .as_deref()
+                    .and_then(|target| remote_proxy_label(core, ui, theme, target))
+            }) {
+                remote_label
+            } else if let Some(shown) = shown.as_deref() {
+                format!("#[#{{?pane_active,bold,nobold}}]{shown}#[default]")
+            } else if chips.is_some() {
+                format!("#[{}]waiting#[default]", theme.tmux_fg_style(Role::Muted))
+            } else {
+                format!("#[#{{?pane_active,bold,nobold}}]{inner}#[default]")
+            }
+        }
     };
-    let mut label = format!(
-        "{}#[#{{?pane_active,bold,nobold}}]{}#[default]{}",
-        state_mark(&session, theme),
-        session.name,
-        state_age(&session, events::now())
-    );
-    for tag in &session.tags {
-        label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+    match chips {
+        Some(chips) => format!("{body} #[align=right]{chips}"),
+        None => body,
     }
-    label
 }
 
 /// Pane header for a local tmux proxy session showing a remote agent: live remote agent state

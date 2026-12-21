@@ -24,6 +24,9 @@ const LABEL_REV_OPTION: &str = "@tx-label-rev";
 /// A view's session option naming the agent of this machine it stands for: tile headers and agent
 /// shortcuts treat the view as that agent.
 pub const SHOWS_OPTION: &str = "@tx-shows";
+/// Pane or session option carrying a comma-separated list of short labels rendered as flush-right
+/// chips on pane borders.
+pub const BADGE_OPTION: &str = "@tx-badge";
 const STATUS_MILLISECONDS: &str = "5000";
 
 /// The popup palette (the picker's and prefix+A's).

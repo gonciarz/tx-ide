@@ -71,8 +71,10 @@ pub struct App {
     pub searching: bool,
     pub geometry: Geometry,
     pub quit: bool,
-    /// Enter / a / p on a lane: the event loop shows that session that way, then clears it.
+    /// f / a / p on a lane: the event loop shows that session that way, then clears it.
     pub goto: Option<(Show, usize)>,
+    /// Enter on a lane: the event loop focuses the linked `timeline-peek` pane if attached.
+    pub goto_peek: bool,
     /// `A` on a lane: the event loop opens that agent's artifacts popup, then clears it.
     pub artifacts: Option<usize>,
     /// A one-shot message for the status line (a failed jump); the next key clears it.
@@ -123,6 +125,7 @@ impl App {
             geometry: Geometry::default(),
             quit: false,
             goto: None,
+            goto_peek: false,
             artifacts: None,
             notice,
             status: None,
@@ -491,7 +494,8 @@ impl App {
             KeyCode::Char('-' | '[') => self.zoom_by(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Enter => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
+            KeyCode::Enter => self.goto_peek = self.cursor.is_some(),
+            KeyCode::Char('f') => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
             KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
             KeyCode::Char('A') => self.artifacts = self.cursor,
@@ -830,7 +834,7 @@ impl App {
         .collect::<Vec<_>>()
         .join(" ");
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
         )
     }
 }
@@ -1059,6 +1063,10 @@ mod tests {
         let mut app = app();
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.goto_peek);
+        assert_eq!(app.goto, None);
+        app.goto_peek = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('f')));
         assert_eq!(app.goto.take(), Some((Show::Focus, 1)));
         app.handle_key(KeyEvent::from(KeyCode::Char('a')));
         assert_eq!(app.goto.take(), Some((Show::AttachTo, 1)));
@@ -1069,6 +1077,7 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('k')));
         assert_eq!(app.notice, None);
         assert_eq!(app.goto, None);
+        assert!(!app.goto_peek);
         assert!(app.status_line().contains("one"));
     }
 

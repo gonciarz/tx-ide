@@ -26,9 +26,6 @@ inner=$(tmux list-clients -F '#{client_tty} #{client_session}' 2>/dev/null |
   awk -v t="$pane_tty" '$1==t {print $2; exit}')
 
 target="${inner:-$outer}"
-# A view standing for a local agent (@tx-shows) kills the agent it represents.
-shown=$(tmux show-options -vqt "=$target:" @tx-shows 2>/dev/null) || shown=""
-[[ -n "$shown" ]] && target="$shown"
 
 kind=$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null) || kind=""
 if [[ "$kind" == home || "$kind" == layout || "$kind" == tutor ]]; then

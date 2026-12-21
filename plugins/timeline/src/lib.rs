@@ -9,10 +9,13 @@
 
 pub mod app;
 pub mod cache;
+pub mod focus;
 pub mod model;
+pub mod peek;
 pub use tx_chat::transcript::{clock, metadata, rows};
 pub mod run;
 pub mod settings;
+pub mod strip;
 pub mod turns;
 pub mod ui;
 pub mod verbs;

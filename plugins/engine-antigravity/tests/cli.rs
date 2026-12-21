@@ -113,7 +113,12 @@ fn fire_hook(cli: &Cli, command: &str, identifier: &str, payload: &Value) {
     assert!(child.wait().unwrap().success(), "{command}");
 }
 
-fn create_live_wal_conversation(path: &Path, conversation: &str, trajectory: &str) -> Connection {
+fn create_live_wal_conversation(
+    path: &Path,
+    conversation: &str,
+    trajectory: &str,
+    workspace: &Path,
+) -> Connection {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let connection = Connection::open(path).unwrap();
     connection
@@ -126,6 +131,10 @@ fn create_live_wal_conversation(path: &Path, conversation: &str, trajectory: &st
                  trajectory_type INTEGER,
                  source INTEGER
              );
+             CREATE TABLE trajectory_metadata_blob (
+                 id TEXT PRIMARY KEY,
+                 data BLOB
+             );
              CREATE TABLE steps (
                  idx INTEGER PRIMARY KEY,
                  payload TEXT NOT NULL
@@ -137,6 +146,39 @@ fn create_live_wal_conversation(path: &Path, conversation: &str, trajectory: &st
             "INSERT INTO trajectory_meta (trajectory_id, cascade_id, trajectory_type, source)
              VALUES (?1, ?2, 4, 17)",
             params![trajectory, conversation],
+        )
+        .unwrap();
+    let workspace_uri = format!("file://{}", workspace.display());
+    let mut metadata_blob = Vec::new();
+    let push_string = |buffer: &mut Vec<u8>, field_number: u64, value: &str| {
+        let mut key = (field_number << 3) | 2;
+        loop {
+            let byte = (key & 0x7f) as u8;
+            key >>= 7;
+            if key == 0 {
+                buffer.push(byte);
+                break;
+            }
+            buffer.push(byte | 0x80);
+        }
+        let mut length = value.len() as u64;
+        loop {
+            let byte = (length & 0x7f) as u8;
+            length >>= 7;
+            if length == 0 {
+                buffer.push(byte);
+                break;
+            }
+            buffer.push(byte | 0x80);
+        }
+        buffer.extend_from_slice(value.as_bytes());
+    };
+    push_string(&mut metadata_blob, 6, conversation);
+    push_string(&mut metadata_blob, 7, &workspace_uri);
+    connection
+        .execute(
+            "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+            params![metadata_blob],
         )
         .unwrap();
     connection
@@ -233,8 +275,12 @@ fn antigravity_fork_copies_conversation_without_sqlite3_on_path_and_fails_loudly
 
     // Create an active WAL database (uncheckpointed) and fork without sqlite3 on PATH.
     let source_database = database_path(&cli, SOURCE_CONVERSATION);
-    let _live_writer =
-        create_live_wal_conversation(&source_database, SOURCE_CONVERSATION, SOURCE_TRAJECTORY);
+    let _live_writer = create_live_wal_conversation(
+        &source_database,
+        SOURCE_CONVERSATION,
+        SOURCE_TRAJECTORY,
+        &source_worktree,
+    );
 
     let forked = cli.run(
         &["fork", "a", "--name", "b", "--prompt", "branch"],
@@ -272,4 +318,34 @@ fn antigravity_fork_copies_conversation_without_sqlite3_on_path_and_fails_loudly
         .map(Result::unwrap)
         .collect();
     assert_eq!(steps, ["hello", "live-wal-message"]);
+
+    // Verify trajectory_metadata_blob now points to the fork's worktree and conversation id.
+    let fork_worktree = PathBuf::from(show(&cli, "b")["working_directory"].as_str().unwrap());
+    let metadata_blob: Vec<u8> = connection
+        .query_row(
+            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let expected_uri = format!("file://{}", fork_worktree.display());
+    let old_uri = format!("file://{}", source_worktree.display());
+    assert!(
+        metadata_blob
+            .windows(expected_uri.len())
+            .any(|window| window == expected_uri.as_bytes()),
+        "fork worktree URI missing from trajectory_metadata_blob"
+    );
+    assert!(
+        !metadata_blob
+            .windows(old_uri.len())
+            .any(|window| window == old_uri.as_bytes()),
+        "source worktree URI remained in trajectory_metadata_blob"
+    );
+    assert!(
+        metadata_blob
+            .windows(fork_identifier.len())
+            .any(|window| window == fork_identifier.as_bytes()),
+        "fork conversation id missing from trajectory_metadata_blob"
+    );
 }

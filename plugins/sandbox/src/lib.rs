@@ -36,26 +36,6 @@ engine:
 
 const FAKE_ENGINE_SCRIPT: &str = include_str!("../../../tx-core/tests/fixtures/engine-fake/bin/engine-fake");
 
-/// Inherited variables scrubbed before launching any sandboxed process.
-const SCRUBBED_ENV_VARS: &[&str] = &[
-    "TMUX",
-    "TMUX_PANE",
-    "TX_SESSION_ID",
-    "TX_TMUX_SOCKET",
-    "TX_PLUGIN_PATH",
-    "TX_PROFILE_PATH",
-    "TX_SKILL_PATH",
-    "TX_CONFIG_FILE",
-    "TX_SESSION_ENV",
-    "TX_PLUGIN_GIVEN",
-    "TX_PLUGIN_TRACE",
-    "TX_PLUGIN_API",
-    "TX_PLUGIN_ID",
-    "TX_PLUGIN_DIR",
-    "TX_PLUGIN_DATA_DIR",
-    "TX_PLUGIN_SETTINGS",
-];
-
 pub const USAGE: &str = "\
 usage: tx sandbox <subcommand> ...
        tx sandbox <name> -- <tx-args...>            shorthand for `tx sandbox run <name> -- <tx-args...>`
@@ -912,8 +892,11 @@ fn build_sandbox_command(
     metadata: &SandboxMetadata,
 ) -> Command {
     let mut command = Command::new(program);
-    for key in SCRUBBED_ENV_VARS {
-        command.env_remove(key);
+    // Drop tmux vars and every inherited TX_* variable before applying the sandbox's own.
+    for (key, _) in std::env::vars_os() {
+        if key == "TMUX" || key == "TMUX_PANE" || key.to_string_lossy().starts_with("TX_") {
+            command.env_remove(&key);
+        }
     }
     for (key, value) in sandbox_environment(directory, metadata) {
         command.env(key, value);
@@ -1247,7 +1230,8 @@ fn command_env(arguments: &[String]) -> Result<u8, Error> {
     };
     let directory = sandbox_dir(name);
     let metadata = load_metadata(name)?;
-    println!("unset {}", SCRUBBED_ENV_VARS.join(" "));
+    println!("unset TMUX TMUX_PANE");
+    println!("eval \"$(env | sed -n 's/^\\(TX_[A-Za-z0-9_]*\\)=.*/unset \\1;/p')\"");
     for (key, value) in sandbox_environment(&directory, &metadata) {
         println!("export {key}={}", shell_quote(&value));
     }

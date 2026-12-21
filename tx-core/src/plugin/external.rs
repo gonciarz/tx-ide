@@ -63,9 +63,9 @@ pub struct ExecContext {
     /// [`PLUGIN_GIVEN_ENV`], the names of those the caller did not hold, after what was
     /// already added on the way to this process; [`Launcher::command`] adds the plugin's own.
     pub environment: Vec<(String, String)>,
-    /// Variables removed from the plugin program's inherited environment before `environment` is
-    /// applied (for example stale instance variables when `TX_APPNAME` switched instances).
-    pub remove: Vec<String>,
+    /// When true, drop all inherited `TX_*` variables from the child process before applying
+    /// `environment` (used when `TX_APPNAME` switched away from `TX_ORIGIN_APPNAME`).
+    pub clear_tx_env: bool,
     /// The file that gets one line `<role>\t<plugin id>\t<program>` for every plugin program
     /// started; `None`: no trace.
     pub trace: Option<PathBuf>,
@@ -150,8 +150,12 @@ impl Launcher {
             }
         }
         let mut command = Command::new(program);
-        for key in &self.context.remove {
-            command.env_remove(key);
+        if self.context.clear_tx_env {
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("TX_") {
+                    command.env_remove(&key);
+                }
+            }
         }
         command
             .args(args)
@@ -758,7 +762,7 @@ done"#;
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             trace: None,
-            remove: Vec::new(),
+            clear_tx_env: false,
         });
         let config = CoreConfig::new(Directories::under("/s"));
         let state = PluginState {
@@ -851,7 +855,7 @@ done"#;
                 .insert(0, self.dir.path().join("engine.sh").display().to_string());
             let context = Arc::new(ExecContext {
                 environment: Vec::new(),
-                remove: Vec::new(),
+                clear_tx_env: false,
                 trace: Some(self.trace()),
             });
             let config = CoreConfig::new(Directories::under(self.dir.path().join("home")));

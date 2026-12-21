@@ -17,29 +17,11 @@ use crate::sdk::{self, TX_BIN_ENV};
 
 /// Renames all five directories at once, as `NVIM_APPNAME` does for nvim.
 pub const APPNAME_ENV: &str = "TX_APPNAME";
-/// The application name that exported the inherited `TX_*_DIR` / `TX_TMUX_SOCKET` / `TX_SESSION_ID`
-/// variables into a session or plugin process. When `TX_APPNAME` no longer matches this value,
-/// those inherited instance variables are ignored so switching `TX_APPNAME` inside an agent never
-/// hits the parent instance.
+/// The application name that exported the inherited `TX_*` variables into a session or plugin
+/// process. When `TX_APPNAME` no longer matches this value, inherited instance `TX_*` variables
+/// are ignored so switching `TX_APPNAME` inside an agent never hits the parent instance.
 pub const ORIGIN_APPNAME_ENV: &str = "TX_ORIGIN_APPNAME";
 pub const DEFAULT_APPNAME: &str = "tx-ide";
-
-/// Instance-scoped variables exported by a running `tx` instance that must be ignored when
-/// `TX_APPNAME` differs from `TX_ORIGIN_APPNAME`.
-const INSTANCE_ENV_VARS: [&str; 12] = [
-    "TX_CONFIG_DIR",
-    "TX_DATA_DIR",
-    "TX_STATE_DIR",
-    "TX_CACHE_DIR",
-    "TX_RUN_DIR",
-    crate::core::TMUX_SOCKET_ENV,
-    PLUGIN_PATH_ENV,
-    PROFILE_PATH_ENV,
-    SKILL_PATH_ENV,
-    CONFIG_FILE_ENV,
-    SESSION_ENV_ENV,
-    crate::core::SESSION_ID_ENV,
-];
 /// Under the data dir the roles plugins ship (written by `tx update`); under the config dir
 /// the user's own.
 pub const ROLES_DIR: &str = "roles";
@@ -293,14 +275,20 @@ pub fn core_config(global: &Global) -> Result<CoreConfig, Failure> {
 }
 
 /// Whether `environment` carries `TX_ORIGIN_APPNAME` naming a different application than
-/// `application`: the inherited `TX_*_DIR` / socket / session variables belong to another
-/// instance and must not shadow the requested `TX_APPNAME`.
+/// `application`: the inherited `TX_*` instance variables belong to another instance and must not
+/// shadow the requested `TX_APPNAME`.
 fn switched_instance(
     application: &str,
     environment: &dyn Fn(&str) -> Option<OsString>,
 ) -> bool {
     environment(ORIGIN_APPNAME_ENV)
         .is_some_and(|origin| origin.as_os_str() != OsStr::new(application))
+}
+
+/// Every `TX_*` variable belongs to the originating instance except `TX_APPNAME` (the target),
+/// `TX_BIN` (the binary), and `TX_PLUGIN_TRACE` (diagnostic tracing).
+fn is_instance_var(key: &str) -> bool {
+    key.starts_with("TX_") && !matches!(key, APPNAME_ENV | TX_BIN_ENV | PLUGIN_TRACE_ENV)
 }
 
 /// Every global flag has a variable that stands for it when the flag is absent (flag, then
@@ -313,7 +301,7 @@ pub fn core_config_in(
     let application = application_name(environment)?;
     let switched = switched_instance(&application, environment);
     let effective = |key: &str| {
-        if switched && INSTANCE_ENV_VARS.contains(&key) {
+        if switched && is_instance_var(key) {
             None
         } else {
             environment(key)
@@ -507,18 +495,9 @@ fn exec_context_in(
     let switched = exported(APPNAME_ENV)
         .as_deref()
         .is_some_and(|application| switched_instance(application, held));
-    let remove: Vec<String> = if switched {
-        INSTANCE_ENV_VARS
-            .iter()
-            .filter(|key| !environment.iter().any(|(name, _)| name == *key))
-            .map(|key| (*key).to_owned())
-            .collect()
-    } else {
-        Vec::new()
-    };
     ExecContext {
         environment,
-        remove,
+        clear_tx_env: switched,
         trace: exported(PLUGIN_TRACE_ENV).map(PathBuf::from),
     }
 }
@@ -1164,9 +1143,7 @@ mod tests {
             Path::new("/home/u/.config/tx-test/config.yaml")
         );
         let context = exec_context_in(&global, &resolved, &environment(&inherited));
-        assert!(context.remove.contains(&"TX_SESSION_ID".to_owned()));
-        assert!(context.remove.contains(&PLUGIN_PATH_ENV.to_owned()));
-        assert!(context.remove.contains(&CONFIG_FILE_ENV.to_owned()));
+        assert!(context.clear_tx_env);
     }
 
     #[test]

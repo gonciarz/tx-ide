@@ -246,7 +246,7 @@ impl App {
                     text: String::new(),
                 };
             }
-            KeyCode::Char('a') if self.agent("show artifacts of") => {
+            KeyCode::Char('A') if self.agent("show artifacts of") => {
                 self.request = self.agent_request(|id, name| Request::Artifacts { id, name });
             }
             KeyCode::Char('r') if self.agent("respawn") => {

@@ -236,14 +236,18 @@ impl Verb for GraphAttach {
     }
 
     fn usage(&self) -> &'static str {
-        "_graph-attach   start or attach the resident graph; q detaches (the popup's command, internal)"
+        "_graph-attach [<pane> <client>]   start or attach the resident graph; q detaches (the popup's command, internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        if !argv.is_empty() {
-            writeln!(io.stderr, "usage: tx _graph-attach").map_err(failed)?;
-            return Ok(2);
-        }
+        let (pane, client) = match argv {
+            [] => (None, None),
+            [pane, client] => (Some(pane.as_str()), Some(client.as_str())),
+            _ => {
+                writeln!(io.stderr, "usage: tx _graph-attach [<pane> <client>]").map_err(failed)?;
+                return Ok(2);
+            }
+        };
         let ui = Ui::from_core(core);
         let directory = core.config().plugin_data_dir(PLUGIN_ID);
         tx_chat::ensure_dir(&directory)
@@ -259,6 +263,32 @@ impl Verb for GraphAttach {
         lock.lock().map_err(failed)?;
         ensure_resident(core, &ui)?;
         drop(lock);
+        let attached_client = client
+            .map(str::to_owned)
+            .or_else(|| ui.display_message("#{client_name}", None));
+        let target_session = format!("={POPUP_SESSION}:");
+        match attached_client.as_deref() {
+            Some(attached_client) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::CLIENT_OPTION, attached_client);
+            }
+            None => {
+                ui.quiet(&[
+                    "set-option",
+                    "-u",
+                    "-t",
+                    &target_session,
+                    run::CLIENT_OPTION,
+                ]);
+            }
+        }
+        match pane {
+            Some(pane) => {
+                let _ = ui.set_session_option(POPUP_SESSION, run::PANE_OPTION, pane);
+            }
+            None => {
+                ui.quiet(&["set-option", "-u", "-t", &target_session, run::PANE_OPTION]);
+            }
+        }
         let status = ui
             .command(&["attach-session", "-t", &format!("={POPUP_SESSION}")])
             .stdin(Stdio::inherit())
@@ -270,8 +300,7 @@ impl Verb for GraphAttach {
 }
 
 /// prefix+g: the resident in a popup on `client`; then what it asked for (Enter: show an agent,
-/// nested into `pane` when the picker would nest there; `a`: its artifact menu), which needs
-/// the terminal the popup covered.
+/// nested into `pane` when the picker would nest there), which needs the terminal the popup covered.
 struct GraphOpen;
 
 impl Verb for GraphOpen {
@@ -292,7 +321,11 @@ impl Verb for GraphOpen {
         let tx = Tx::current(core);
         let mut words = vec![tx.program()];
         words.extend(tx.arguments().iter().cloned());
-        words.push("_graph-attach".to_owned());
+        words.extend([
+            "_graph-attach".to_owned(),
+            pane.clone(),
+            client.clone(),
+        ]);
         let command = words
             .iter()
             .map(|word| shell_quote(word))

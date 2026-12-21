@@ -408,7 +408,7 @@ fn detail_lines(agent: &AgentRow, detail: Option<&Detail>, now: f64) -> Vec<Line
         "x stop"
     };
     spans.push(Span::styled(
-        format!("{first_verb}  a artifacts  t timeline"),
+        format!("{first_verb}  A artifacts  t timeline"),
         dim(),
     ));
     lines.push(Line::from(spans));
@@ -826,7 +826,7 @@ mod tests {
         );
         assert_eq!(
             lines[fixer + 4],
-            "      artifacts 1 doc · 2 diff        x stop  a artifacts  t timeline"
+            "      artifacts 1 doc · 2 diff        x stop  A artifacts  t timeline"
         );
     }
 
@@ -842,7 +842,7 @@ mod tests {
         home.key(KeyCode::Right);
         let lines = text(&render(&home));
         assert!(
-            lines[row_of(&lines, "artifacts 1 doc")].contains("r resume  a artifacts"),
+            lines[row_of(&lines, "artifacts 1 doc")].contains("r resume  A artifacts"),
             "{lines:?}"
         );
     }

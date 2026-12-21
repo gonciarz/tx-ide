@@ -37,4 +37,4 @@
                                        ╰──────────────────────╯
   ╭╮ selected   ╭╮ working   ╭╮ needs you   ╭╮ idle   ⠉⠒⠤ messages   ⠁⠂⠄ lineage only
   you  sent 4
-  enter jump · m message · f fork · a artifacts · x stop · g group: all · ? keys
+  enter jump · m message · f fork · A artifacts · x stop · g group: all · ? keys

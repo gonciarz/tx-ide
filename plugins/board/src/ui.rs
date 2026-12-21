@@ -380,6 +380,7 @@ fn help_lines() -> Vec<Line<'static>> {
             "Enter  a  p",
             "show the agent working on it: focus its pane, attach it into a pane, popup",
         ),
+        ("A", "the agent's artifacts"),
         ("o", "open the issue in the browser"),
         ("c  n", "comment on the issue; file a new issue (gh opens your editor)"),
         ("x", "close the issue, or reopen a closed one"),

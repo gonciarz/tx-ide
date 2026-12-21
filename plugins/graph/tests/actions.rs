@@ -141,7 +141,7 @@ fn stop_waits_for_y() {
 fn refusals_say_why() {
     let mut app = app();
     select(&mut app, "you");
-    for code in ['m', 'f', 'a', 'x', 'r'] {
+    for code in ['m', 'f', 'A', 'x', 'r'] {
         key(&mut app, KeyCode::Char(code));
         assert_eq!(app.request, None);
         assert!(
@@ -181,6 +181,8 @@ fn focus_and_artifacts_need_the_terminal() {
     );
     assert_eq!(actions::words(&focus), None);
     key(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.request, None);
+    key(&mut app, KeyCode::Char('A'));
     let artifacts = app.request.take().unwrap();
     assert!(matches!(artifacts, Request::Artifacts { .. }));
     assert_eq!(actions::words(&artifacts), None);

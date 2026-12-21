@@ -21,19 +21,19 @@ are atomic under the agent's lock, and every mutation appends a line to `<data>/
 ## State
 
 `state` is an [`LlmEngineState`](../internal/tx_core/state/enum.LlmEngineState.html):
-**starting** (the CLI has not reported yet), **idle** (the operator's move: the turn finished or
-stopped on an approval or a question), **working**, or **ended**. There is no separate lifecycle
+**starting** (the CLI has not reported yet), **idle** (resting at its prompt, ready for input),
+**working** (actively generating or running foreground tools), **waiting** (blocked on the
+operator and/or background shells or subagents), or **ended**. There is no separate lifecycle
 field: an agent is running while its state is not `ended`, which lasts until a respawn.
 
-An idle agent may also say why, in the record's `idle_reason`
-([`IdleReason`](../internal/tx_core/state/enum.IdleReason.html)): **finished** (the turn ended)
-or **waiting** (the turn stopped mid-way on the operator: an approval, a question, a plan to
-accept). The field exists only while the state is `idle`; core drops it in every save that moves
-the state elsewhere. Missing on an idle record, it means not known (an older record, an interrupt)
-and reads as finished. `state` alone keeps meaning "the operator's move", so a reader that does
-not care why needs no change. `tx show` and `tx ls --json` carry `idle_reason`; the `tx ls` text
-column stays the single token `idle`, so it splits on whitespace as before. A `state-changed`
-line reads `working → idle (waiting)`.
+A waiting agent says what it is waiting on in `waiting_on`
+([`WaitingOn`](../internal/tx_core/state/struct.WaitingOn.html)): `operator` (`true` on an
+approval, question, or plan), `shells` (running background shell count), and `subagents` (running
+background subagent count). The field exists only while the state is `waiting`; core drops it in
+every save that moves the state elsewhere. `tx show` and `tx ls --json` carry `waiting_on`; `tx ls`
+text and `state-changed` log lines render it as `waiting · needs you`, `waiting · 2 shells`, or
+`waiting · needs you, 1 shell`. Legacy records carrying `state: "idle", idle_reason: "waiting"` are
+normalized on read into `state: "waiting", waiting_on: { operator: true }`.
 
 The vocabulary is core's; the rules are the engine adapter's. At launch the adapter wires the
 CLI's own hooks to the engine's own program, `tx-engine-<kind> --tx-hook <Event>`, which applies
@@ -41,15 +41,15 @@ the hook in one process. `txi hook <Event>` stays for an engine that names no ho
 own and for agents launched before the engines became programs: those keep the command they
 were launched with until they are respawned. When a hook fires inside the session, core asks the
 adapter's `on_hook` for an [`LlmEngineChange`](../internal/tx_core/state/struct.LlmEngineChange.html)
-(a new state, why when it is idle, and new engine data, all optional) and writes it under the
-agent's lock. For Claude, `SessionStart`, `Stop` and `StopFailure` mean idle, finished;
-`PermissionRequest` and a permission-prompt or elicitation `Notification` mean idle, waiting
-(even with permissions skipped, `AskUserQuestion` and `ExitPlanMode` stop on the operator);
-`UserPromptSubmit` and the tool hooks mean working; `SessionEnd` means ended, unless its reason
-is `clear` or `resume`. Codex is similar: `Stop` and `Interrupt` mean finished, and a
-`PreToolUse` of its `request_user_input` question tool means waiting (read from Codex's source,
-not yet seen live). Core owns what an adapter cannot see: a new agent starts `starting`, and a
-session that vanished reads `ended` after a refresh.
+(a new state, `waiting_on` when waiting, and new engine data, all optional) and writes it under the
+agent's lock. For Claude, `SessionStart`, `Stop` and `StopFailure` mean `idle` (or `waiting` when
+background shells or subagents are still running); `PermissionRequest` and a permission-prompt or
+elicitation `Notification` mean `waiting` with `waiting_on.operator = true` (even with permissions
+skipped, `AskUserQuestion` and `ExitPlanMode` stop on the operator); `UserPromptSubmit` and the
+tool hooks mean `working`; `SessionEnd` means `ended`, unless its reason is `clear` or `resume`.
+Codex and Antigravity map their native permission, question, subagent, and shell hooks to the same
+vocabulary. Core owns what an adapter cannot see: a new agent starts `starting`, and a session that
+vanished reads `ended` after a refresh.
 
 ## Lifecycle
 

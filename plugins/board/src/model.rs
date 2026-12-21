@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 use serde_json::Value;
-use tx_core::{Agent, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, TxCore};
 
 use crate::github::{Issue, Repository};
 
@@ -322,8 +322,7 @@ fn agents_of(issue: &Issue, agents: &[Agent]) -> Vec<CardAgent> {
             id: agent.id.to_string(),
             name: agent.name.clone(),
             state: agent.state,
-            waiting: agent.state == LlmEngineState::Idle
-                && agent.idle_reason == Some(IdleReason::Waiting),
+            waiting: agent.needs_operator(),
         })
         .collect()
 }

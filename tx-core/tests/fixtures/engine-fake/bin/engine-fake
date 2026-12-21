@@ -13,8 +13,8 @@ import sys
 DATA = os.environ["TX_PLUGIN_DATA_DIR"]
 LAUNCH = {"program": "sleep", "args": ["600"]}
 CHANGES = {
-    "Stop": {"state": "idle", "idle_reason": "finished"},
-    "PermissionRequest": {"state": "idle", "idle_reason": "waiting"},
+    "Stop": {"state": "idle"},
+    "PermissionRequest": {"state": "waiting", "waiting_on": {"operator": True}},
     "UserPromptSubmit": {"state": "working"},
 }
 

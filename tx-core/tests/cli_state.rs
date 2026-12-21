@@ -39,26 +39,30 @@ fn the_wired_hooks_move_an_agent_session() {
 
     assert!(cli.txi_hook("Stop", &id, "{}").status.success());
     assert_eq!(cli.state_of("a"), "idle");
-    assert_eq!(cli.show("a")["idle_reason"], "finished");
+    assert_eq!(cli.show("a").get("waiting_on"), None);
 
     assert!(cli.txi_hook("UserPromptSubmit", &id, "{}").status.success());
     assert_eq!(cli.state_of("a"), "working");
-    assert_eq!(cli.show("a").get("idle_reason"), None);
+    assert_eq!(cli.show("a").get("waiting_on"), None);
 
     assert!(
         cli.txi_hook("PermissionRequest", &id, "{}")
             .status
             .success()
     );
-    assert_eq!(cli.state_of("a"), "idle", "stopped on the operator");
-    assert_eq!(cli.show("a")["idle_reason"], "waiting");
+    assert_eq!(cli.state_of("a"), "waiting", "stopped on the operator");
+    assert_eq!(cli.show("a")["waiting_on"], serde_json::json!({"operator": true}));
     assert!(
-        cli.ok(&["ls"]).starts_with(&format!("{id}\ta\tidle\t")),
-        "the text column stays one token"
+        cli.ok(&["ls"])
+            .starts_with(&format!("{id}\ta\twaiting · needs you\t")),
+        "ls displays waiting · needs you"
     );
     let listing: Value = serde_json::from_str(&cli.ok(&["ls", "--json"])).unwrap();
-    assert_eq!(listing[0]["state"], "idle");
-    assert_eq!(listing[0]["idle_reason"], "waiting");
+    assert_eq!(listing[0]["state"], "waiting");
+    assert_eq!(
+        listing[0]["waiting_on"],
+        serde_json::json!({"operator": true})
+    );
     // A second waiting hook while already waiting produces no duplicate transition.
     assert!(
         cli.txi_hook("PermissionRequest", &id, "{}")
@@ -70,16 +74,16 @@ fn the_wired_hooks_move_an_agent_session() {
     assert_eq!(cli.state_of("a"), "working");
     assert!(cli.txi_hook("Stop", &id, "not json").status.success());
     assert_eq!(cli.state_of("a"), "idle");
-    assert_eq!(cli.show("a")["idle_reason"], "finished");
+    assert_eq!(cli.show("a").get("waiting_on"), None);
 
     assert_eq!(
         cli.state_log(),
         [
-            "starting → idle (finished)",
-            "idle (finished) → working",
-            "working → idle (waiting)",
-            "idle (waiting) → working",
-            "working → idle (finished)"
+            "starting → idle",
+            "idle → working",
+            "working → waiting · needs you",
+            "waiting · needs you → working",
+            "working → idle"
         ]
     );
 

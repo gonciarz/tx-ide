@@ -120,7 +120,6 @@ fn session_with(parent: Option<AgentId>, tags: Vec<String>, state: LlmEngineStat
         roles: vec![],
         definition: None,
         state,
-        idle_reason: None,
         waiting_on: None,
         created_at: 1.0,
         last_modified_at: 1.0,

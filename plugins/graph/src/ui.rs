@@ -1157,7 +1157,7 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
         return;
     }
     let since = node.last_activity.unwrap_or(node.created_at);
-    let state_word = if state == NodeState::Waiting {
+    let state_word = if matches!(state, NodeState::Waiting | NodeState::NeedsYou) {
         node.waiting_on
             .and_then(tx_core::WaitingOn::summary)
             .unwrap_or_else(|| state.word().to_owned())

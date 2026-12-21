@@ -714,7 +714,7 @@ mod tests {
     use crate::plugin::PluginStatus;
     use crate::plugin::manifest::ManifestProgram;
     use crate::profile::Profile;
-    use crate::state::IdleReason;
+    use crate::state::LlmEngineState;
     use serde_json::json;
 
     /// An engine that answers every method, notes each start in `starts` (its pid) and each
@@ -725,7 +725,7 @@ while IFS= read -r line; do
   case "$line" in
     '{"method":"configure"'*) echo '{"ok":{"configured":true}}' ;;
     '{"method":"start"'*|'{"method":"resume"'*|'{"method":"fork"'*) echo '{"ok":{"program":"sleep","args":["600"]}}' ;;
-    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle","idle_reason":"finished"}}' ;;
+    '{"method":"on_hook"'*) echo '{"ok":{"state":"idle"}}' ;;
     '{"method":"restore"'*) echo '{"ok":true}' ;;
     '{"method":"receive_message"'*) echo '{"ok":{"text":{"text":"framed","submit":false}}}' ;;
     '{"method":"interrupt"'*) echo '{"ok":{"input":{"key":"C-c"}}}' ;;
@@ -957,7 +957,7 @@ done"#;
         assert_eq!(engine.fork(&request, &session, "branch").unwrap(), plan);
         assert_eq!(
             engine.on_hook(&session, &hook("Stop")),
-            LlmEngineChange::idle(IdleReason::Finished)
+            LlmEngineChange::to(LlmEngineState::Idle)
         );
         engine.archive(&session, Path::new("/archive")).unwrap();
         assert!(engine.restore(&session, Path::new("/archive")).unwrap());
@@ -1074,7 +1074,7 @@ done"#;
         assert!(fixture.calls().is_empty());
         assert_eq!(
             engine.on_hook(&session(), &hook("Stop")),
-            LlmEngineChange::idle(IdleReason::Finished)
+            LlmEngineChange::to(LlmEngineState::Idle)
         );
         assert_eq!(fixture.starts(), 1);
         assert_eq!(

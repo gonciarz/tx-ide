@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::engine::EngineKind;
 use crate::error::CoreError;
-use crate::state::{IdleReason, LlmEngineState, WaitingOn};
+use crate::state::{LlmEngineState, WaitingOn};
 
 /// The record schema this build reads and writes; any other version is unreadable.
 pub const RECORD_VERSION: u64 = 2;
@@ -92,6 +92,7 @@ pub use tx_harness::DefinitionChoice;
 /// An agent is running while `state` is not `Ended`; `Ended` is the terminal state (the
 /// process exited or was stopped; the event log says which). There is no separate lifecycle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "AgentWire")]
 pub struct Agent {
     pub id: AgentId,
     pub name: String,
@@ -107,13 +108,9 @@ pub struct Agent {
     pub definition: Option<DefinitionChoice>,
     /// The agent's state as its engine adapter reported it. Core-owned.
     pub state: LlmEngineState,
-    /// Why the agent is `Idle`, when its adapter said; core clears it in every save that moves
-    /// `state` away from `Idle`. `None` on an idle record: not known (an older record, an
-    /// interrupt), read as finished.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_reason: Option<IdleReason>,
-    /// What the agent is waiting on while `state` is `Waiting` (running background shells and/or
-    /// subagents); core clears it in every save that moves `state` away from `Waiting`.
+    /// What the agent is waiting on while `state` is `Waiting` (the operator and/or running
+    /// background shells or subagents); core clears it in every save that moves `state` away
+    /// from `Waiting`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<WaitingOn>,
     pub created_at: f64,
@@ -141,6 +138,68 @@ pub struct Agent {
     /// Keys this build does not know; kept so a newer build's fields survive a rewrite.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+/// Wire layout accepted on read, absorbing the retired `idle_reason` key from older v2 records
+/// and older remote hosts (`state: "idle", idle_reason: "waiting"` → `state: Waiting, waiting_on:
+/// { operator: true }`) without writing `idle_reason` back out.
+#[derive(Deserialize)]
+struct AgentWire {
+    id: AgentId,
+    name: String,
+    engine: EngineKind,
+    working_directory: PathBuf,
+    roles: Vec<String>,
+    #[serde(default)]
+    definition: Option<DefinitionChoice>,
+    state: LlmEngineState,
+    #[serde(default)]
+    waiting_on: Option<WaitingOn>,
+    #[serde(default)]
+    idle_reason: Option<String>,
+    created_at: f64,
+    last_modified_at: f64,
+    #[serde(default)]
+    last_activity_at: Option<f64>,
+    tags: Vec<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    #[serde(default)]
+    parent_id: Option<AgentId>,
+    #[serde(default)]
+    ext: BTreeMap<String, Value>,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+impl From<AgentWire> for Agent {
+    fn from(wire: AgentWire) -> Self {
+        let (state, waiting_on) = if wire.state == LlmEngineState::Idle
+            && wire.idle_reason.as_deref() == Some("waiting")
+        {
+            (LlmEngineState::Waiting, Some(WaitingOn::operator()))
+        } else {
+            (wire.state, wire.waiting_on)
+        };
+        Self {
+            id: wire.id,
+            name: wire.name,
+            engine: wire.engine,
+            working_directory: wire.working_directory,
+            roles: wire.roles,
+            definition: wire.definition,
+            state,
+            waiting_on,
+            created_at: wire.created_at,
+            last_modified_at: wire.last_modified_at,
+            last_activity_at: wire.last_activity_at,
+            tags: wire.tags,
+            env: wire.env,
+            parent_id: wire.parent_id,
+            ext: wire.ext,
+            other: wire.other,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -232,18 +291,31 @@ impl Agent {
         self.ext.get(plugin).map(T::deserialize).transpose()
     }
 
+    /// True when the agent is stopped mid-turn waiting on the operator (a question, approval,
+    /// or plan).
+    pub fn needs_operator(&self) -> bool {
+        self.state == LlmEngineState::Waiting
+            && self.waiting_on.is_some_and(WaitingOn::needs_operator)
+    }
+
     /// True while the agent has a shell command running: either waiting on background shell(s)
     /// (`state == Waiting`) or actively executing a foreground shell tool (`state == Working`
     /// with non-empty `ext.<engine>.active_shells`).
     pub fn has_running_shell(&self) -> bool {
-        match self.state {
-            LlmEngineState::Waiting => self.waiting_on.is_none_or(|waiting| waiting.shells > 0),
-            LlmEngineState::Working => self
-                .ext
+        let active_shells = || {
+            self.ext
                 .get(self.engine.as_str())
                 .and_then(|data| data.get(crate::engine::ACTIVE_SHELLS_KEY))
                 .and_then(Value::as_array)
-                .is_some_and(|shells| !shells.is_empty()),
+                .is_some_and(|shells| !shells.is_empty())
+        };
+        match self.state {
+            LlmEngineState::Waiting => match self.waiting_on {
+                Some(waiting) if waiting.shells > 0 => true,
+                Some(_) => active_shells(),
+                None => true,
+            },
+            LlmEngineState::Working => active_shells(),
             LlmEngineState::Starting | LlmEngineState::Idle | LlmEngineState::Ended => false,
         }
     }
@@ -278,7 +350,6 @@ mod tests {
             roles: vec!["COMMON".into(), "dev".into()],
             definition: None,
             state: LlmEngineState::Working,
-            idle_reason: None,
             waiting_on: None,
             created_at: 1727000000.5,
             last_modified_at: 1727000000.5,
@@ -301,7 +372,6 @@ mod tests {
             roles: vec![],
             definition: None,
             state: LlmEngineState::Ended,
-            idle_reason: None,
             waiting_on: None,
             created_at: 1.0,
             last_modified_at: 2.0,
@@ -326,6 +396,35 @@ mod tests {
     fn an_ended_agent_round_trips_through_json() {
         let text = ended().to_json().unwrap();
         assert_eq!(Agent::from_json(&text).unwrap(), ended());
+    }
+
+    #[test]
+    fn legacy_idle_reason_normalizes_on_read() {
+        let legacy_waiting = r#"{
+            "version": 2,
+            "id": "b0000000-0000-4000-8000-000000000001",
+            "name": "worker-1",
+            "engine": "claude",
+            "working_directory": "/tmp/w",
+            "roles": [],
+            "state": "idle",
+            "idle_reason": "waiting",
+            "created_at": 1.0,
+            "last_modified_at": 1.0,
+            "tags": []
+        }"#;
+        let parsed = Agent::from_json(legacy_waiting).unwrap();
+        assert_eq!(parsed.state, LlmEngineState::Waiting);
+        assert_eq!(parsed.waiting_on, Some(WaitingOn::operator()));
+        assert!(parsed.needs_operator());
+        assert!(!parsed.other.contains_key("idle_reason"));
+        assert!(!parsed.to_json().unwrap().contains("idle_reason"));
+
+        let legacy_finished = legacy_waiting.replace(r#""waiting""#, r#""finished""#);
+        let finished = Agent::from_json(&legacy_finished).unwrap();
+        assert_eq!(finished.state, LlmEngineState::Idle);
+        assert_eq!(finished.waiting_on, None);
+        assert!(!finished.other.contains_key("idle_reason"));
     }
 
     #[test]

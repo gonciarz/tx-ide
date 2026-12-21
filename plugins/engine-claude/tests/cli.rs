@@ -451,11 +451,11 @@ fn the_wired_hooks_move_a_claude_session() {
 
     fire(&cli, &command, &id, &json!({"source": "startup"}));
     assert_eq!(show(&cli, "a")["state"], "idle");
-    assert_eq!(show(&cli, "a")["idle_reason"], "finished");
+    assert_eq!(show(&cli, "a").get("waiting_on"), None);
 
     assert!(txi_hook(&cli, "UserPromptSubmit", &id, "{}").status.success());
     assert_eq!(show(&cli, "a")["state"], "working");
-    assert_eq!(show(&cli, "a").get("idle_reason"), None);
+    assert_eq!(show(&cli, "a").get("waiting_on"), None);
     assert!(
         txi_hook(
             &cli,
@@ -466,16 +466,17 @@ fn the_wired_hooks_move_a_claude_session() {
         .status
         .success()
     );
-    assert_eq!(show(&cli, "a")["state"], "idle", "stopped on the operator");
-    assert_eq!(show(&cli, "a")["idle_reason"], "waiting");
+    assert_eq!(show(&cli, "a")["state"], "waiting", "stopped on the operator");
+    assert_eq!(show(&cli, "a")["waiting_on"], json!({"operator": true}));
     assert!(
-        cli.ok(&["ls"]).starts_with(&format!("{id}\ta\tidle\t")),
-        "the text column stays one token"
+        cli.ok(&["ls"])
+            .starts_with(&format!("{id}\ta\twaiting · needs you\t")),
+        "ls displays waiting · needs you"
     );
     let listing: Value = serde_json::from_str(&cli.ok(&["ls", "--json"])).unwrap();
-    assert_eq!(listing[0]["state"], "idle");
-    assert_eq!(listing[0]["idle_reason"], "waiting");
-    // Six seconds later Claude also notifies; the agent is already waiting.
+    assert_eq!(listing[0]["state"], "waiting");
+    assert_eq!(listing[0]["waiting_on"], json!({"operator": true}));
+    // Six seconds later Claude also notifies; the agent is already waiting on the operator.
     assert!(
         txi_hook(
             &cli,
@@ -490,16 +491,16 @@ fn the_wired_hooks_move_a_claude_session() {
     assert_eq!(show(&cli, "a")["state"], "working");
     assert!(txi_hook(&cli, "Stop", &id, "not json").status.success());
     assert_eq!(show(&cli, "a")["state"], "idle");
-    assert_eq!(show(&cli, "a")["idle_reason"], "finished");
+    assert_eq!(show(&cli, "a").get("waiting_on"), None);
 
     assert_eq!(
         state_log(&cli),
         [
-            "starting → idle (finished)",
-            "idle (finished) → working",
-            "working → idle (waiting)",
-            "idle (waiting) → working",
-            "working → idle (finished)"
+            "starting → idle",
+            "idle → working",
+            "working → waiting · needs you",
+            "waiting · needs you → working",
+            "working → idle"
         ]
     );
 

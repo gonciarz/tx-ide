@@ -787,7 +787,6 @@ mod tests {
             definition: None,
             env: Vec::new(),
             state: LlmEngineState::Idle,
-            idle_reason: None,
             waiting_on: None,
             created_at: 0.0,
             last_modified_at: 0.0,

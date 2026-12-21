@@ -56,10 +56,9 @@ use tx_core::engine::{
     ToolsRequest,
 };
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile,
-    SkillProvider, WaitingOn, WorkspaceAction, engine_data, hook_shell_command, mirror_file,
-    mirror_file_exact, mirror_tree,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, Profile, SkillProvider, WaitingOn,
+    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact, mirror_tree,
 };
 
 pub const CLAUDE_BIN: &str = "claude";
@@ -597,13 +596,13 @@ impl LlmEngine for ClaudeAdapter {
                 let engine_data = conversation_started(base, &hook.payload).or(updated);
                 LlmEngineChange {
                     engine_data,
-                    ..LlmEngineChange::idle(IdleReason::Finished)
+                    ..LlmEngineChange::idle()
                 }
             }
             "Stop" => handle_stop(current, &hook.payload),
             "StopFailure" => LlmEngineChange {
                 engine_data: clear_active_shells(current),
-                ..LlmEngineChange::idle(IdleReason::Finished)
+                ..LlmEngineChange::idle()
             },
             "UserPromptSubmit" => LlmEngineChange::to(LlmEngineState::Working),
             // Subagents fire PreToolUse/PostToolUse on the parent's hooks with `agent_id` set;
@@ -649,12 +648,12 @@ impl LlmEngine for ClaudeAdapter {
             }
             // A tool stopped on the operator before it runs: an approval, and even with
             // permissions skipped, `AskUserQuestion` and `ExitPlanMode`.
-            "PermissionRequest" => LlmEngineChange::idle(IdleReason::Waiting),
+            "PermissionRequest" => LlmEngineChange::needs_operator(),
             "Notification"
                 if field("notification_type")
                     .is_some_and(|kind| MID_TURN_NOTIFICATIONS.contains(&kind)) =>
             {
-                LlmEngineChange::idle(IdleReason::Waiting)
+                LlmEngineChange::needs_operator()
             }
             "SessionEnd"
                 if !field("reason")
@@ -959,7 +958,7 @@ fn handle_stop(current: &Value, payload: &Value) -> LlmEngineChange {
     }
 
     if any_running {
-        let waiting_on = WaitingOn { shells, subagents };
+        let waiting_on = WaitingOn::new(shells, subagents);
         let engine_data = update_active_shells(current, |active| {
             *active = running_shell_ids;
         });
@@ -970,7 +969,7 @@ fn handle_stop(current: &Value, payload: &Value) -> LlmEngineChange {
     } else {
         LlmEngineChange {
             engine_data: clear_active_shells(current),
-            ..LlmEngineChange::idle(IdleReason::Finished)
+            ..LlmEngineChange::idle()
         }
     }
 }
@@ -1247,7 +1246,6 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state,
-            idle_reason: None,
             waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
@@ -1287,11 +1285,11 @@ mod tests {
     }
 
     fn finished() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Finished)
+        LlmEngineChange::idle()
     }
 
     fn waiting() -> LlmEngineChange {
-        LlmEngineChange::idle(IdleReason::Waiting)
+        LlmEngineChange::needs_operator()
     }
 
     #[test]
@@ -1448,13 +1446,7 @@ mod tests {
             ),
         );
         assert_eq!(stop_waiting.state, Some(Waiting));
-        assert_eq!(
-            stop_waiting.waiting_on,
-            Some(WaitingOn {
-                shells: 1,
-                subagents: 1,
-            })
-        );
+        assert_eq!(stop_waiting.waiting_on, Some(WaitingOn::new(1, 1)));
         let waiting_data = stop_waiting.engine_data.unwrap();
         assert_eq!(waiting_data[ACTIVE_SHELLS_KEY], json!(["bg-shell-1"]));
 
@@ -1474,7 +1466,7 @@ mod tests {
             &hook("Stop", json!({"background_tasks": []})),
         );
         assert_eq!(stop_done.state, Some(Idle));
-        assert_eq!(stop_done.idle_reason, Some(IdleReason::Finished));
+        assert_eq!(stop_done.waiting_on, None);
         assert!(stop_done.engine_data.unwrap().get(ACTIVE_SHELLS_KEY).is_none());
     }
 

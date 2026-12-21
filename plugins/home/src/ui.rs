@@ -198,7 +198,7 @@ fn header_line(home: &Home, width: usize, logo_above: bool) -> Line<'static> {
         .filter(|agent| agent.state != LlmEngineState::Ended)
         .count();
     let waiting = agents()
-        .filter(|agent| agent.state == LlmEngineState::Idle && agent.waiting)
+        .filter(|agent| agent.state == LlmEngineState::Waiting && agent.waiting)
         .count();
     let ended_today = agents()
         .filter(|agent| agent.state == LlmEngineState::Ended && context.now - agent.age_at <= DAY)
@@ -278,11 +278,11 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
     let glyphs = active().glyphs;
     let (glyph, word, glyph_style) = match agent.state {
         LlmEngineState::Working => (glyphs.working, "working", role(Role::Working)),
-        LlmEngineState::Waiting => (glyphs.waiting, "waiting", role(Role::Info)),
-        LlmEngineState::Starting => (glyphs.starting, "starting", role(Role::Muted)),
-        LlmEngineState::Idle if agent.waiting => {
+        LlmEngineState::Waiting if agent.waiting => {
             (glyphs.needs_you, "needs you", role(Role::Signal))
         }
+        LlmEngineState::Waiting => (glyphs.waiting, "waiting", role(Role::Info)),
+        LlmEngineState::Starting => (glyphs.starting, "starting", role(Role::Muted)),
         LlmEngineState::Idle => (glyphs.idle, "idle", dim()),
         LlmEngineState::Ended => (glyphs.ended, "ended", dim()),
     };
@@ -323,7 +323,7 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
         }
     }
     if agent.state == LlmEngineState::Waiting
-        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::summary)
+        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::task_summary)
     {
         spans.push(Span::styled(format!("  · {summary}"), role(Role::Info)));
     }
@@ -752,11 +752,12 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_idle_on_the_operator_reads_needs_you() {
+    fn an_agent_waiting_on_the_operator_reads_needs_you() {
         let mut home = Home::new(context());
         home.context.agents.push(AgentRow {
             waiting: true,
-            ..agent("a3", "asks", LlmEngineState::Idle, 940.0, 0)
+            waiting_on: Some(tx_core::WaitingOn::operator()),
+            ..agent("a3", "asks", LlmEngineState::Waiting, 940.0, 0)
         });
         let buf = render(&home);
         let lines = text(&buf);

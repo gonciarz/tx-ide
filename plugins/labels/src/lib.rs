@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use tx_core::{
-    Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, Plugin, PluginError,
-    Registry, TxCore, Verb, VerbError, VerbIo, events,
+    Agent, AgentId, CoreError, ListFilter, LlmEngineState, Plugin, PluginError, Registry, TxCore,
+    Verb, VerbError, VerbIo, events,
 };
 
 use tx_client::render::{PickerEntry, activity_at, reltime};
@@ -310,28 +310,40 @@ fn remote_proxy_label(
     Some(label)
 }
 
-/// The state's glyph and a space: green while the agent works, info while waiting on background
-/// shells or subagents, signal when resting on the operator, muted otherwise; nothing when ended.
+/// The state's glyph and a space: green while the agent works, signal when waiting on the
+/// operator, info while waiting on background shells or subagents, muted otherwise; nothing when
+/// ended.
 fn state_mark(session: &Agent, theme: &tx_client::theme::Theme) -> String {
     let glyphs = theme.glyphs;
     let (glyph, role) = match session.state {
         LlmEngineState::Working => (glyphs.working, Role::Working),
+        LlmEngineState::Waiting if session.needs_operator() => (glyphs.needs_you, Role::Signal),
         LlmEngineState::Waiting => (glyphs.waiting, Role::Info),
         LlmEngineState::Starting => (glyphs.starting, Role::Muted),
-        LlmEngineState::Idle if session.idle_reason == Some(IdleReason::Waiting) => {
-            (glyphs.needs_you, Role::Signal)
-        }
         LlmEngineState::Idle => (glyphs.idle, Role::Muted),
         LlmEngineState::Ended => return String::new(),
     };
     format!("#[{}]{glyph}#[default] ", theme.tmux_fg_style(role))
 }
 
-/// The state detail after the agent name: `waiting` (plus background task breakdown) while
-/// waiting on shells/subagents, age since last activity (with `needs you` when waiting on the
-/// operator) while idle; nothing while working, starting or ended.
+/// The state detail after the agent name: `needs you <age>` when waiting on the operator,
+/// `waiting` (plus background task breakdown) while waiting on shells/subagents, age since last
+/// activity while idle; nothing while working, starting or ended.
 fn state_age(session: &Agent, now: f64) -> String {
     let theme = active();
+    if session.needs_operator() {
+        let since = activity_at(PickerEntry::Agent(session));
+        let age = if now - since < 60.0 {
+            "0m".to_owned()
+        } else {
+            reltime(Some(since), now)
+        };
+        let detail = match session.waiting_on.and_then(tx_core::WaitingOn::task_summary) {
+            Some(tasks) => format!("needs you {age}, {tasks}"),
+            None => format!("needs you {age}"),
+        };
+        return format!("  #[{}]{detail}#[default]", theme.tmux_fg_style(Role::Signal));
+    }
     if session.state == LlmEngineState::Waiting {
         let label = tx_core::state_display(session.state, session.waiting_on);
         return format!("  #[{}]{label}#[default]", theme.tmux_fg_style(Role::Info));
@@ -345,12 +357,5 @@ fn state_age(session: &Agent, now: f64) -> String {
     } else {
         reltime(Some(since), now)
     };
-    if session.idle_reason == Some(IdleReason::Waiting) {
-        format!(
-            "  #[{}]needs you {age}#[default]",
-            theme.tmux_fg_style(Role::Signal)
-        )
-    } else {
-        format!("  #[{}]{age}#[default]", theme.tmux_fg_style(Role::Muted))
-    }
+    format!("  #[{}]{age}#[default]", theme.tmux_fg_style(Role::Muted))
 }

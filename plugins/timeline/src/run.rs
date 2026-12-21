@@ -73,10 +73,7 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     let cached = tx_client::remote::cached_agents(core);
     let waiting_targets: std::collections::HashSet<String> = cached
         .iter()
-        .filter(|entry| {
-            entry.agent.state == tx_core::LlmEngineState::Idle
-                && entry.agent.idle_reason == Some(tx_core::IdleReason::Waiting)
-        })
+        .filter(|entry| entry.agent.needs_operator())
         .map(|entry| entry.target.clone())
         .collect();
     let remote_waiting_on: std::collections::HashMap<String, tx_core::WaitingOn> = cached

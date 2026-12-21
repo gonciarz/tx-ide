@@ -80,8 +80,7 @@ pub use plugin::{
 };
 pub use profile::{Profile, Profiles, ResolvedProfile, RoleError, SkillProvider};
 pub use state::{
-    IdleReason, LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, state_display,
-    state_label, state_label_full,
+    LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, state_display, state_label,
 };
 #[doc(hidden)]
 pub use store::AgentStore;

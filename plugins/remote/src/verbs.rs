@@ -797,7 +797,6 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
                             "id": agent.id,
                             "name": agent.name,
                             "state": agent.state,
-                            "idle_reason": agent.idle_reason,
                             "waiting_on": agent.waiting_on,
                             "working_directory": agent.working_directory,
                             "tags": tags,

@@ -684,7 +684,7 @@ fn peer_send_waits_for_running_shell_and_preserves_multiline_payload() {
                 &release_recipient,
                 tx_core::LlmEngineHook {
                     name: "idle".into(),
-                    payload: serde_json::json!({"idle_reason": "finished"}),
+                    payload: serde_json::json!({}),
                     at: 11.0,
                 },
             )

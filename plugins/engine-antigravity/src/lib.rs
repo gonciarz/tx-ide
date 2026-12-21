@@ -59,9 +59,9 @@ use tx_core::engine::{
 };
 use tx_core::harness::{McpServer, bearer_variable, variable_name};
 use tx_core::{
-    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, IdleReason, Input, Key, LaunchPlan,
-    LaunchRequest, LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn,
-    WorkspaceAction, engine_data, hook_shell_command, mirror_file, mirror_file_exact,
+    Agent, ENGINE_ARGS_OPTION, EngineError, EngineKind, Input, Key, LaunchPlan, LaunchRequest,
+    LlmEngine, LlmEngineChange, LlmEngineHook, LlmEngineState, WaitingOn, WorkspaceAction,
+    engine_data, hook_shell_command, mirror_file, mirror_file_exact,
 };
 
 pub const AGY_BIN: &str = "agy";
@@ -969,12 +969,13 @@ impl AntigravityAdapter {
         set_string_list(&mut data, ACTIVE_SUBAGENTS_KEY, active_subagents.clone());
         let updated_data = Value::Object(data);
         if session.state == LlmEngineState::Waiting {
-            let waiting_on = WaitingOn::new(
-                active_shells.len() as u32,
-                active_subagents.len() as u32,
-            );
+            let waiting_on = WaitingOn {
+                operator: session.needs_operator(),
+                shells: active_shells.len() as u32,
+                subagents: active_subagents.len() as u32,
+            };
             if waiting_on.is_empty() {
-                LlmEngineChange::idle(IdleReason::Finished).engine_data(updated_data)
+                LlmEngineChange::idle().engine_data(updated_data)
             } else {
                 LlmEngineChange::waiting(Some(waiting_on)).engine_data(updated_data)
             }
@@ -1234,7 +1235,11 @@ impl LlmEngine for AntigravityAdapter {
             "PreInvocation" | "PostInvocation" => LlmEngineChange::to(LlmEngineState::Working),
             "PreToolUse" => {
                 if tool == Some(QUESTION_TOOL) {
-                    LlmEngineChange::idle(IdleReason::Waiting)
+                    LlmEngineChange::waiting(Some(WaitingOn {
+                        operator: true,
+                        shells: active_shells.len() as u32,
+                        subagents: active_subagents.len() as u32,
+                    }))
                 } else {
                     if tool == Some(SHELL_TOOL)
                         && let Some(call_id) = shell_call_id(&hook.payload)
@@ -1266,12 +1271,10 @@ impl LlmEngine for AntigravityAdapter {
                 } else {
                     active_shells.clear();
                     active_subagents.clear();
-                    LlmEngineChange::idle(IdleReason::Finished)
+                    LlmEngineChange::idle()
                 }
             }
-            READY_EVENT if session.state == LlmEngineState::Starting => {
-                LlmEngineChange::idle(IdleReason::Finished)
-            }
+            READY_EVENT if session.state == LlmEngineState::Starting => LlmEngineChange::idle(),
             _ => LlmEngineChange::NONE,
         };
 
@@ -1851,7 +1854,6 @@ mod tests {
             roles: Vec::new(),
             definition: None,
             state,
-            idle_reason: None,
             waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
@@ -1875,7 +1877,6 @@ mod tests {
     fn apply(agent: &mut Agent, change: LlmEngineChange) {
         if let Some(state) = change.state {
             agent.state = state;
-            agent.idle_reason = change.idle_reason.filter(|_| state == LlmEngineState::Idle);
             agent.waiting_on = change
                 .waiting_on
                 .filter(|_| state == LlmEngineState::Waiting);
@@ -1968,7 +1969,6 @@ mod tests {
         );
         apply(&mut agent, change);
         assert_eq!(agent.state, LlmEngineState::Idle);
-        assert_eq!(agent.idle_reason, Some(IdleReason::Finished));
         assert_eq!(agent.waiting_on, None);
     }
 
@@ -2062,7 +2062,6 @@ mod tests {
         );
         apply(&mut agent, change);
         assert_eq!(agent.state, LlmEngineState::Idle);
-        assert_eq!(agent.idle_reason, Some(IdleReason::Finished));
         assert!(agent.ext[EXT_KEY].get(ACTIVE_SUBAGENTS_KEY).is_none());
     }
 
@@ -2084,8 +2083,7 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(change.state, Some(LlmEngineState::Idle));
-        assert_eq!(change.idle_reason, Some(IdleReason::Waiting));
-        assert_eq!(change.waiting_on, None);
+        assert_eq!(change.state, Some(LlmEngineState::Waiting));
+        assert_eq!(change.waiting_on, Some(WaitingOn::operator()));
     }
 }

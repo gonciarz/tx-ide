@@ -4,7 +4,7 @@
 //! and a mark goes with its session. The record stays the truth: [`need_of`] reads it.
 
 use tx_client::tmux::Ui;
-use tx_core::{Agent, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore};
+use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, TxCore};
 
 /// Kept in LOCKSTEP with `keys/attention.tmux`, which reads it in the status line and the hooks.
 pub const MARK_OPTION: &str = "@tx-attention";
@@ -48,12 +48,15 @@ impl Need {
     }
 }
 
-/// What an idle agent's record asks of the operator; `None` while it starts, works or has ended.
+/// What an agent's record asks of the operator: `Waiting` when it needs the operator, `Finished`
+/// when idle at its prompt, `None` while it starts, works, waits only on background tasks, or has
+/// ended.
 pub fn need_of(agent: &Agent) -> Option<Need> {
-    (agent.state == LlmEngineState::Idle).then_some(match agent.idle_reason {
-        Some(IdleReason::Waiting) => Need::Waiting,
-        Some(IdleReason::Finished) | None => Need::Finished,
-    })
+    match agent.state {
+        LlmEngineState::Waiting if agent.needs_operator() => Some(Need::Waiting),
+        LlmEngineState::Idle => Some(Need::Finished),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,10 +176,10 @@ pub struct EventSnapshot {
 pub fn swarm_rendered(agents: &[Agent]) -> String {
     let (mut working, mut waiting_tasks, mut needs_you, mut resting) = (0, 0, 0, 0);
     for agent in agents {
-        match (agent.state, agent.idle_reason) {
-            (LlmEngineState::Working, _) => working += 1,
-            (LlmEngineState::Waiting, _) => waiting_tasks += 1,
-            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => needs_you += 1,
+        match agent.state {
+            LlmEngineState::Working => working += 1,
+            LlmEngineState::Waiting if agent.needs_operator() => needs_you += 1,
+            LlmEngineState::Waiting => waiting_tasks += 1,
             _ => resting += 1,
         }
     }

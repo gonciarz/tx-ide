@@ -16,7 +16,7 @@ use crate::plugin::external::TRACE_VERB;
 use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
 use crate::{
-    Agent, AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, LlmEngineState,
+    Agent, AgentId, CoreError, CreateOptions, ForkOptions, ListFilter, LlmEngineState,
     PluginStatus, SendOptions, Sender, TxCore, WaitingOn, state_display,
 };
 
@@ -813,7 +813,6 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                                 "host": serde_json::Value::Null,
                                 "remote": false,
                                 "state": session.state.as_str(),
-                                "idle_reason": session.idle_reason.map(IdleReason::as_str),
                                 "waiting_on": session.waiting_on,
                                 "working_directory": session.working_directory,
                                 "tags": session.tags,
@@ -823,7 +822,6 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                                 "id": session.id.as_str(),
                                 "name": session.name,
                                 "state": session.state.as_str(),
-                                "idle_reason": session.idle_reason.map(IdleReason::as_str),
                                 "waiting_on": session.waiting_on,
                                 "working_directory": session.working_directory,
                                 "tags": session.tags,
@@ -839,7 +837,6 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         "host": remote.host,
                         "remote": true,
                         "state": remote.state.as_str(),
-                        "idle_reason": remote.idle_reason.map(IdleReason::as_str),
                         "waiting_on": remote.waiting_on,
                         "working_directory": remote.working_directory,
                         "tags": remote.tags,
@@ -1102,7 +1099,6 @@ struct CachedRemoteRow {
     target: String,
     host: String,
     state: LlmEngineState,
-    idle_reason: Option<IdleReason>,
     waiting_on: Option<WaitingOn>,
     working_directory: std::path::PathBuf,
     tags: Vec<String>,
@@ -1152,7 +1148,6 @@ fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRe
                 target: qualified,
                 host: host_name.clone(),
                 state: agent.state,
-                idle_reason: agent.idle_reason,
                 waiting_on: agent.waiting_on,
                 working_directory: agent.working_directory,
                 tags,

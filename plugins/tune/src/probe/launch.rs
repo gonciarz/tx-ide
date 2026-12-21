@@ -151,7 +151,6 @@ pub fn plan(core: &TxCore, choice: &Choice, scratch: &Path) -> Result<Launch, Ve
         roles,
         definition: Some(definition),
         state: LlmEngineState::Starting,
-        idle_reason: None,
         waiting_on: None,
         created_at: 0.0,
         last_modified_at: 0.0,

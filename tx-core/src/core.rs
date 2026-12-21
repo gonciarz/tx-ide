@@ -16,7 +16,7 @@ use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, ResolvedProfile};
 use crate::program;
-use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, WaitingOn, state_label_full};
+use crate::state::{LlmEngineHook, LlmEngineState, WaitingOn, state_label};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
 use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
 use crate::worktree::WorktreeManager;
@@ -503,33 +503,29 @@ fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<(
 /// `StateChanged`: `Exited` / `Stopped` already say so, and the save stamps when.
 fn mark_ended(session: &mut Agent) {
     session.state = LlmEngineState::Ended;
-    session.idle_reason = None;
     session.waiting_on = None;
 }
 
-/// Moves the agent to `to` (with `idle_reason` when `to` is `Idle`, `waiting_on` when `to` is
-/// `Waiting`, none otherwise), stamping its activity, and returns the `StateChanged` (`from → to`);
-/// `None` when state, idle reason and waiting_on are already those.
+/// Moves the agent to `to` (with `waiting_on` when `to` is `Waiting`, none otherwise), stamping
+/// its activity, and returns the `StateChanged` (`from → to`); `None` when state and waiting_on
+/// are already those.
 fn move_state(
     session: &mut Agent,
     to: LlmEngineState,
-    idle_reason: Option<IdleReason>,
     waiting_on: Option<WaitingOn>,
 ) -> Option<Event> {
-    let idle_reason = idle_reason.filter(|_| to == LlmEngineState::Idle);
     let waiting_on = waiting_on
         .filter(|_| to == LlmEngineState::Waiting)
         .filter(|value| !value.is_empty());
-    if (session.state, session.idle_reason, session.waiting_on) == (to, idle_reason, waiting_on) {
+    if (session.state, session.waiting_on) == (to, waiting_on) {
         return None;
     }
     let detail = format!(
         "{} → {}",
-        state_label_full(session.state, session.idle_reason, session.waiting_on),
-        state_label_full(to, idle_reason, waiting_on)
+        state_label(session.state, session.waiting_on),
+        state_label(to, waiting_on)
     );
     session.state = to;
-    session.idle_reason = idle_reason;
     session.waiting_on = waiting_on;
     session.last_activity_at = Some(now());
     Some(event(EventType::StateChanged, session, None, detail))
@@ -888,7 +884,6 @@ impl TxCore {
             definition,
             // `Starting` until the adapter's first change.
             state: LlmEngineState::Starting,
-            idle_reason: None,
             waiting_on: None,
             created_at,
             last_modified_at: created_at,
@@ -1100,7 +1095,6 @@ impl TxCore {
             });
         }
         session.state = LlmEngineState::Starting;
-        session.idle_reason = None;
         session.waiting_on = None;
         let archive_dir = self.config.archive_directory(id);
         decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
@@ -1286,12 +1280,7 @@ impl TxCore {
             let change = adapter.on_hook(&session, &hook);
             let mut changed = Vec::new();
             if let Some(to) = change.state {
-                changed.extend(move_state(
-                    &mut session,
-                    to,
-                    change.idle_reason,
-                    change.waiting_on,
-                ));
+                changed.extend(move_state(&mut session, to, change.waiting_on));
             }
             let state = session.state;
             let ext_key = adapter.ext_key();
@@ -1499,8 +1488,7 @@ impl TxCore {
             let live = self.live_or_not_running(id)?;
             deliver(&self.tmux, &live.pane_target, &input, DELIVERY_PAUSE)?;
             // The operator stopped the turn themselves: no reason to report.
-            let Some(changed) = state.and_then(|to| move_state(&mut session, to, None, None))
-            else {
+            let Some(changed) = state.and_then(|to| move_state(&mut session, to, None)) else {
                 return Ok(());
             };
             self.save(&mut session)?;
@@ -1869,7 +1857,6 @@ mod tests {
             roles: vec![],
             definition: None,
             state,
-            idle_reason: None,
             waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,

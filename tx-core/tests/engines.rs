@@ -205,7 +205,6 @@ fn an_agent_lives_its_whole_life_on_the_stand_in_engine() {
     assert!(cli.hook("Stop", &id).status.success());
     let record = cli.show("a");
     assert_eq!(record["state"], "idle");
-    assert_eq!(record["idle_reason"], "finished");
     assert!(cli.hook("UserPromptSubmit", &id).status.success());
     assert_eq!(cli.state_of("a"), "working");
     assert!(cli.hook("PostToolUse", &id).status.success());

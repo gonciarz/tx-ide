@@ -25,7 +25,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Value, json};
 use tx_core::{
-    Agent, AgentId, CoreError, IdleReason, ListFilter, LlmEngineState, TxCore, WaitingOn,
+    Agent, AgentId, CoreError, ListFilter, LlmEngineState, TxCore, WaitingOn,
     state_display,
 };
 
@@ -350,14 +350,17 @@ impl Payload {
                     context_window: object.get("context_window").and_then(Value::as_u64),
                 })
                 .unwrap_or_default();
-            let waiting = session
-                .get("waiting")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| waiting_targets.contains(&qualified_name));
             let waiting_on = session
                 .get("waiting_on")
                 .and_then(|value| serde_json::from_value::<WaitingOn>(value.clone()).ok())
                 .or_else(|| remote_waiting_on.get(&qualified_name).copied());
+            let waiting = session
+                .get("waiting")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    waiting_on.is_some_and(WaitingOn::needs_operator)
+                        || waiting_targets.contains(&qualified_name)
+                });
             let events = session
                 .get("ev")
                 .and_then(Value::as_array)
@@ -1002,9 +1005,7 @@ impl Builder {
                 .cloned()
                 .unwrap_or_default()
                 .with_launch_fallback(model.as_deref(), effort.as_deref());
-            let waiting = live
-                && primary.state == LlmEngineState::Idle
-                && primary.idle_reason == Some(IdleReason::Waiting);
+            let waiting = live && primary.needs_operator();
             lanes.push(Lane {
                 sid: primary.id.to_string(),
                 name: seed.name.clone(),
@@ -1295,10 +1296,7 @@ mod tests {
                 blurb: "run tests".into(),
                 state: "waiting".into(),
                 waiting: false,
-                waiting_on: Some(WaitingOn {
-                    shells: 1,
-                    subagents: 0,
-                }),
+                waiting_on: Some(WaitingOn::new(1, 0)),
                 sys: false,
                 live: true,
                 kill: None,
@@ -1336,13 +1334,7 @@ mod tests {
         assert_eq!(merged.metadata.model.as_deref(), Some("gemini-4-neon"));
         assert_eq!(merged.metadata.effort.as_deref(), Some("high"));
         assert_eq!(merged.metadata.context_tokens, Some(12_000));
-        assert_eq!(
-            merged.waiting_on,
-            Some(WaitingOn {
-                shells: 1,
-                subagents: 0,
-            })
-        );
+        assert_eq!(merged.waiting_on, Some(WaitingOn::new(1, 0)));
         // Cross-host edge from local-dev (lane 0) to studio:remote-agy (lane 1) is resolved!
         assert_eq!(local.edges.len(), 1);
         assert_eq!(local.edges[0].from, Some(0));

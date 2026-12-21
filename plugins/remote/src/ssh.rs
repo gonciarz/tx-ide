@@ -45,17 +45,56 @@ pub struct RemoteLocation {
 
 /// One agent returned by remote `tx ls --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "RemoteAgentWire")]
 pub struct RemoteAgent {
     pub id: String,
     pub name: String,
     pub state: String,
-    #[serde(default)]
-    pub idle_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<tx_core::WaitingOn>,
     pub working_directory: String,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+/// Wire shape for [`RemoteAgent`] that normalizes retired `state: "idle", idle_reason: "waiting"`
+/// payloads from older remote hosts into `state: "waiting", waiting_on: { operator: true }`.
+#[derive(Deserialize)]
+struct RemoteAgentWire {
+    id: String,
+    name: String,
+    state: String,
+    #[serde(default)]
+    idle_reason: Option<String>,
+    #[serde(default)]
+    waiting_on: Option<tx_core::WaitingOn>,
+    working_directory: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+impl From<RemoteAgentWire> for RemoteAgent {
+    fn from(wire: RemoteAgentWire) -> Self {
+        let (state, waiting_on) = if wire.state == "idle"
+            && wire.idle_reason.as_deref() == Some("waiting")
+        {
+            ("waiting".to_owned(), Some(tx_core::WaitingOn::operator()))
+        } else {
+            let waiting_on = (wire.state == "waiting")
+                .then_some(wire.waiting_on)
+                .flatten()
+                .filter(|waiting_on| !waiting_on.is_empty());
+            (wire.state, waiting_on)
+        };
+        Self {
+            id: wire.id,
+            name: wire.name,
+            state,
+            waiting_on,
+            working_directory: wire.working_directory,
+            tags: wire.tags,
+        }
+    }
 }
 
 /// POSIX single-quoting safe for arbitrary arguments (spaces, quotes, `$`, `;`, `=`).

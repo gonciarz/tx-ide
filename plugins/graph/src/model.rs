@@ -20,8 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use tx_chat::transcript::metadata::Metadata;
 use tx_core::{
-    Agent, AgentId, CoreError, EngineKind, IdleReason, ListFilter, LlmEngineState, TxCore,
-    WaitingOn,
+    Agent, AgentId, CoreError, EngineKind, ListFilter, LlmEngineState, TxCore, WaitingOn,
 };
 
 pub const OPERATOR_NAME: &str = "you";
@@ -62,7 +61,7 @@ pub enum NodeState {
     /// Waiting on background shells or subagents.
     Waiting,
     Idle,
-    /// Idle on a permission prompt or a question: the record's idle reason is `waiting`.
+    /// Waiting on a permission prompt, question, or plan (`waiting_on.operator == true`).
     NeedsYou,
     Ended,
 }
@@ -81,16 +80,14 @@ impl NodeState {
     }
 }
 
-/// The record's state as the graph draws it: an idle agent waiting on the operator (an
-/// approval, a question) is [`NodeState::NeedsYou`].
+/// The record's state as the graph draws it: a waiting agent that needs the operator (an
+/// approval, a question, a plan) is [`NodeState::NeedsYou`].
 pub fn node_state(agent: &Agent) -> NodeState {
     match agent.state {
         LlmEngineState::Starting => NodeState::Starting,
         LlmEngineState::Working => NodeState::Working,
+        LlmEngineState::Waiting if agent.needs_operator() => NodeState::NeedsYou,
         LlmEngineState::Waiting => NodeState::Waiting,
-        LlmEngineState::Idle if agent.idle_reason == Some(IdleReason::Waiting) => {
-            NodeState::NeedsYou
-        }
         LlmEngineState::Idle => NodeState::Idle,
         LlmEngineState::Ended => NodeState::Ended,
     }

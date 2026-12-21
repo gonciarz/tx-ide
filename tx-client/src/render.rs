@@ -296,7 +296,6 @@ mod tests {
             roles: vec![],
             definition: None,
             state: tx_core::LlmEngineState::Idle,
-            idle_reason: None,
             waiting_on: None,
             created_at,
             last_modified_at: created_at,

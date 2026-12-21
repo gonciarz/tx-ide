@@ -402,7 +402,11 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
                 "▸",
                 group_style.add_modifier(Modifier::BOLD),
             );
-        } else if lane.state == "waiting" {
+        } else if lane.state == "waiting"
+            && lane
+                .waiting_on
+                .map_or(!lane.waiting, |waiting_on| waiting_on.task_summary().is_some())
+        {
             put(
                 buffer,
                 canvas.x + now_column as u16 + 1,

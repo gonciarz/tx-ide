@@ -50,12 +50,10 @@ verbs:
                                                                     or of the ended ones (--ended); --all also
                                                                     includes cached agents on enabled remote hosts;
                                                                     --json: one array of {id, name, state,
-                                                                    idle_reason, waiting_on, working_directory,
-                                                                    tags} (plus target, host, remote with --all),
-                                                                    where idle_reason says why an idle agent is
-                                                                    idle (finished, waiting on the operator, or
-                                                                    null) and waiting_on gives {shells, subagents}
-                                                                    while waiting on background work
+                                                                    waiting_on, working_directory, tags} (plus
+                                                                    target, host, remote with --all), where
+                                                                    waiting_on gives {operator, shells, subagents}
+                                                                    while waiting (or null)
   show TARGET                                                       the record as JSON
   rename TARGET NAME
   tag TARGET [TAG]...                                               replace the tag list

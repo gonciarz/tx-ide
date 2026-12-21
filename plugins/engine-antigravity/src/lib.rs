@@ -34,9 +34,11 @@
 //! `Starting` and changes nothing later.
 //!
 //! A fork copies the source's conversation database under the new session's id using the bundled
-//! SQLite online backup API and writes the new ids into `trajectory_meta`, as agy's own `/fork`
-//! writes them. The copy runs synchronously in `fork`, before agy starts; any failure removes the
-//! partial database and refuses the fork loudly instead of leaving an empty agent behind.
+//! SQLite online backup API, writes the new ids into `trajectory_meta`, and rewrites the source
+//! workspace URI and conversation id inside `trajectory_metadata_blob` so agy binds its workspace
+//! and command working directory to the fork's new worktree while keeping the custom agent profile.
+//! The copy runs synchronously in `fork`, before agy starts; any failure removes the partial
+//! database and refuses the fork loudly instead of leaving an empty agent behind.
 //!
 //! `archive` keeps the transcript (`<archive>/<id>.jsonl`, by offset) and, once the agent has
 //! ended, the conversation database (`<archive>/<id>.db`) as one consistent SQLite backup, its
@@ -495,13 +497,269 @@ fn backup_database(live: &Path, destination: &Path) -> Result<(), EngineError> {
     copy_database(live, destination, |_| Ok(()))
 }
 
-/// Copies `source` into `destination` and rewrites `trajectory_meta` with the fork's new
-/// `conversation` and `trajectory` identifiers.
+/// Parameters for rewriting a copied conversation database for a fork.
+struct ForkDatabaseContext<'a> {
+    source_conversation: &'a str,
+    conversation: &'a str,
+    trajectory: &'a str,
+    source_directory: &'a Path,
+    working_directory: &'a Path,
+}
+
+fn read_protobuf_varint(data: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    while *offset < data.len() {
+        let byte = data[*offset];
+        *offset += 1;
+        value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn write_protobuf_varint(mut value: u64, output: &mut Vec<u8>) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            output.push(byte);
+            return;
+        }
+        output.push(byte | 0x80);
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn replace_path_prefix(text: &str, old: &str, new: &str) -> Option<String> {
+    if text == old {
+        return Some(new.to_owned());
+    }
+    let suffix = text.strip_prefix(old)?;
+    if suffix.starts_with('/') {
+        return Some(format!("{new}{suffix}"));
+    }
+    None
+}
+
+fn rewrite_leaf_string(
+    chunk: &[u8],
+    path_replacements: &[(String, String)],
+    source_conversation: &str,
+    conversation: &str,
+) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(chunk).ok()?;
+    if text == source_conversation {
+        return Some(conversation.as_bytes().to_vec());
+    }
+    for (old, new) in path_replacements {
+        if let Some(updated) = replace_path_prefix(text, old, new) {
+            return Some(updated.into_bytes());
+        }
+    }
+    None
+}
+
+/// Walks a proto3 wire-format message and rewrites exact conversation-id strings and workspace
+/// path/URI prefix strings inside length-delimited fields, updating enclosing message lengths.
+/// Returns `None` if `data` is not a valid proto3 wire message.
+fn rewrite_protobuf_message(
+    data: &[u8],
+    path_replacements: &[(String, String)],
+    source_conversation: &str,
+    conversation: &str,
+) -> Option<Vec<u8>> {
+    let mut offset = 0;
+    let mut output = Vec::with_capacity(data.len());
+    while offset < data.len() {
+        let field_start = offset;
+        let key = read_protobuf_varint(data, &mut offset)?;
+        let field_number = key >> 3;
+        let wire_type = key & 0x07;
+        if field_number == 0 || field_number > 536_870_911 {
+            return None;
+        }
+        match wire_type {
+            0 => {
+                read_protobuf_varint(data, &mut offset)?;
+                output.extend_from_slice(&data[field_start..offset]);
+            }
+            1 => {
+                let end = offset.checked_add(8)?;
+                if end > data.len() {
+                    return None;
+                }
+                offset = end;
+                output.extend_from_slice(&data[field_start..offset]);
+            }
+            5 => {
+                let end = offset.checked_add(4)?;
+                if end > data.len() {
+                    return None;
+                }
+                offset = end;
+                output.extend_from_slice(&data[field_start..offset]);
+            }
+            2 => {
+                let length = usize::try_from(read_protobuf_varint(data, &mut offset)?).ok()?;
+                let end = offset.checked_add(length)?;
+                if end > data.len() {
+                    return None;
+                }
+                let chunk = &data[offset..end];
+                offset = end;
+
+                let has_target = contains_bytes(chunk, source_conversation.as_bytes())
+                    || path_replacements
+                        .iter()
+                        .any(|(old, _)| contains_bytes(chunk, old.as_bytes()));
+                if !has_target {
+                    output.extend_from_slice(&data[field_start..offset]);
+                    continue;
+                }
+
+                let rewritten = rewrite_leaf_string(
+                    chunk,
+                    path_replacements,
+                    source_conversation,
+                    conversation,
+                )
+                .or_else(|| {
+                    rewrite_protobuf_message(
+                        chunk,
+                        path_replacements,
+                        source_conversation,
+                        conversation,
+                    )
+                });
+                match rewritten {
+                    Some(new_chunk) => {
+                        write_protobuf_varint(key, &mut output);
+                        write_protobuf_varint(new_chunk.len() as u64, &mut output);
+                        output.extend_from_slice(&new_chunk);
+                    }
+                    None => output.extend_from_slice(&data[field_start..offset]),
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(output)
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let keep = byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn workspace_replacements(
+    source_directory: &Path,
+    working_directory: &Path,
+) -> Vec<(String, String)> {
+    let source_path = source_directory.to_string_lossy();
+    let target_path = working_directory.to_string_lossy();
+    let mut replacements = Vec::new();
+    if source_path != target_path && !source_path.is_empty() {
+        let source_encoded_uri = format!("file://{}", percent_encode_uri_path(&source_path));
+        let target_encoded_uri = format!("file://{}", percent_encode_uri_path(&target_path));
+        replacements.push((source_encoded_uri.clone(), target_encoded_uri));
+        let source_raw_uri = format!("file://{source_path}");
+        let target_raw_uri = format!("file://{target_path}");
+        if source_raw_uri != source_encoded_uri {
+            replacements.push((source_raw_uri, target_raw_uri));
+        }
+        replacements.push((source_path.into_owned(), target_path.into_owned()));
+    }
+    replacements
+}
+
+/// Rewrites workspace URIs and the conversation id inside `trajectory_metadata_blob` so agy
+/// binds its active workspace and command working directory to the fork's new worktree while
+/// keeping the custom agent profile intact.
+fn rewrite_trajectory_metadata_blob(
+    connection: &Connection,
+    destination: &Path,
+    context: &ForkDatabaseContext<'_>,
+) -> Result<(), EngineError> {
+    let table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| sqlite_error(destination, "check trajectory_metadata_blob table", error))?;
+    if !table_exists {
+        return Ok(());
+    }
+    let path_replacements =
+        workspace_replacements(context.source_directory, context.working_directory);
+    let rows: Vec<(String, Vec<u8>)> = {
+        let mut statement = connection
+            .prepare("SELECT id, data FROM trajectory_metadata_blob WHERE data IS NOT NULL")
+            .map_err(|error| {
+                sqlite_error(destination, "prepare trajectory_metadata_blob query", error)
+            })?;
+        let mapped = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|error| sqlite_error(destination, "query trajectory_metadata_blob", error))?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row.map_err(|error| {
+                sqlite_error(destination, "read trajectory_metadata_blob", error)
+            })?);
+        }
+        collected
+    };
+    for (identifier, blob) in rows {
+        if let Some(rewritten) = rewrite_protobuf_message(
+            &blob,
+            &path_replacements,
+            context.source_conversation,
+            context.conversation,
+        ) && rewritten != blob
+        {
+            connection
+                .execute(
+                    "UPDATE trajectory_metadata_blob SET data = ?1 WHERE id = ?2",
+                    params![rewritten, identifier],
+                )
+                .map_err(|error| {
+                    sqlite_error(destination, "update trajectory_metadata_blob", error)
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `source` into `destination`, rewrites `trajectory_meta` with the fork's new
+/// `conversation` and `trajectory` identifiers, and updates workspace URIs inside
+/// `trajectory_metadata_blob` to the fork's working directory.
 fn fork_database(
     source: &Path,
     destination: &Path,
-    conversation: &str,
-    trajectory: &str,
+    context: &ForkDatabaseContext<'_>,
 ) -> Result<(), EngineError> {
     if !source.is_file() {
         return Err(EngineError::Refused(format!(
@@ -513,7 +771,7 @@ fn fork_database(
         let updated_rows = connection
             .execute(
                 "UPDATE trajectory_meta SET cascade_id = ?1, trajectory_id = ?2",
-                params![conversation, trajectory],
+                params![context.conversation, context.trajectory],
             )
             .map_err(|error| sqlite_error(destination, "update trajectory_meta", error))?;
         if updated_rows == 0 {
@@ -522,6 +780,7 @@ fn fork_database(
                 source.display()
             )));
         }
+        rewrite_trajectory_metadata_blob(connection, destination, context)?;
         Ok(())
     })
 }
@@ -792,8 +1051,13 @@ impl LlmEngine for AntigravityAdapter {
         fork_database(
             &source_database,
             &destination_database,
-            &conversation,
-            &trajectory,
+            &ForkDatabaseContext {
+                source_conversation,
+                conversation: &conversation,
+                trajectory: &trajectory,
+                source_directory: &source.working_directory,
+                working_directory: &request.session.working_directory,
+            },
         )?;
         let data = self
             .with_conversation(engine_data(self, request.session), &conversation, None)
@@ -1275,5 +1539,141 @@ mod tests {
             })
             .unwrap();
         assert_eq!(restored_cascade, conversation);
+    }
+
+    fn encode_protobuf_bytes(field_number: u64, payload: &[u8]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        write_protobuf_varint((field_number << 3) | 2, &mut encoded);
+        write_protobuf_varint(payload.len() as u64, &mut encoded);
+        encoded.extend_from_slice(payload);
+        encoded
+    }
+
+    fn decode_protobuf_fields(data: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let mut offset = 0;
+        let mut fields = Vec::new();
+        while offset < data.len() {
+            let key = read_protobuf_varint(data, &mut offset).unwrap();
+            assert_eq!(key & 0x07, 2);
+            let length = usize::try_from(read_protobuf_varint(data, &mut offset).unwrap()).unwrap();
+            fields.push((key >> 3, data[offset..offset + length].to_vec()));
+            offset += length;
+        }
+        fields
+    }
+
+    #[test]
+    fn fork_rewrites_workspace_uris_and_conversation_id_in_trajectory_metadata_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let adapter = AntigravityAdapter::new(home.path());
+        let source_conversation = "77777777-7777-4777-8777-777777777777";
+        let fork_conversation = "88888888-8888-4888-8888-888888888888";
+        let source_database = adapter.database_path(source_conversation);
+        let source_directory = PathBuf::from("/worktrees/repo--src");
+        let fork_directory = PathBuf::from("/worktrees/repo--src-fork");
+
+        // Build a trajectory_metadata_blob shaped like agy's:
+        // - field 1 (WorkspaceMetadata): field 1 = workspace URI, field 2 = git root URI
+        // - field 4 (custom agent config): field 8 = agent file URI (intentionally printable ASCII submessage!)
+        // - field 6: source conversation id
+        // - field 7: primary workspace URI
+        // - field 9: unrelated sibling path that shares the source prefix (must not be rewritten)
+        // - field 11: system prompt text (must stay intact)
+        let mut workspace_message = Vec::new();
+        workspace_message.extend(encode_protobuf_bytes(1, b"file:///worktrees/repo--src"));
+        workspace_message.extend(encode_protobuf_bytes(2, b"file:///worktrees/repo--src"));
+        let agent_config =
+            encode_protobuf_bytes(8, b"file:///worktrees/repo--src/.agents/agents/tx.md");
+        // Confirm the nested message itself is valid UTF-8 so we explicitly exercise nested-vs-leaf safety.
+        assert!(std::str::from_utf8(&agent_config).is_ok());
+
+        let mut metadata_blob = Vec::new();
+        metadata_blob.extend(encode_protobuf_bytes(1, &workspace_message));
+        metadata_blob.extend(encode_protobuf_bytes(4, &agent_config));
+        metadata_blob.extend(encode_protobuf_bytes(6, source_conversation.as_bytes()));
+        metadata_blob.extend(encode_protobuf_bytes(7, b"file:///worktrees/repo--src"));
+        metadata_blob.extend(encode_protobuf_bytes(
+            9,
+            b"file:///worktrees/repo--src-other",
+        ));
+        metadata_blob.extend(encode_protobuf_bytes(11, b"custom persona prompt"));
+
+        let connection =
+            create_conversation_database(&source_database, source_conversation, "source-traj");
+        connection
+            .execute_batch(
+                "CREATE TABLE trajectory_metadata_blob (
+                     id TEXT PRIMARY KEY,
+                     data BLOB
+                 );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                params![metadata_blob],
+            )
+            .unwrap();
+        connection.close().unwrap();
+
+        let mut source = agent_record(
+            "source-agent-id",
+            "source",
+            json!({ CONVERSATION_ID_KEY: source_conversation }),
+        );
+        source.working_directory = source_directory;
+        let mut fork_session = agent_record(fork_conversation, "source-fork", Value::Null);
+        fork_session.working_directory = fork_directory;
+        let (_profile_directory, profile) = empty_profile();
+
+        adapter
+            .fork(
+                &LaunchRequest::new(&fork_session, &profile),
+                &source,
+                "next",
+            )
+            .unwrap();
+
+        let forked_connection = Connection::open(adapter.database_path(fork_conversation)).unwrap();
+        let rewritten_blob: Vec<u8> = forked_connection
+            .query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        let top_fields = decode_protobuf_fields(&rewritten_blob);
+        assert_eq!(top_fields.len(), 6);
+
+        let workspace_fields = decode_protobuf_fields(&top_fields[0].1);
+        assert_eq!(
+            workspace_fields[0],
+            (1, b"file:///worktrees/repo--src-fork".to_vec())
+        );
+        assert_eq!(
+            workspace_fields[1],
+            (2, b"file:///worktrees/repo--src-fork".to_vec())
+        );
+
+        let agent_fields = decode_protobuf_fields(&top_fields[1].1);
+        assert_eq!(
+            agent_fields[0],
+            (
+                8,
+                b"file:///worktrees/repo--src-fork/.agents/agents/tx.md".to_vec()
+            )
+        );
+
+        assert_eq!(top_fields[2], (6, fork_conversation.as_bytes().to_vec()));
+        assert_eq!(
+            top_fields[3],
+            (7, b"file:///worktrees/repo--src-fork".to_vec())
+        );
+        assert_eq!(
+            top_fields[4],
+            (9, b"file:///worktrees/repo--src-other".to_vec())
+        );
+        assert_eq!(top_fields[5], (11, b"custom persona prompt".to_vec()));
     }
 }

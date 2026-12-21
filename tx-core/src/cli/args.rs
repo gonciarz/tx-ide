@@ -50,18 +50,22 @@ verbs:
                                                                     or of the ended ones (--ended); --all also
                                                                     includes cached agents on enabled remote hosts;
                                                                     --json: one array of {id, name, state,
-                                                                    idle_reason, working_directory, tags} (plus
-                                                                    target, host, remote with --all), where
-                                                                    idle_reason says why an idle agent is idle
-                                                                    (finished, waiting on the operator, or null)
+                                                                    idle_reason, waiting_on, working_directory,
+                                                                    tags} (plus target, host, remote with --all),
+                                                                    where idle_reason says why an idle agent is
+                                                                    idle (finished, waiting on the operator, or
+                                                                    null) and waiting_on gives {shells, subagents}
+                                                                    while waiting on background work
   show TARGET                                                       the record as JSON
   rename TARGET NAME
   tag TARGET [TAG]...                                               replace the tag list
-  send [--via NAME | --from-agent NAME] TARGET [--] TEXT...
-                                                                    type a message into the session; as the
+  send [--via NAME | --from-agent NAME] [--no-wait] TARGET [--] TEXT...
+                                                                    deliver a message into the session; as the
                                                                     agent this runs in, else as you from the
                                                                     view this runs in, else as you from NAME
                                                                     (or as a remote peer agent with --from-agent);
+                                                                    peer sends wait for a running shell command
+                                                                    on TARGET to finish unless --no-wait is given;
                                                                     a `<host>:<agent>` TARGET routes through `remote`
   where TARGET                                                      socket, session target, pane target
   attach TARGET                                                     attach the terminal to the session
@@ -233,6 +237,8 @@ pub enum Verb {
         via: Option<String>,
         /// Peer agent name forwarded across hosts (`--from-agent NAME`).
         from_agent: Option<String>,
+        /// Deliver immediately without waiting for a running shell command on the recipient.
+        no_wait: bool,
     },
     Where {
         target: String,
@@ -487,17 +493,32 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
             }
         }
         Some("send") => {
-            let (via, from_agent) = match cursor.peek() {
-                Some("--via") => {
-                    cursor.next();
-                    (Some(via_name(cursor.value("--via")?)?), None)
+            let mut via = None;
+            let mut from_agent = None;
+            let mut no_wait = false;
+            loop {
+                match cursor.peek() {
+                    Some("--via") => {
+                        cursor.next();
+                        if from_agent.is_some() {
+                            return Err(usage("send: --via and --from-agent cannot both be given"));
+                        }
+                        via = Some(via_name(cursor.value("--via")?)?);
+                    }
+                    Some("--from-agent") => {
+                        cursor.next();
+                        if via.is_some() {
+                            return Err(usage("send: --via and --from-agent cannot both be given"));
+                        }
+                        from_agent = Some(via_name(cursor.value("--from-agent")?)?);
+                    }
+                    Some("--no-wait") => {
+                        cursor.next();
+                        no_wait = true;
+                    }
+                    _ => break,
                 }
-                Some("--from-agent") => {
-                    cursor.next();
-                    (None, Some(via_name(cursor.value("--from-agent")?)?))
-                }
-                _ => (None, None),
-            };
+            }
             let target = target(&mut cursor, "send")?;
             if cursor.peek() == Some("--") {
                 cursor.next();
@@ -511,6 +532,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                 text: words.join(" "),
                 via,
                 from_agent,
+                no_wait,
             }
         }
         Some("where") => Verb::Where {
@@ -1254,6 +1276,7 @@ mod tests {
                 text: "hello big world".into(),
                 via: None,
                 from_agent: None,
+                no_wait: false,
             }
         );
         assert_eq!(
@@ -1263,6 +1286,7 @@ mod tests {
                 text: "--flag".into(),
                 via: None,
                 from_agent: None,
+                no_wait: false,
             }
         );
         assert_eq!(
@@ -1272,6 +1296,7 @@ mod tests {
                 text: "hi".into(),
                 via: Some("plan.md".into()),
                 from_agent: None,
+                no_wait: false,
             }
         );
         assert_eq!(
@@ -1281,6 +1306,19 @@ mod tests {
                 text: "hi".into(),
                 via: None,
                 from_agent: Some("worker-1".into()),
+                no_wait: false,
+            }
+        );
+        assert_eq!(
+            parse_str("send --no-wait --from-agent worker-1 x hi")
+                .unwrap()
+                .verb,
+            Verb::Send {
+                target: "x".into(),
+                text: "hi".into(),
+                via: None,
+                from_agent: Some("worker-1".into()),
+                no_wait: true,
             }
         );
         assert_eq!(
@@ -1290,6 +1328,7 @@ mod tests {
                 text: "--via plan.md".into(),
                 via: None,
                 from_agent: None,
+                no_wait: false,
             }
         );
         assert!(parse_str("send --via").unwrap_err().0.contains("--via"));

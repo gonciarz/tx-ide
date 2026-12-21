@@ -257,6 +257,10 @@ impl LlmEngine for ShellStub {
             idle_reason: tx_core::IdleReason::ALL.into_iter().find(|reason| {
                 hook.payload.get("idle_reason") == Some(&serde_json::json!(reason.as_str()))
             }),
+            waiting_on: hook
+                .payload
+                .get("waiting_on")
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
             engine_data: None,
         }
     }

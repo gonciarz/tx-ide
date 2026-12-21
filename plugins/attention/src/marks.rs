@@ -171,15 +171,16 @@ pub struct EventSnapshot {
 }
 
 pub fn swarm_rendered(agents: &[Agent]) -> String {
-    let (mut working, mut waiting, mut resting) = (0, 0, 0);
+    let (mut working, mut waiting_tasks, mut needs_you, mut resting) = (0, 0, 0, 0);
     for agent in agents {
         match (agent.state, agent.idle_reason) {
             (LlmEngineState::Working, _) => working += 1,
-            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => waiting += 1,
+            (LlmEngineState::Waiting, _) => waiting_tasks += 1,
+            (LlmEngineState::Idle, Some(IdleReason::Waiting)) => needs_you += 1,
             _ => resting += 1,
         }
     }
-    format_swarm(working, waiting, resting)
+    format_swarm(working, waiting_tasks, needs_you, resting)
 }
 
 /// Updates [`SWARM_OPTION`] and reads sessions, marks, focused sessions, and terminal clients in
@@ -317,12 +318,18 @@ pub fn format_bar(marks: &[Mark]) -> String {
     parts.concat()
 }
 
-/// The running agents counted by state: working, waiting on the operator, resting. A count of
-/// zero is left out; empty with no running agent.
-pub fn format_swarm(working: usize, waiting: usize, resting: usize) -> String {
+/// The running agents counted by state: working, waiting on background tasks, waiting on the
+/// operator, resting. A count of zero is left out; empty with no running agent.
+pub fn format_swarm(
+    working: usize,
+    waiting_tasks: usize,
+    needs_you: usize,
+    resting: usize,
+) -> String {
     [
         (working, "#{@tx-working-style}", "●"),
-        (waiting, "#{@tx-signal-style}", "▲"),
+        (waiting_tasks, "#{@tx-info-style}", "◷"),
+        (needs_you, "#{@tx-signal-style}", "▲"),
         (resting, "#{@tx-muted-style}", "○"),
     ]
     .iter()
@@ -471,9 +478,10 @@ mod tests {
 
     #[test]
     fn the_swarm_counts_by_state_and_leaves_out_zeroes() {
-        assert_eq!(format_swarm(0, 0, 0), "");
-        let swarm = format_swarm(2, 0, 3);
+        assert_eq!(format_swarm(0, 0, 0, 0), "");
+        let swarm = format_swarm(2, 1, 0, 3);
         assert!(swarm.contains("2#[#{@tx-working-style}]●"), "{swarm}");
+        assert!(swarm.contains("1#[#{@tx-info-style}]◷"), "{swarm}");
         assert!(swarm.contains("3#[#{@tx-muted-style}]○"), "{swarm}");
         assert!(!swarm.contains('▲'), "{swarm}");
     }

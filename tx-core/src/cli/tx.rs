@@ -17,7 +17,7 @@ use crate::plugin::{Index, MANIFEST_FILE};
 use crate::program::on_path;
 use crate::{
     Agent, AgentId, CoreError, CreateOptions, ForkOptions, IdleReason, ListFilter, LlmEngineState,
-    PluginStatus, SendOptions, Sender, TxCore,
+    PluginStatus, SendOptions, Sender, TxCore, WaitingOn, state_display,
 };
 
 use crate::cli::plugins::warn_if_shipped_differ;
@@ -814,6 +814,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                                 "remote": false,
                                 "state": session.state.as_str(),
                                 "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                                "waiting_on": session.waiting_on,
                                 "working_directory": session.working_directory,
                                 "tags": session.tags,
                             })
@@ -823,6 +824,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                                 "name": session.name,
                                 "state": session.state.as_str(),
                                 "idle_reason": session.idle_reason.map(IdleReason::as_str),
+                                "waiting_on": session.waiting_on,
                                 "working_directory": session.working_directory,
                                 "tags": session.tags,
                             })
@@ -838,6 +840,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         "remote": true,
                         "state": remote.state.as_str(),
                         "idle_reason": remote.idle_reason.map(IdleReason::as_str),
+                        "waiting_on": remote.waiting_on,
                         "working_directory": remote.working_directory,
                         "tags": remote.tags,
                     }));
@@ -850,7 +853,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         "{}\t{}\t{}\t{}",
                         session.id,
                         session.name,
-                        session.state.as_str(),
+                        state_display(session.state, session.waiting_on),
                         session.working_directory.display()
                     )
                     .ok();
@@ -861,7 +864,7 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         "{}\t{}\t{}\t{}",
                         remote.target,
                         remote.name,
-                        remote.state.as_str(),
+                        state_display(remote.state, remote.waiting_on),
                         remote.working_directory.display()
                     )
                     .ok();
@@ -891,10 +894,11 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             text,
             via,
             from_agent,
+            no_wait,
         } => {
             let sender = sender_from_env(core, via, from_agent)?;
             if target.contains(':') {
-                let mut remote_arguments = Vec::with_capacity(6);
+                let mut remote_arguments = Vec::with_capacity(7);
                 remote_arguments.push("send".to_owned());
                 match sender {
                     Sender::User { via: Some(label) } => {
@@ -912,13 +916,19 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
                         remote_arguments.push(name);
                     }
                 }
+                if no_wait {
+                    remote_arguments.push("--no-wait".to_owned());
+                }
                 drop(out);
                 remote_arguments.push(target);
                 remote_arguments.push("--".to_owned());
                 remote_arguments.push(text);
                 return plugin_verb(&invocation.global, "remote", &remote_arguments);
             }
-            let options = SendOptions::from(sender);
+            let mut options = SendOptions::from(sender);
+            if no_wait {
+                options = options.shell_wait(None);
+            }
             let receipt = core.send_message(&core.resolve(&target)?, &text, options)?;
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();
         }
@@ -1093,6 +1103,7 @@ struct CachedRemoteRow {
     host: String,
     state: LlmEngineState,
     idle_reason: Option<IdleReason>,
+    waiting_on: Option<WaitingOn>,
     working_directory: std::path::PathBuf,
     tags: Vec<String>,
 }
@@ -1142,6 +1153,7 @@ fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRe
                 host: host_name.clone(),
                 state: agent.state,
                 idle_reason: agent.idle_reason,
+                waiting_on: agent.waiting_on,
                 working_directory: agent.working_directory,
                 tags,
             });

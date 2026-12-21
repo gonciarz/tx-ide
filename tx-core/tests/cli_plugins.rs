@@ -1060,6 +1060,7 @@ fn ls_all_includes_cached_remotes_and_send_routes_qualified_targets_through_remo
             "remote": true,
             "state": "idle",
             "idle_reason": null,
+            "waiting_on": null,
             "working_directory": "/srv/repo",
             "tags": ["remote:vps", "backend"],
         }])

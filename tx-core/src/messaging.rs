@@ -1,7 +1,8 @@
-//! Delivery of one [`Input`] to one running session: text is typed into the pane with
-//! `send-keys -l`, a pause lets the engine's input handling settle, then `Enter` submits it
-//! when the input says so; a key is pressed as it is. A receipt means input was submitted: not
-//! read, not completed, not retried.
+//! Delivery of one [`Input`] to one running session: text is pasted into the pane with
+//! `paste-buffer -d -p -r` (bracketed paste for TUI engines, preserving newlines and large
+//! payloads; raw verbatim bytes for plain shells), a pause lets the engine's input handling
+//! settle, then `Enter` submits it when the input says so; a key is pressed as it is. A receipt
+//! means input was submitted: not read, not completed, not retried.
 
 use std::time::Duration;
 
@@ -33,12 +34,12 @@ pub fn build_envelope(sender: &EnvelopeSender<'_>, text: &str) -> String {
     }
 }
 
-/// Types `input` into `pane`: text, then after `pause` `Enter` if it is to be submitted; a key
-/// at once.
+/// Delivers `input` into `pane`: text via bracketed paste, then after `pause` `Enter` if it is
+/// to be submitted; a key at once.
 pub fn deliver(tmux: &Tmux, pane: &str, input: &Input, pause: Duration) -> Result<(), TmuxError> {
     match input {
         Input::Text { text, submit } => {
-            tmux.send_keys_literal(pane, text)?;
+            tmux.paste_text(pane, text)?;
             if *submit {
                 std::thread::sleep(pause);
                 tmux.send_enter(pane)?;

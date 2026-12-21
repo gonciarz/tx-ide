@@ -76,10 +76,11 @@ fn is_own(core: &TxCore, agent: &Agent) -> Result<bool, String> {
     }
 }
 
-/// Whether `event` is a state change away from `working`: its detail is `<from> → <to>`
-/// (`tx_core::EventType::StateChanged`).
+/// Whether `event` is a state change away from `working` or `waiting` (background tasks): its
+/// detail is `<from> → <to>` (`tx_core::EventType::StateChanged`).
 fn worked(event: &Event) -> bool {
     event.detail.starts_with(LlmEngineState::Working.as_str())
+        || event.detail.starts_with(LlmEngineState::Waiting.as_str())
 }
 
 /// Marks and notifies on every state change of an agent. What the agent needs is read from

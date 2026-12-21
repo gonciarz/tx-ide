@@ -81,6 +81,7 @@ fn record(cwd: &Path) -> Agent {
         definition: None,
         state: LlmEngineState::Idle,
         idle_reason: None,
+        waiting_on: None,
         created_at: 0.0,
         last_modified_at: 0.0,
         last_activity_at: None,

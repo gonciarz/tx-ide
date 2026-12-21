@@ -15,15 +15,18 @@ pub enum LlmEngineState {
     /// The operator's move: a finished turn, or a turn stopped on an approval or a question.
     Idle,
     Working,
+    /// The turn ended, but a background shell or subagent started by the agent is still running.
+    Waiting,
     /// The CLI is exiting or the process is gone.
     Ended,
 }
 
 impl LlmEngineState {
-    pub const ALL: [LlmEngineState; 4] = [
+    pub const ALL: [LlmEngineState; 5] = [
         LlmEngineState::Starting,
         LlmEngineState::Idle,
         LlmEngineState::Working,
+        LlmEngineState::Waiting,
         LlmEngineState::Ended,
     ];
 
@@ -32,7 +35,55 @@ impl LlmEngineState {
             LlmEngineState::Starting => "starting",
             LlmEngineState::Idle => "idle",
             LlmEngineState::Working => "working",
+            LlmEngineState::Waiting => "waiting",
             LlmEngineState::Ended => "ended",
+        }
+    }
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn count_noun(count: u32, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// What a [`LlmEngineState::Waiting`] agent is waiting on: running background shells and/or
+/// subagents. Core keeps it on the record only while `state` is `Waiting`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WaitingOn {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shells: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subagents: u32,
+}
+
+impl WaitingOn {
+    pub const fn new(shells: u32, subagents: u32) -> Self {
+        Self { shells, subagents }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.shells == 0 && self.subagents == 0
+    }
+
+    /// Human-readable breakdown (`"2 shells"`, `"1 subagent"`, `"1 shell, 2 subagents"`), or
+    /// `None` when counts are unknown.
+    pub fn summary(self) -> Option<String> {
+        match (self.shells, self.subagents) {
+            (0, 0) => None,
+            (shells, 0) => Some(count_noun(shells, "shell")),
+            (0, subagents) => Some(count_noun(subagents, "subagent")),
+            (shells, subagents) => Some(format!(
+                "{}, {}",
+                count_noun(shells, "shell"),
+                count_noun(subagents, "subagent")
+            )),
         }
     }
 }
@@ -67,6 +118,31 @@ pub fn state_label(state: LlmEngineState, idle_reason: Option<IdleReason>) -> St
     }
 }
 
+/// The state with `waiting · N shells` when `state` is [`LlmEngineState::Waiting`] and counts are
+/// known, else [`state_label`].
+pub fn state_label_full(
+    state: LlmEngineState,
+    idle_reason: Option<IdleReason>,
+    waiting_on: Option<WaitingOn>,
+) -> String {
+    if state == LlmEngineState::Waiting
+        && let Some(summary) = waiting_on.and_then(WaitingOn::summary)
+    {
+        return format!("{} · {summary}", state.as_str());
+    }
+    state_label(state, idle_reason)
+}
+
+/// Compact CLI display of a state (`waiting · 2 shells`, else `state.as_str()`).
+pub fn state_display(state: LlmEngineState, waiting_on: Option<WaitingOn>) -> String {
+    if state == LlmEngineState::Waiting
+        && let Some(summary) = waiting_on.and_then(WaitingOn::summary)
+    {
+        return format!("{} · {summary}", state.as_str());
+    }
+    state.as_str().to_owned()
+}
+
 /// One hook firing, as the CLI delivered it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LlmEngineHook {
@@ -85,6 +161,9 @@ pub struct LlmEngineChange {
     pub state: Option<LlmEngineState>,
     /// Why the new state is `Idle`; read only when `state` is `Some(Idle)`.
     pub idle_reason: Option<IdleReason>,
+    /// What a `Waiting` agent is waiting on; read only when `state` is `Some(Waiting)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<WaitingOn>,
     /// The complete new value of `ext[engine.ext_key()]`; `None` leaves it as it is.
     pub engine_data: Option<Value>,
 }
@@ -94,6 +173,7 @@ impl LlmEngineChange {
     pub const NONE: LlmEngineChange = LlmEngineChange {
         state: None,
         idle_reason: None,
+        waiting_on: None,
         engine_data: None,
     };
 
@@ -110,6 +190,17 @@ impl LlmEngineChange {
         Self {
             state: Some(LlmEngineState::Idle),
             idle_reason: Some(reason),
+            waiting_on: None,
+            engine_data: None,
+        }
+    }
+
+    /// The state moves to `Waiting`, waiting on background shells and/or subagents.
+    pub fn waiting(waiting_on: Option<WaitingOn>) -> Self {
+        Self {
+            state: Some(LlmEngineState::Waiting),
+            idle_reason: None,
+            waiting_on: waiting_on.filter(|value| !value.is_empty()),
             engine_data: None,
         }
     }
@@ -148,6 +239,26 @@ mod tests {
         assert_eq!(
             state_label(LlmEngineState::Idle, Some(IdleReason::Waiting)),
             "idle (waiting)"
+        );
+        assert_eq!(
+            state_label_full(LlmEngineState::Waiting, None, None),
+            "waiting"
+        );
+        assert_eq!(
+            state_label_full(
+                LlmEngineState::Waiting,
+                None,
+                Some(WaitingOn::new(2, 0))
+            ),
+            "waiting · 2 shells"
+        );
+        assert_eq!(
+            state_label_full(
+                LlmEngineState::Waiting,
+                None,
+                Some(WaitingOn::new(1, 1))
+            ),
+            "waiting · 1 shell, 1 subagent"
         );
     }
 }

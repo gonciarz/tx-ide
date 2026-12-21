@@ -158,6 +158,7 @@ pub fn popup_title(name: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyphs {
     pub working: &'static str,
+    pub waiting: &'static str,
     pub starting: &'static str,
     pub needs_you: &'static str,
     pub idle: &'static str,
@@ -173,6 +174,7 @@ pub struct Glyphs {
 
 pub const UNICODE_GLYPHS: Glyphs = Glyphs {
     working: "●",
+    waiting: "◷",
     starting: "◌",
     needs_you: "▲",
     idle: "○",
@@ -188,6 +190,7 @@ pub const UNICODE_GLYPHS: Glyphs = Glyphs {
 
 pub const ASCII_GLYPHS: Glyphs = Glyphs {
     working: "*",
+    waiting: "w",
     starting: "~",
     needs_you: "!",
     idle: "o",
@@ -1171,6 +1174,7 @@ impl Theme {
              set -g @tx-muted-style \"{muted}\"\n\
              set -g @tx-signal-style \"{signal}\"\n\
              set -g @tx-working-style \"{working}\"\n\
+             set -g @tx-info-style \"{info}\"\n\
              set -g @tx-attention-style \"{attention}\"\n\
              set -g @tx-header-style \"{header}\"\n\
              set -g @tx-header-active-style \"{header_active}\"\n\
@@ -1202,6 +1206,7 @@ impl Theme {
             picking = layout.picking,
             popup_border = self.tmux_fg_style(Role::RuleActive),
             working = self.tmux_fg_style(Role::Working),
+            info = self.tmux_fg_style(Role::Info),
         )
     }
 

@@ -213,6 +213,10 @@ pub const CONVERSATION_ID_KEY: &str = "conversation_id";
 /// The key of every engine's data that holds where the CLI keeps the live transcript of the
 /// current conversation. Reserved, as [`CONVERSATION_ID_KEY`] is.
 pub const TRANSCRIPT_PATH_KEY: &str = "transcript_path";
+/// Optional reserved key in engine data holding the ids of shell tool calls currently in flight
+/// (foreground or background), so core can wait for running shell commands before delivering a
+/// peer message without starting an engine process.
+pub const ACTIVE_SHELLS_KEY: &str = "active_shells";
 
 /// The conversation a record's engine data names: the engine's own id for it and where the CLI
 /// keeps its live transcript. Readers (the timeline, `chat ls`) ask for it through
@@ -942,6 +946,7 @@ mod tests {
             definition: None,
             state: LlmEngineState::Starting,
             idle_reason: None,
+            waiting_on: None,
             created_at: 0.0,
             last_modified_at: 0.0,
             last_activity_at: None,

@@ -120,7 +120,7 @@ impl Watch {
                         self.activity = None;
                     }
                 }
-                LlmEngineState::Starting | LlmEngineState::Working => {
+                LlmEngineState::Starting | LlmEngineState::Working | LlmEngineState::Waiting => {
                     self.busy = true;
                 }
             }

@@ -278,6 +278,7 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
     let glyphs = active().glyphs;
     let (glyph, word, glyph_style) = match agent.state {
         LlmEngineState::Working => (glyphs.working, "working", role(Role::Working)),
+        LlmEngineState::Waiting => (glyphs.waiting, "waiting", role(Role::Info)),
         LlmEngineState::Starting => (glyphs.starting, "starting", role(Role::Muted)),
         LlmEngineState::Idle if agent.waiting => {
             (glyphs.needs_you, "needs you", role(Role::Signal))
@@ -321,6 +322,11 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
             ));
         }
     }
+    if agent.state == LlmEngineState::Waiting
+        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::summary)
+    {
+        spans.push(Span::styled(format!("  · {summary}"), role(Role::Info)));
+    }
     if let Some(branch) = &agent.branch {
         spans.push(Span::styled(format!("  {branch}"), dim()));
     }
@@ -354,6 +360,11 @@ fn detail_lines(agent: &AgentRow, detail: Option<&Detail>, now: f64) -> Vec<Line
     let mut lines = Vec::new();
 
     let mut facts = Vec::new();
+    if agent.state == LlmEngineState::Waiting
+        && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::summary)
+    {
+        facts.push(labelled("waiting", summary));
+    }
     if let Some(branch) = &agent.branch {
         facts.push(labelled("branch", branch.clone()));
     }

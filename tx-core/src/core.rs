@@ -2,6 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::agent::{Agent, AgentId, DefinitionChoice, validate_name};
 use crate::config::{AGENTS_DIR, CoreConfig};
@@ -15,7 +16,7 @@ use crate::locks::Locks;
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, ResolvedProfile};
 use crate::program;
-use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, state_label};
+use crate::state::{IdleReason, LlmEngineHook, LlmEngineState, WaitingOn, state_label_full};
 use crate::store::{AgentStore, SkippedRecord, StoreError};
 use crate::tmux::{Live, Tmux, TmuxError, VIEW_OPTION, exact};
 use crate::worktree::WorktreeManager;
@@ -293,24 +294,40 @@ impl Default for Sender {
     }
 }
 
-/// The default sender is the user, with nothing saying where from.
+/// Default time a peer-agent `tx send` waits for a recipient's running shell command to finish
+/// before delivering anyway.
+pub const DEFAULT_SHELL_WAIT: Duration = Duration::from_secs(120);
+const SHELL_WAIT_POLL: Duration = Duration::from_millis(200);
+
+/// The default sender is the user, with nothing saying where from, delivered immediately.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SendOptions {
     pub sender: Sender,
+    /// Maximum duration to wait for a running shell command on the recipient to finish before
+    /// delivering. `None` delivers immediately; defaults to `Some(DEFAULT_SHELL_WAIT)` for
+    /// peer-agent sends (`Sender::Agent`, `Sender::RemoteAgent`) and `None` for operator sends.
+    pub shell_wait: Option<Duration>,
 }
 
 impl SendOptions {
     pub fn from_agent(id: AgentId) -> Self {
-        Self {
-            sender: Sender::Agent { id },
-        }
+        Self::from(Sender::Agent { id })
+    }
+
+    pub fn shell_wait(mut self, wait: Option<Duration>) -> Self {
+        self.shell_wait = wait;
+        self
     }
 }
 
 impl From<Sender> for SendOptions {
     fn from(sender: Sender) -> Self {
-        Self { sender }
+        let shell_wait = match &sender {
+            Sender::User { .. } => None,
+            Sender::Agent { .. } | Sender::RemoteAgent { .. } => Some(DEFAULT_SHELL_WAIT),
+        };
+        Self { sender, shell_wait }
     }
 }
 
@@ -487,27 +504,33 @@ fn decompress_archive_transcripts(archive_directory: &Path) -> std::io::Result<(
 fn mark_ended(session: &mut Agent) {
     session.state = LlmEngineState::Ended;
     session.idle_reason = None;
+    session.waiting_on = None;
 }
 
-/// Moves the agent to `to` (with `idle_reason` when `to` is `Idle`, none otherwise), stamping
-/// its activity, and returns the `StateChanged` (`from → to`, the reason in brackets); `None`
-/// when state and reason are already those.
+/// Moves the agent to `to` (with `idle_reason` when `to` is `Idle`, `waiting_on` when `to` is
+/// `Waiting`, none otherwise), stamping its activity, and returns the `StateChanged` (`from → to`);
+/// `None` when state, idle reason and waiting_on are already those.
 fn move_state(
     session: &mut Agent,
     to: LlmEngineState,
     idle_reason: Option<IdleReason>,
+    waiting_on: Option<WaitingOn>,
 ) -> Option<Event> {
     let idle_reason = idle_reason.filter(|_| to == LlmEngineState::Idle);
-    if (session.state, session.idle_reason) == (to, idle_reason) {
+    let waiting_on = waiting_on
+        .filter(|_| to == LlmEngineState::Waiting)
+        .filter(|value| !value.is_empty());
+    if (session.state, session.idle_reason, session.waiting_on) == (to, idle_reason, waiting_on) {
         return None;
     }
     let detail = format!(
         "{} → {}",
-        state_label(session.state, session.idle_reason),
-        state_label(to, idle_reason)
+        state_label_full(session.state, session.idle_reason, session.waiting_on),
+        state_label_full(to, idle_reason, waiting_on)
     );
     session.state = to;
     session.idle_reason = idle_reason;
+    session.waiting_on = waiting_on;
     session.last_activity_at = Some(now());
     Some(event(EventType::StateChanged, session, None, detail))
 }
@@ -866,6 +889,7 @@ impl TxCore {
             // `Starting` until the adapter's first change.
             state: LlmEngineState::Starting,
             idle_reason: None,
+            waiting_on: None,
             created_at,
             last_modified_at: created_at,
             last_activity_at: None,
@@ -1077,6 +1101,7 @@ impl TxCore {
         }
         session.state = LlmEngineState::Starting;
         session.idle_reason = None;
+        session.waiting_on = None;
         let archive_dir = self.config.archive_directory(id);
         decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
         adapter.restore(&session, &archive_dir)?;
@@ -1261,7 +1286,12 @@ impl TxCore {
             let change = adapter.on_hook(&session, &hook);
             let mut changed = Vec::new();
             if let Some(to) = change.state {
-                changed.extend(move_state(&mut session, to, change.idle_reason));
+                changed.extend(move_state(
+                    &mut session,
+                    to,
+                    change.idle_reason,
+                    change.waiting_on,
+                ));
             }
             let state = session.state;
             let ext_key = adapter.ext_key();
@@ -1469,7 +1499,8 @@ impl TxCore {
             let live = self.live_or_not_running(id)?;
             deliver(&self.tmux, &live.pane_target, &input, DELIVERY_PAUSE)?;
             // The operator stopped the turn themselves: no reason to report.
-            let Some(changed) = state.and_then(|to| move_state(&mut session, to, None)) else {
+            let Some(changed) = state.and_then(|to| move_state(&mut session, to, None, None))
+            else {
                 return Ok(());
             };
             self.save(&mut session)?;
@@ -1550,6 +1581,23 @@ impl TxCore {
             EnvelopeSender::User { via: Some(via) } => format!("from user via {via}"),
             EnvelopeSender::Agent { name } => format!("from {name}"),
         };
+        if let Some(wait_limit) = opts.shell_wait {
+            let deadline = Instant::now() + wait_limit;
+            loop {
+                let recipient = self.get_agent(to)?;
+                if recipient.state == LlmEngineState::Ended {
+                    return Err(CoreError::NotRunning(to.clone()));
+                }
+                if !recipient.has_running_shell() {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(SHELL_WAIT_POLL.min(remaining));
+            }
+        }
         let (receipt, sent) = {
             let _session = self.locks.agent(to).map_err(CoreError::Lock)?;
             let recipient = self.get_agent(to)?;
@@ -1822,6 +1870,7 @@ mod tests {
             definition: None,
             state,
             idle_reason: None,
+            waiting_on: None,
             created_at: 1.0,
             last_modified_at: 1.0,
             last_activity_at: None,

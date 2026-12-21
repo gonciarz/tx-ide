@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 use crate::engine::EngineKind;
 use crate::error::CoreError;
-use crate::state::{IdleReason, LlmEngineState};
+use crate::state::{IdleReason, LlmEngineState, WaitingOn};
 
 /// The record schema this build reads and writes; any other version is unreadable.
 pub const RECORD_VERSION: u64 = 2;
@@ -112,6 +112,10 @@ pub struct Agent {
     /// interrupt), read as finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_reason: Option<IdleReason>,
+    /// What the agent is waiting on while `state` is `Waiting` (running background shells and/or
+    /// subagents); core clears it in every save that moves `state` away from `Waiting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<WaitingOn>,
     pub created_at: f64,
     /// When the record was last written; core stamps it on every save.
     pub last_modified_at: f64,
@@ -227,6 +231,22 @@ impl Agent {
     ) -> Result<Option<T>, serde_json::Error> {
         self.ext.get(plugin).map(T::deserialize).transpose()
     }
+
+    /// True while the agent has a shell command running: either waiting on background shell(s)
+    /// (`state == Waiting`) or actively executing a foreground shell tool (`state == Working`
+    /// with non-empty `ext.<engine>.active_shells`).
+    pub fn has_running_shell(&self) -> bool {
+        match self.state {
+            LlmEngineState::Waiting => self.waiting_on.is_none_or(|waiting| waiting.shells > 0),
+            LlmEngineState::Working => self
+                .ext
+                .get(self.engine.as_str())
+                .and_then(|data| data.get(crate::engine::ACTIVE_SHELLS_KEY))
+                .and_then(Value::as_array)
+                .is_some_and(|shells| !shells.is_empty()),
+            LlmEngineState::Starting | LlmEngineState::Idle | LlmEngineState::Ended => false,
+        }
+    }
 }
 
 /// `[A-Za-z0-9_-]+`, at most `MAX_NAME_BYTES`. The grammar keeps names safe as exact tmux targets
@@ -259,6 +279,7 @@ mod tests {
             definition: None,
             state: LlmEngineState::Working,
             idle_reason: None,
+            waiting_on: None,
             created_at: 1727000000.5,
             last_modified_at: 1727000000.5,
             last_activity_at: None,
@@ -281,6 +302,7 @@ mod tests {
             definition: None,
             state: LlmEngineState::Ended,
             idle_reason: None,
+            waiting_on: None,
             created_at: 1.0,
             last_modified_at: 2.0,
             last_activity_at: None,

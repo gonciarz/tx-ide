@@ -1,0 +1,11 @@
+api: 1
+id: sandbox
+description: "Isolated tx-ide sandbox instances for safe testing and development."
+tier: extra
+needs: [tmux, git]
+
+verbs:
+  - name: sandbox
+    usage: "sandbox create|run|attach|shell|env|clone|refresh|ls|stop|rm ...   manage isolated tx-ide instances"
+    bin: tx-sandbox
+    args: [sandbox]

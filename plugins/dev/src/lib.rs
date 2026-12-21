@@ -47,26 +47,13 @@ Once created, use the instance like any normal tx server with `TX_APPNAME=<name>
 (and plain `tx ...` inside any session of `<name>`).
 
 subcommands:
-  create <name> [options]          bootstrap an isolated TX_APPNAME=<name> instance
-    --from-repo DIR                overlay plugins/binaries from this tx-ide checkout
-    --target-dir DIR               Cargo target directory (default: $CARGO_TARGET_DIR or <repo>/target)
-    --profile debug|release        build profile to overlay (default: newest of debug/release)
-    --installed                    use the installed tx and plugins (ignore current worktree)
-    --copy-config                  copy live config.yaml (with remotes: stripped)
-    --fake-engine                  install zero-auth stand-in `fake` engine as default
-    --engine-homes isolated|host   isolate engine config dirs via config.yaml env (default: isolated)
+  create <name> [--fake-engine]    bootstrap an isolated TX_APPNAME=<name> instance
+                                   (default uses host engine logins; --fake-engine installs a
+                                   zero-auth dummy engine and isolates engine config dirs)
   ls [--json]                      list dev instances and their live status
   stop <name>                      stop all agents, watchers, and tmux server (keep files)
   rm <name>                        stop and delete all five XDG directories for <name>
 ";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineHomes {
-    #[default]
-    Isolated,
-    Host,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstanceMetadata {
@@ -79,20 +66,13 @@ pub struct InstanceMetadata {
     pub source_target: Option<PathBuf>,
     pub source_profile: Option<String>,
     pub source_shipped: Option<PathBuf>,
-    pub engine_homes: EngineHomes,
     pub fake_engine: bool,
     pub overlaid_bins: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CreateOptions {
-    pub from_repo: Option<PathBuf>,
-    pub target_dir: Option<PathBuf>,
-    pub profile: Option<String>,
-    pub installed: bool,
-    pub copy_config: bool,
     pub fake_engine: bool,
-    pub engine_homes: EngineHomes,
 }
 
 pub fn run(arguments: &[String]) -> u8 {
@@ -277,21 +257,6 @@ fn caller_is_root_instance() -> bool {
     non_empty_env(APPNAME_ENV).is_none_or(|app| app == DEFAULT_APPNAME)
 }
 
-fn source_config_dir() -> PathBuf {
-    if caller_is_root_instance()
-        && let Some(dir) = non_empty_env("TX_CONFIG_DIR")
-    {
-        return absolute_path(PathBuf::from(dir));
-    }
-    if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
-        return absolute_path(PathBuf::from(xdg)).join(DEFAULT_APPNAME);
-    }
-    let home = non_empty_env("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    absolute_path(home).join(".config").join(DEFAULT_APPNAME)
-}
-
 fn source_shipped_dir() -> Option<PathBuf> {
     let has_bundles = |directory: &Path| {
         std::fs::read_dir(directory).ok().is_some_and(|entries| {
@@ -329,10 +294,7 @@ fn source_shipped_dir() -> Option<PathBuf> {
     has_bundles(&shipped).then_some(shipped)
 }
 
-fn resolve_target_dir(repo: &Path, explicit: Option<&Path>) -> PathBuf {
-    if let Some(directory) = explicit {
-        return absolute_path(directory.to_path_buf());
-    }
+fn resolve_target_dir(repo: &Path) -> PathBuf {
     if let Some(cargo_target) = non_empty_env("CARGO_TARGET_DIR") {
         return absolute_path(PathBuf::from(cargo_target));
     }
@@ -352,10 +314,7 @@ fn newest_mtime(directory: &Path) -> Option<SystemTime> {
         .max()
 }
 
-fn resolve_profile(target_dir: &Path, explicit: Option<&str>) -> String {
-    if let Some(profile) = explicit {
-        return profile.to_owned();
-    }
+fn resolve_profile(target_dir: &Path) -> String {
     let debug_dir = target_dir.join("debug");
     let release_dir = target_dir.join("release");
     match (newest_mtime(&debug_dir), newest_mtime(&release_dir)) {
@@ -418,7 +377,7 @@ fn sync_shipped(
         let profile = metadata
             .source_profile
             .clone()
-            .unwrap_or_else(|| resolve_profile(&target_dir, None));
+            .unwrap_or_else(|| resolve_profile(&target_dir));
         let bin_dir = target_dir.join(&profile);
         let built_tx = bin_dir.join("tx");
         let built_txi = bin_dir.join("txi");
@@ -576,11 +535,11 @@ fn sync_shipped(
 
 fn discover_engine_homes(
     directories: &Directories,
-    policy: EngineHomes,
+    isolate: bool,
 ) -> Result<(BTreeMap<String, PathBuf>, Vec<String>), Error> {
     let mut env_map = BTreeMap::new();
     let mut unisolated = Vec::new();
-    if policy == EngineHomes::Host {
+    if !isolate {
         return Ok((env_map, unisolated));
     }
 
@@ -632,10 +591,9 @@ fn install_fake_engine(directories: &Directories) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes `<config>/config.yaml`: clean defaults (or copied live config with `remotes:` stripped
-/// when `options.copy_config` is true), `plugins.assistant.enabled: false` (when `assistant` is
-/// installed), and `env:` entries for isolated engine homes so plain `TX_APPNAME=<name> tx ...`
-/// works cleanly without any wrapper.
+/// Writes `<config>/config.yaml`: clean defaults (zero remotes), `plugins.assistant.enabled: false`
+/// (when `assistant` is installed), and `env:` entries for isolated engine homes under
+/// `--fake-engine` so plain `TX_APPNAME=<name> tx ...` works cleanly without any wrapper.
 fn write_instance_config_yaml(
     directories: &Directories,
     options: &CreateOptions,
@@ -645,16 +603,7 @@ fn write_instance_config_yaml(
     std::fs::create_dir_all(&directories.config)
         .map_err(|error| Error::failed(format!("{}: {error}", directories.config.display())))?;
     let target_path = directories.config.join(user_config::FILE_NAME);
-
-    let live_config_path = source_config_dir().join(user_config::FILE_NAME);
-    let mut document = if options.copy_config && live_config_path.is_file() {
-        let text = std::fs::read_to_string(&live_config_path)
-            .map_err(|error| Error::failed(format!("{}: {error}", live_config_path.display())))?;
-        serde_norway::from_str::<serde_norway::Mapping>(&text).unwrap_or_default()
-    } else {
-        serde_norway::Mapping::new()
-    };
-    document.remove(serde_norway::Value::String("remotes".to_owned()));
+    let mut document = serde_norway::Mapping::new();
 
     if !engine_env.is_empty() {
         let mut env_map = document
@@ -863,28 +812,11 @@ fn create_instance(
 
     let fallback_tx = fallback_tx_bin()?;
     let source_shipped = source_shipped_dir();
-    let source_repo = if options.installed {
-        None
-    } else if let Some(explicit) = &options.from_repo {
-        let resolved = absolute_path(explicit.clone());
-        if !resolved.join("plugins").is_dir() {
-            return Err(Error::failed(format!(
-                "--from-repo {}: no plugins/ directory found",
-                resolved.display()
-            )));
-        }
-        Some(resolved)
-    } else {
-        std::env::current_dir()
-            .ok()
-            .and_then(|cwd| detect_repo_root(&cwd))
-    };
-    let source_target = source_repo
-        .as_ref()
-        .map(|repo| resolve_target_dir(repo, options.target_dir.as_deref()));
-    let source_profile = source_target
-        .as_ref()
-        .map(|target| resolve_profile(target, options.profile.as_deref()));
+    let source_repo = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| detect_repo_root(&cwd));
+    let source_target = source_repo.as_deref().map(resolve_target_dir);
+    let source_profile = source_target.as_deref().map(resolve_profile);
 
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -901,7 +833,6 @@ fn create_instance(
         source_target,
         source_profile,
         source_shipped,
-        engine_homes: options.engine_homes,
         fake_engine: options.fake_engine,
         overlaid_bins: Vec::new(),
     };
@@ -914,7 +845,7 @@ fn create_instance(
     metadata.tx_bin = report.tx_bin;
     metadata.overlaid_bins = report.overlaid_bins;
 
-    let (engine_env, unisolated_engines) = discover_engine_homes(&directories, options.engine_homes)?;
+    let (engine_env, unisolated_engines) = discover_engine_homes(&directories, options.fake_engine)?;
 
     write_instance_tmux_conf(&directories, name)?;
     write_instance_config_yaml(&directories, options, &engine_env, true)?;
@@ -973,59 +904,9 @@ fn create_instance(
 fn command_create(arguments: &[String]) -> Result<u8, Error> {
     let mut name: Option<String> = None;
     let mut options = CreateOptions::default();
-    let mut index = 0;
-    while index < arguments.len() {
-        let word = arguments[index].as_str();
-        let next_value = |flag: &str, position: usize| -> Result<String, Error> {
-            arguments
-                .get(position + 1)
-                .cloned()
-                .ok_or_else(|| Error::usage(format!("{flag} needs a value")))
-        };
-        match word {
-            "--from-repo" => {
-                options.from_repo = Some(PathBuf::from(next_value(word, index)?));
-                index += 2;
-            }
-            "--target-dir" => {
-                options.target_dir = Some(PathBuf::from(next_value(word, index)?));
-                index += 2;
-            }
-            "--profile" => {
-                let value = next_value(word, index)?;
-                if value != "debug" && value != "release" {
-                    return Err(Error::usage(format!(
-                        "--profile expects debug or release, got {value:?}"
-                    )));
-                }
-                options.profile = Some(value);
-                index += 2;
-            }
-            "--installed" => {
-                options.installed = true;
-                index += 1;
-            }
-            "--copy-config" => {
-                options.copy_config = true;
-                index += 1;
-            }
-            "--fake-engine" => {
-                options.fake_engine = true;
-                index += 1;
-            }
-            "--engine-homes" => {
-                let value = next_value(word, index)?;
-                options.engine_homes = match value.as_str() {
-                    "isolated" => EngineHomes::Isolated,
-                    "host" => EngineHomes::Host,
-                    _ => {
-                        return Err(Error::usage(format!(
-                            "--engine-homes expects isolated or host, got {value:?}"
-                        )));
-                    }
-                };
-                index += 2;
-            }
+    for word in arguments {
+        match word.as_str() {
+            "--fake-engine" => options.fake_engine = true,
             other if other.starts_with('-') => {
                 return Err(Error::usage(format!("create: unknown flag {other:?}")));
             }
@@ -1036,7 +917,6 @@ fn command_create(arguments: &[String]) -> Result<u8, Error> {
                     )));
                 }
                 name = Some(other.to_owned());
-                index += 1;
             }
         }
     }
@@ -1130,7 +1010,6 @@ fn command_ls(arguments: &[String]) -> Result<u8, Error> {
                     "tx_bin": metadata.tx_bin,
                     "source_repo": metadata.source_repo,
                     "overlaid_bins": metadata.overlaid_bins,
-                    "engine_homes": metadata.engine_homes,
                     "fake_engine": metadata.fake_engine,
                 })
             })

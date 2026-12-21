@@ -6,35 +6,32 @@ description: Use when creating, driving, or tearing down an isolated tx-ide dev 
 # Isolated `tx-ide` dev instances (`tx dev`)
 
 `tx dev` bootstraps standard XDG directories for a separate `TX_APPNAME=<name>` instance with its
-own tmux server, clean `config.yaml` (no `remotes:`, `plugins.assistant.enabled: false`, isolated
-engine homes), a `dev:<name>` status chip, and a throwaway `<data>/repos/scratch` repo.
+own tmux server, clean `config.yaml` (no `remotes:`, `plugins.assistant.enabled: false`), a
+`dev:<name>` status chip, and a throwaway `<data>/repos/scratch` repo.
 
 ## Commands
 
 ```bash
-tx dev create <name> [flags]   # bootstrap TX_APPNAME=<name> (auto-overlays current worktree builds)
-tx dev ls [--json]             # list dev instances and live status
-tx dev stop <name>             # stop agents, watchers, and tmux server (keeps files/logs)
-tx dev rm <name>               # stop and delete all five XDG directories for <name>
+tx dev create <name> [--fake-engine]   # bootstrap TX_APPNAME=<name> (auto-overlays current worktree builds)
+tx dev ls [--json]                     # list dev instances and live status
+tx dev stop <name>                     # stop agents, watchers, and tmux server (keeps files/logs)
+tx dev rm <name>                       # stop and delete all five XDG directories for <name>
 ```
 
-Common `create` flags:
-- `--fake-engine` — install a zero-auth `fake` engine as default for automated tests.
-- `--engine-homes isolated|host` — isolate `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `CURSOR_CONFIG_DIR`
-  in `<config>/config.yaml` (default: `isolated`; use `host` to reuse host logins). Note
-  `antigravity` (`agy`) always reads `$HOME/.gemini/antigravity-cli`.
-- `--clone <repo>` — fast local git clone into `<data>/repos/<basename>` with `origin` removed.
-- `--from-repo <dir>`, `--target-dir <dir>`, `--profile debug|release`, `--installed` — control
-  which `tx` / plugin binaries are overlaid (auto-detected from the current `tx-ide` worktree by
-  default).
-- `--copy-config` — copy live `config.yaml` with `remotes:` stripped.
+- **Default (`tx dev create <name>`):** uses host engine logins (`~/.claude`, `~/.codex`,
+  `~/.cursor`, `~/.gemini/antigravity-cli`) so real LLM testing works immediately without
+  re-authenticating. When run inside a `tx-ide` checkout, automatically overlays built binaries
+  from `$CARGO_TARGET_DIR` (or `<repo>/target`, newest of `debug`/`release`) over installed plugins.
+- **`--fake-engine`:** installs a zero-auth, zero-cost stand-in `fake` engine as default and
+  isolates `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `CURSOR_CONFIG_DIR` into `<state>/engines/` —
+  ideal for agents testing `tx` UI or core plumbing without burning tokens.
 
 ## Workflow
 
 1. Build only the crate(s) you changed (e.g. `cargo build -p tx-home` or `cargo build -p tx-core`).
 2. Create an isolated instance from inside your worktree:
    ```bash
-   tx dev create test-home
+   tx dev create test-home --fake-engine   # or omit --fake-engine for real LLMs
    ```
    Rebuilding a plugin updates its symlink automatically; re-run `TX_APPNAME=test-home tx update`
    if manifests, keys, or `tmux.conf` changed.

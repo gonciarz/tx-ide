@@ -34,7 +34,7 @@ fn wait_for_file(path: &Path) -> String {
     panic!("{} never appeared", path.display());
 }
 
-fn run_dev(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+fn run_dev_in(cli: &Cli, cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     let xdg = xdg_env(cli);
     let mut full_args = vec!["dev"];
     full_args.extend_from_slice(args);
@@ -43,7 +43,11 @@ fn run_dev(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
         .map(|(key, value)| (*key, value.to_str().unwrap()))
         .collect();
     env.extend_from_slice(extra_env);
-    let output = cli.run(&full_args, &env, "");
+    let output = cli
+        .command(&full_args, &env)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "tx {full_args:?} failed:\nstdout: {}\nstderr: {}",
@@ -51,6 +55,10 @@ fn run_dev(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_dev(cli: &Cli, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+    run_dev_in(cli, cli.dir.path(), args, extra_env)
 }
 
 /// Runs plain `TX_APPNAME=<name> tx <args...>` directly from an environment that still carries
@@ -105,13 +113,9 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     ];
 
     let data_dir = PathBuf::from(
-        run_dev(
-            &cli,
-            &["create", "alpha", "--installed", "--fake-engine"],
-            &live_env,
-        )
-        .trim()
-        .to_owned(),
+        run_dev(&cli, &["create", "alpha", "--fake-engine"], &live_env)
+            .trim()
+            .to_owned(),
     );
     let xdg = cli.dir.path().join("xdg");
     assert_eq!(data_dir, xdg.join("data/alpha"));
@@ -185,12 +189,12 @@ fn two_dev_instances_do_not_pollute_each_other() {
     let cli = Cli::with_plugins(&["dev"]);
 
     let one_data = PathBuf::from(
-        run_dev(&cli, &["create", "one", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "one", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
     let two_data = PathBuf::from(
-        run_dev(&cli, &["create", "two", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "two", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
@@ -250,26 +254,14 @@ fn remotes_are_never_copied_and_assistant_is_disabled_by_default() {
         "theme: tokyo-night\nremotes:\n  vps-wiktor: wiktor@vps.invalid\n  studio:\n    ssh: studio.invalid\n    tag: mac\n",
     );
 
-    run_dev(&cli, &["create", "safe", "--installed"], &[]);
+    run_dev(&cli, &["create", "safe"], &[]);
     let xdg = cli.dir.path().join("xdg");
     let safe_config =
         tx_core::host::user_config::load(&xdg.join("config/safe/config.yaml")).unwrap();
     assert!(safe_config.remotes.is_empty(), "{:?}", safe_config.remotes);
     assert!(!tx_core::host::user_config::entries(&safe_config.plugins)["assistant"].enabled);
 
-    run_dev(&cli, &["create", "copied", "--installed", "--copy-config"], &[]);
-    let copied_config =
-        tx_core::host::user_config::load(&xdg.join("config/copied/config.yaml")).unwrap();
-    assert_eq!(copied_config.theme.name, "tokyo-night");
-    assert!(
-        copied_config.remotes.is_empty(),
-        "{:?}",
-        copied_config.remotes
-    );
-    assert!(!tx_core::host::user_config::entries(&copied_config.plugins)["assistant"].enabled);
-
     run_dev(&cli, &["rm", "safe"], &[]);
-    run_dev(&cli, &["rm", "copied"], &[]);
 }
 
 #[test]
@@ -287,7 +279,7 @@ fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
     );
 
     let iso_data = PathBuf::from(
-        run_dev(&cli, &["create", "iso", "--installed", "--fake-engine"], &[])
+        run_dev(&cli, &["create", "iso", "--fake-engine"], &[])
             .trim()
             .to_owned(),
     );
@@ -317,11 +309,7 @@ fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
         "{env_text}"
     );
 
-    run_dev(
-        &cli,
-        &["create", "hostmode", "--installed", "--engine-homes", "host"],
-        &[],
-    );
+    run_dev(&cli, &["create", "hostmode"], &[]);
     let host_config =
         tx_core::host::user_config::load(&cli.dir.path().join("xdg/config/hostmode/config.yaml"))
             .unwrap();
@@ -360,18 +348,7 @@ fn worktree_overlay_picks_up_built_binaries() {
     )
     .unwrap();
 
-    run_dev(
-        &cli,
-        &[
-            "create",
-            "dev1",
-            "--from-repo",
-            fake_repo.to_str().unwrap(),
-            "--profile",
-            "debug",
-        ],
-        &[],
-    );
+    run_dev_in(&cli, &fake_repo, &["create", "dev1"], &[]);
     assert_eq!(run_as_appname(&cli, "dev1", &["hello"], &[]).trim(), "overlaid-v1");
 
     let listed: serde_json::Value =
@@ -387,11 +364,7 @@ fn worktree_overlay_picks_up_built_binaries() {
 #[test]
 fn ui_dev_instance_generates_tmux_conf_pointing_only_at_instance() {
     let cli = Cli::with_plugins(&["dev", "ui"]);
-    let data_dir = PathBuf::from(
-        run_dev(&cli, &["create", "uitest", "--installed"], &[])
-            .trim()
-            .to_owned(),
-    );
+    let data_dir = PathBuf::from(run_dev(&cli, &["create", "uitest"], &[]).trim().to_owned());
     let tmux_conf = std::fs::read_to_string(data_dir.join("tmux.conf")).unwrap();
     assert!(
         tmux_conf.contains(&format!("set -g @tx-data \"{}\"", data_dir.display())),

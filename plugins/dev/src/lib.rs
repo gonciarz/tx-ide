@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use tx_core::config::{Directories, MAX_SOCKET_PATH_BYTES, SOCKET_FILE};
 use tx_core::host::args::Global;
 use tx_core::host::bundle::Stamp;
-use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, directories as resolve_xdg_directories};
+use tx_core::host::setup::{
+    APPNAME_ENV, DEFAULT_APPNAME, ORIGIN_APPNAME_ENV, directories as resolve_xdg_directories,
+};
 use tx_core::host::user_config;
 use tx_core::plugin::{MANIFEST_FILE, Manifest, PLUGIN_API};
 use tx_core::sdk::TX_BIN_ENV;
@@ -47,10 +50,11 @@ Once created, use the instance like any normal tx server with `TX_APPNAME=<name>
 (and plain `tx ...` inside any session of `<name>`).
 
 subcommands:
-  create <name> [--fake-engine]    bootstrap an isolated TX_APPNAME=<name> instance
+  create <name> [--fake-engine]    bootstrap and start an isolated TX_APPNAME=<name> instance
                                    (default uses host engine logins; --fake-engine installs a
                                    zero-auth dummy engine and isolates engine config dirs)
   ls [--json]                      list dev instances and their live status
+  attach <name> [view]             attach this terminal to <name> (default view: home)
   stop <name>                      stop all agents, watchers, and tmux server (keep files)
   rm <name>                        stop and delete all five XDG directories for <name>
 ";
@@ -117,6 +121,7 @@ fn dispatch(arguments: &[String]) -> Result<u8, Error> {
         }
         "create" => command_create(rest),
         "ls" => command_ls(rest),
+        "attach" => command_attach(rest),
         "stop" => command_stop(rest),
         "rm" => command_rm(rest),
         other => Err(Error::usage(format!("unknown subcommand {other:?}"))),
@@ -355,6 +360,35 @@ struct SyncReport {
     overlaid_bins: Vec<String>,
     installed_plugins: usize,
     skipped_plugins: Vec<String>,
+    skipped_old_tx: bool,
+}
+
+/// Checks that a worktree-built `tx` binary honours `TX_ORIGIN_APPNAME` when switching
+/// `TX_APPNAME`, so an older branch's `target/debug/tx` can never leak into the live instance.
+fn supports_origin_guard(binary: &Path) -> bool {
+    let sentinel = "/tx-dev-origin-sentinel";
+    let probe_app = "tx-dev-origin-probe";
+    let mut command = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        if key == "TMUX" || key == "TMUX_PANE" || key.to_string_lossy().starts_with("TX_") {
+            command.env_remove(&key);
+        }
+    }
+    let output = command
+        .args(["config", "--path"])
+        .env(ORIGIN_APPNAME_ENV, DEFAULT_APPNAME)
+        .env(APPNAME_ENV, probe_app)
+        .env("TX_CONFIG_DIR", sentinel)
+        .stdin(Stdio::null())
+        .output();
+    let Ok(output) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let printed = String::from_utf8_lossy(&output.stdout);
+    printed.contains(probe_app) && !printed.contains(sentinel)
 }
 
 fn sync_shipped(
@@ -367,6 +401,7 @@ fn sync_shipped(
 
     let mut overlaid_bins = Vec::new();
     let mut skipped_plugins = Vec::new();
+    let mut skipped_old_tx = false;
     let mut active_ids = BTreeSet::new();
 
     let (tx_bin, binaries_dir, bundles_dir) = if let Some(repo) = &metadata.source_repo {
@@ -380,10 +415,14 @@ fn sync_shipped(
             .unwrap_or_else(|| resolve_profile(&target_dir));
         let bin_dir = target_dir.join(&profile);
         let built_tx = bin_dir.join("tx");
-        let built_txi = bin_dir.join("txi");
-        let chosen_tx = if built_tx.is_file() && built_txi.is_file() {
-            overlaid_bins.push("tx".to_owned());
-            built_tx
+        let chosen_tx = if built_tx.is_file() {
+            if supports_origin_guard(&built_tx) {
+                overlaid_bins.push("tx".to_owned());
+                built_tx
+            } else {
+                skipped_old_tx = true;
+                metadata.fallback_tx_bin.clone()
+            }
         } else {
             metadata.fallback_tx_bin.clone()
         };
@@ -530,6 +569,7 @@ fn sync_shipped(
         overlaid_bins,
         installed_plugins: active_ids.len(),
         skipped_plugins,
+        skipped_old_tx,
     })
 }
 
@@ -777,6 +817,36 @@ fn run_instance_update(metadata: &InstanceMetadata) -> Result<(), Error> {
     Ok(())
 }
 
+/// Starts the dev tmux server in the background with its attachable `home` view so `prefix+s`
+/// discovers and enters the instance immediately without stealing focus. Skipped when the `ui`
+/// plugin is not installed in the dev instance.
+fn start_instance_home(
+    directories: &Directories,
+    metadata: &InstanceMetadata,
+) -> Result<bool, Error> {
+    if !directories.data.join("shipped/ui").is_dir() {
+        return Ok(false);
+    }
+    let output = build_instance_command(&metadata.tx_bin, &metadata.name)
+        .args(["ui", "view", "open", "home"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            Error::failed(format!(
+                "cannot run {} ui view open home: {error}",
+                metadata.tx_bin.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(Error::failed(format!(
+            "dev instance `tx ui view open home` failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(true)
+}
+
 fn dir_is_non_empty(path: &Path) -> bool {
     std::fs::read_dir(path)
         .ok()
@@ -863,6 +933,7 @@ fn create_instance(
 
     let scratch = init_scratch_repo(&directories)?;
     save_metadata(&directories, &metadata)?;
+    let home_started = start_instance_home(&directories, &metadata)?;
 
     let overlay_summary = if metadata.overlaid_bins.is_empty() {
         if metadata.source_repo.is_some() {
@@ -882,9 +953,18 @@ fn create_instance(
         "dev instance {name}: ready ({overlay_summary}; {} plugins; remotes: none)",
         report.installed_plugins
     );
+    if home_started {
+        eprintln!("  switch:  prefix+s -> dev:{name} (home)");
+    }
+    eprintln!("  attach:  tx dev attach {name}");
     eprintln!("  use:     TX_APPNAME={name} {tx_cmd} ...");
-    eprintln!("  attach:  TX_APPNAME={name} {tx_cmd} ui attach");
     eprintln!("  scratch: {}", scratch.display());
+    if report.skipped_old_tx {
+        eprintln!(
+            "  note:    worktree `tx` binary lacks TX_ORIGIN_APPNAME isolation; using installed {}",
+            metadata.tx_bin.display()
+        );
+    }
     if !unisolated_engines.is_empty() {
         eprintln!(
             "  note:    engines without config_dir_env still use $HOME: {}",
@@ -1092,6 +1172,38 @@ fn stop_dev_instance(directories: &Directories, metadata: &InstanceMetadata) -> 
             .status();
     }
     Ok(())
+}
+
+fn command_attach(arguments: &[String]) -> Result<u8, Error> {
+    let (name, view) = match arguments {
+        [name] => (name.as_str(), None),
+        [name, view] => (name.as_str(), Some(view.as_str())),
+        _ => {
+            return Err(Error::usage("attach takes an instance name and optional view"));
+        }
+    };
+    let (directories, metadata) = load_instance(name)?;
+    if !directories.data.join("shipped/ui").is_dir() {
+        return Err(Error::failed(format!(
+            "dev instance {name:?} has no ui plugin installed"
+        )));
+    }
+    let mut command = Command::new(&metadata.tx_bin);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("TX_") {
+            command.env_remove(&key);
+        }
+    }
+    command.env(APPNAME_ENV, &metadata.name);
+    command.args(["ui", "attach"]);
+    if let Some(view) = view {
+        command.arg(view);
+    }
+    let error = command.exec();
+    Err(Error::failed(format!(
+        "cannot exec {} ui attach: {error}",
+        metadata.tx_bin.display()
+    )))
 }
 
 fn command_stop(arguments: &[String]) -> Result<u8, Error> {

@@ -109,6 +109,8 @@ pub struct Lane {
     pub group: String,
     /// Real tags on the agent record (never includes synthetic `remote:<host>` tags).
     pub tags: Vec<String>,
+    /// Parent lane's `sid` (or raw parent agent id when the parent is outside the window).
+    pub parent_sid: Option<String>,
     pub meta: String,
     pub metadata: Metadata,
     pub blurb: String,
@@ -306,6 +308,9 @@ impl Payload {
                 if !lane.tags.is_empty() {
                     object.insert("tags".into(), json!(lane.tags));
                 }
+                if let Some(parent_sid) = &lane.parent_sid {
+                    object.insert("parent_sid".into(), json!(parent_sid));
+                }
             }
         }
         value
@@ -460,12 +465,19 @@ impl Payload {
                 })
                 .unwrap_or_default();
 
+            let parent_sid = session
+                .get("parent_sid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{host_name}__{value}"));
+
             self.lanes.push(Lane {
                 sid: format!("{host_name}__{remote_sid}"),
                 name: remote_name.to_owned(),
                 host: Some(host_name.to_owned()),
                 group: remote_group,
                 tags,
+                parent_sid,
                 meta: session
                     .get("meta")
                     .and_then(Value::as_str)
@@ -571,6 +583,14 @@ impl Payload {
             else {
                 continue;
             };
+            if lane.parent_sid.is_none()
+                && let (Some(host), Some(parent_id)) = (&lane.host, &agent.parent_id)
+            {
+                let scoped = format!("{host}__{parent_id}");
+                if scoped != lane.sid {
+                    lane.parent_sid = Some(scoped);
+                }
+            }
             lane.live = agent.state != LlmEngineState::Ended;
             lane.state = agent.state.as_str().to_owned();
             lane.waiting = lane.live && agent.needs_operator();
@@ -1297,12 +1317,24 @@ impl Builder {
                     }
                 }
             }
+            let own_ids: HashSet<&str> = records
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect();
+            let raw_parent_id = records.iter().find_map(|record| {
+                record
+                    .parent_id
+                    .as_ref()
+                    .map(|parent| parent.as_str())
+                    .filter(|parent| !own_ids.contains(parent))
+            });
             lanes.push(Lane {
                 sid: primary.id.to_string(),
                 name: seed.name.clone(),
                 host: None,
                 group: session_group(primary, &by_id),
                 tags: lane_tags,
+                parent_sid: raw_parent_id.map(str::to_owned),
                 meta: format!("{} · {meta_state} · {message_count} msgs", engines.join("/")),
                 metadata,
                 blurb: if blurb.is_empty() {
@@ -1341,6 +1373,16 @@ impl Builder {
                 by_name.entry(seed.name.clone()).or_default().push(index);
             }
             by_name.entry(base).or_default().push(index);
+        }
+        // Normalize `parent_sid` to the resolved parent lane's primary `sid` when the parent
+        // belongs to a merged resume chain in this payload.
+        let lane_sids: Vec<String> = lanes.iter().map(|lane| lane.sid.clone()).collect();
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            if let Some(parent_id) = lane.parent_sid.as_deref()
+                && let Some(&parent_index) = by_id.get(parent_id)
+            {
+                lane.parent_sid = (parent_index != index).then(|| lane_sids[parent_index].clone());
+            }
         }
         let lanes_ref = &lanes;
         let sender = |token: &str, at: f64| -> Option<usize> {
@@ -1551,6 +1593,7 @@ mod tests {
                 host: None,
                 group: "local".into(),
                 tags: vec!["local".into()],
+                parent_sid: None,
                 meta: "antigravity · working · 2 msgs".into(),
                 metadata: Metadata::default(),
                 blurb: "hi".into(),
@@ -1587,6 +1630,7 @@ mod tests {
                 host: None,
                 group: "work".into(),
                 tags: vec!["work".into(), "extra".into()],
+                parent_sid: Some("rem-parent".into()),
                 meta: "antigravity · waiting · 1 shell · 4 msgs".into(),
                 metadata: Metadata {
                     model: Some("gemini-4-neon".into()),
@@ -1641,6 +1685,7 @@ mod tests {
         assert_eq!(merged.target(), "studio:remote-agy");
         assert_eq!(merged.group, "work");
         assert_eq!(merged.tags, vec!["work", "extra"]);
+        assert_eq!(merged.parent_sid.as_deref(), Some("studio__rem-parent"));
         assert!(local.groups.iter().any(|group| group.key == "work"));
         assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
         assert_eq!(

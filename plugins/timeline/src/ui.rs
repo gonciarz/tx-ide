@@ -16,8 +16,9 @@ use tx_client::theme::{Polarity, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Geometry, RowItem};
+use super::app::{App, Geometry, LaneRow, RowItem};
 use super::clock;
+use super::identity::{MAX_LEVEL, MIN_LEVEL};
 use super::turns::{ActivityKind, ActivitySpan};
 
 const AXIS_ROWS: u16 = 3;
@@ -69,25 +70,47 @@ fn host_column_width(app: &App) -> u16 {
     longest.clamp(MIN_HOST_COLUMN_WIDTH, MAX_HOST_COLUMN_WIDTH) + 1
 }
 
-fn compute_label_layout(app: &App, total_width: u16) -> LabelLayout {
-    let visible_lanes = app.visible_lanes();
+/// Trailing indicator placed after the lane name when deeper sessions sit beneath it:
+/// ` ▸ N` when folded (at any level), ` ▾` when open on an indented level (never on top level).
+fn nested_suffix(row: LaneRow, ascii: bool) -> String {
+    if row.hidden_children > 0 {
+        format!(" {} {}", if ascii { ">" } else { "▸" }, row.hidden_children)
+    } else if row.has_nested && row.level > MIN_LEVEL {
+        format!(" {}", if ascii { "v" } else { "▾" })
+    } else {
+        String::new()
+    }
+}
+
+fn compute_label_layout(app: &App, rows: &[RowItem], total_width: u16) -> LabelLayout {
     let any_attached = app.settings.attached_marker
-        && visible_lanes.iter().any(|&index| {
-            let lane = &app.payload.lanes[index];
-            lane.live && lane.state != "ended" && lane.attached
+        && rows.iter().any(|item| match item {
+            RowItem::Lane(row) => {
+                let lane = &app.payload.lanes[row.index];
+                lane.live && lane.state != "ended" && lane.attached
+            }
+            RowItem::Group { .. } => false,
         });
+    let ascii = active().glyph_tier == GlyphTier::Ascii;
     let left_offset: usize = if app.settings.state_marker { 2 } else { 0 };
     let want_engine = app.settings.engine_icons;
     let want_attached = any_attached;
     let desired_trailing = trailing_columns(want_engine, want_attached);
     let desired_host = usize::from(host_column_width(app));
-    let max_name_width = visible_lanes
+    let max_text_width = rows
         .iter()
-        .map(|&index| app.payload.lanes[index].name.width())
+        .filter_map(|item| match item {
+            RowItem::Lane(row) => Some(
+                usize::from(row.level - MIN_LEVEL) * 2
+                    + app.payload.lanes[row.index].name.width()
+                    + nested_suffix(*row, ascii).width(),
+            ),
+            RowItem::Group { .. } => None,
+        })
         .max()
         .unwrap_or(0);
     let natural_width =
-        (left_offset + max_name_width + desired_trailing + desired_host + LABEL_GAP)
+        (left_offset + max_text_width + desired_trailing + desired_host + LABEL_GAP)
             .min(usize::from(u16::MAX)) as u16;
     let max_label_width = if total_width > MIN_CANVAS_WIDTH + 16 {
         (total_width * MAX_LABEL_PERCENT / 100)
@@ -172,7 +195,8 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         area.width,
         body_height.saturating_sub(axis.height),
     );
-    let layout = compute_label_layout(app, area.width);
+    let mut rows = app.rows();
+    let layout = compute_label_layout(app, &rows, area.width);
     let label_width = layout.label_width;
     let canvas = Rect::new(
         area.x + label_width,
@@ -193,10 +217,13 @@ pub fn render(app: &mut App, frame: &mut Frame) {
     }
     if previous_canvas_width > 0 && previous_canvas_width != app.geometry.canvas.width {
         app.resized();
+        if app.hide_idle {
+            rows = app.rows();
+        }
     }
     let buffer = frame.buffer_mut();
     draw_axis(app, buffer);
-    draw_rows(app, buffer, &layout);
+    draw_rows(app, &rows, buffer, &layout);
     draw_footer(app, buffer, footer);
     if let Some(panel) = &app.panel {
         panel.render(
@@ -371,10 +398,9 @@ fn age_label(minutes: f64) -> String {
     }
 }
 
-fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
+fn draw_rows(app: &App, rows: &[RowItem], buffer: &mut Buffer, layout: &LabelLayout) {
     let lanes_rect = app.geometry.lanes;
     let canvas = app.geometry.canvas;
-    let rows = app.rows();
     let height = usize::from(lanes_rect.height);
     let visible: Vec<(u16, RowItem)> = rows
         .iter()
@@ -412,31 +438,19 @@ fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
         }
     }
 
-    // Count total vs currently-visible lanes per group so clipped groups show (shown/total).
-    let mut group_total: Vec<usize> = vec![0; app.payload.groups.len()];
+    // Count currently-visible lanes per group so folded or scrolled groups show `(shown/total)`.
     let mut group_shown: Vec<usize> = vec![0; app.payload.groups.len()];
-    let mut current_group: Option<usize> = None;
-    for row in &rows {
-        match row {
-            RowItem::Group(group_index) => current_group = Some(*group_index),
-            RowItem::Lane(_) => {
-                if let Some(group_index) = current_group {
-                    group_total[group_index] += 1;
-                }
-            }
-        }
-    }
     let mut visible_group: Option<usize> = rows
         .iter()
         .take(app.row_scroll)
         .rev()
         .find_map(|row| match row {
-            RowItem::Group(group_index) => Some(*group_index),
+            RowItem::Group { index, .. } => Some(*index),
             RowItem::Lane(_) => None,
         });
     for (_, row) in &visible {
         match row {
-            RowItem::Group(group_index) => visible_group = Some(*group_index),
+            RowItem::Group { index, .. } => visible_group = Some(*index),
             RowItem::Lane(_) => {
                 if let Some(group_index) = visible_group {
                     group_shown[group_index] += 1;
@@ -459,12 +473,12 @@ fn draw_rows(app: &App, buffer: &mut Buffer, layout: &LabelLayout) {
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
     for (y, row) in &visible {
         match row {
-            RowItem::Group(index) => {
-                draw_group_header(app, buffer, *y, *index, group_total[*index], group_shown[*index])
+            RowItem::Group { index, total } => {
+                draw_group_header(app, buffer, *y, *index, *total, group_shown[*index])
             }
-            RowItem::Lane(index) => {
-                lane_row[*index] = Some(*y);
-                draw_lane(app, buffer, *y, *index, layout);
+            RowItem::Lane(lane_entry) => {
+                lane_row[lane_entry.index] = Some(*y);
+                draw_lane(app, buffer, *y, *lane_entry, layout);
             }
         }
     }
@@ -661,11 +675,13 @@ fn draw_lane(
     app: &App,
     buffer: &mut Buffer,
     y: u16,
-    index: usize,
+    row: LaneRow,
     layout: &LabelLayout,
 ) {
+    let index = row.index;
     let theme = active();
     let glyphs = theme.glyphs;
+    let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let lane = &app.payload.lanes[index];
     let canvas = app.geometry.canvas;
     let selected = app.cursor == Some(index);
@@ -718,7 +734,8 @@ fn draw_lane(
         );
     }
 
-    let name_style = if !lane.live || lane.state == "ended" {
+    let ended = !lane.live || lane.state == "ended";
+    let name_style = if ended || (row.level == MAX_LEVEL && !selected) {
         theme.style(Role::Muted)
     } else if live_active || selected {
         theme.bold(Role::Text)
@@ -726,10 +743,33 @@ fn draw_lane(
         theme.style(Role::Text)
     };
 
-    let name = truncate_middle(&lane.name, layout.name_room, glyphs.ellipsis);
     if layout.name_room > 0 {
-        let name_x = app.geometry.lanes.x + layout.name_offset;
-        buffer.set_stringn(name_x, y, &name, layout.name_room, name_style);
+        let indent_width = (usize::from(row.level - MIN_LEVEL) * 2).min(layout.name_room);
+        let cursor_x = app.geometry.lanes.x + layout.name_offset + indent_width as u16;
+        let remaining = layout.name_room - indent_width;
+        if remaining > 0 {
+            let suffix = nested_suffix(row, ascii);
+            let suffix_width = suffix.width();
+            let show_suffix = suffix_width > 0 && remaining > suffix_width + 3;
+            let name_budget = remaining - if show_suffix { suffix_width } else { 0 };
+            let name = truncate_middle(&lane.name, name_budget, glyphs.ellipsis);
+            let drawn_name = name.width().min(name_budget);
+            buffer.set_stringn(cursor_x, y, &name, drawn_name, name_style);
+            if show_suffix {
+                let suffix_style = if row.hidden_children > 0 {
+                    theme.style(Role::Info)
+                } else {
+                    theme.style(Role::Info).add_modifier(Modifier::DIM)
+                };
+                buffer.set_stringn(
+                    cursor_x + drawn_name as u16,
+                    y,
+                    &suffix,
+                    suffix_width,
+                    suffix_style,
+                );
+            }
+        }
     }
 
     // Secondary metadata (engine, attached, optional host) sits dimmed at the trailing edge of
@@ -774,7 +814,6 @@ fn draw_lane(
     // Unselected rows use quiet thin dimmed lines (`─`, `·`) so names dominate; the cursor row
     // elevates to crisp `━` bars, and `needs you` amber stays vivid everywhere.
     let segments = app.segments(lane);
-    let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let bar_glyph = if ascii {
         "-"
     } else if selected {
@@ -1046,6 +1085,7 @@ mod tests {
             host: None,
             group: "work".into(),
             tags: vec!["work".into()],
+            parent_sid: None,
             meta: format!("{engine} · working · 2 msgs"),
             metadata: Default::default(),
             blurb: String::new(),
@@ -1284,6 +1324,7 @@ mod tests {
             host: host.map(str::to_owned),
             group: group.into(),
             tags: vec![group.into()],
+            parent_sid: None,
             meta: format!("antigravity · {state} · 1 msgs"),
             metadata: Default::default(),
             blurb: String::new(),
@@ -1393,5 +1434,108 @@ mod tests {
                 assert!(style.fg.is_some());
             }
         }
+    }
+
+    #[test]
+    fn renders_level_indentation_without_top_level_toggle_icon_and_per_session_hl_fold() {
+        use crate::model::{Day, Group, Lane, Payload};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        use tx_client::settings::Values;
+
+        let make_lane = |name: &str, group: &str, parent_sid: Option<&str>| Lane {
+            sid: format!("sid-{name}"),
+            name: name.into(),
+            host: None,
+            group: group.into(),
+            tags: vec![group.into()],
+            parent_sid: parent_sid.map(str::to_owned),
+            meta: "claude · working · 2 msgs".into(),
+            metadata: Default::default(),
+            blurb: String::new(),
+            state: "working".into(),
+            waiting: false,
+            waiting_on: None,
+            sys: false,
+            live: true,
+            attached: false,
+            kill: None,
+            a: 0.0,
+            b: 30.0,
+            segs: vec![(0.0, 30.0)],
+            fsegs: vec![(0.0, 30.0)],
+            work: vec![(5.0, 25.0)],
+            activities: Vec::new(),
+            events: Vec::new(),
+            rows: Vec::new(),
+        };
+
+        let payload = Payload {
+            epoch: 0.0,
+            t1: 30.0,
+            days: vec![Day {
+                offset: 0.0,
+                label: "Mon Dec 21".into(),
+                weekend: false,
+            }],
+            groups: vec![
+                Group { key: "tx-ide".into(), cube: 210 },
+                Group { key: "ops".into(), cube: 167 },
+            ],
+            lanes: vec![
+                make_lane("lead-session", "tx-ide", None),
+                make_lane("mid-worker", "tx-ide", Some("sid-lead-session")),
+                make_lane("deep-worker", "tx-ide", Some("sid-mid-worker")),
+                make_lane("deploy-lead", "ops", None),
+                make_lane("canary", "ops", Some("sid-deploy-lead")),
+            ],
+            edges: Vec::new(),
+        };
+
+        let mut app = App::new(payload, 30.0 * 60.0, Values::new(), Values::new());
+        let mut terminal = Terminal::new(TestBackend::new(130, 16)).unwrap();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        app.fit_initial();
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+
+        // Pure left indentation (0 / 2 / 4 spaces); trailing `▾` / `▸ N` indicator on the right.
+        let all_open = buffer_text(terminal.backend().buffer());
+        assert!(all_open.contains("TX-IDE (3)"), "{all_open}");
+        assert!(all_open.contains("● lead-session"), "{all_open}");
+        assert!(!all_open.contains("lead-session ▾"), "{all_open}");
+        assert!(all_open.contains("●   mid-worker ▾"), "{all_open}");
+        assert!(all_open.contains("●     deep-worker"), "{all_open}");
+        assert!(!all_open.contains("deep-worker ▾"), "{all_open}");
+        assert!(all_open.contains("●   canary"), "{all_open}");
+        assert!(!all_open.contains("canary ▾"), "{all_open}");
+
+        // `h` on `mid-worker` folds `deep-worker` (`▾` -> `▸ 1`).
+        app.cursor = Some(1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let folded_mid = buffer_text(terminal.backend().buffer());
+        assert!(folded_mid.contains("TX-IDE (2/3)"), "{folded_mid}");
+        assert!(folded_mid.contains("●   mid-worker ▸ 1"), "{folded_mid}");
+        assert!(!folded_mid.contains("deep-worker"), "{folded_mid}");
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+
+        // `h` on `lead-session` folds ONLY TX-IDE; OPS stays open.
+        app.cursor = Some(0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let folded_one = buffer_text(terminal.backend().buffer());
+        assert!(folded_one.contains("TX-IDE (1/3)"), "{folded_one}");
+        assert!(folded_one.contains("● lead-session ▸ 2"), "{folded_one}");
+        assert!(!folded_one.contains("mid-worker"), "{folded_one}");
+        assert!(folded_one.contains("OPS (2)"), "{folded_one}");
+        assert!(folded_one.contains("●   canary"), "{folded_one}");
+
+        // `l` unfolds `lead-session`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        terminal.draw(|frame| render(&mut app, frame)).unwrap();
+        let reopened = buffer_text(terminal.backend().buffer());
+        assert!(reopened.contains("TX-IDE (3)"), "{reopened}");
+        assert!(reopened.contains("●   mid-worker ▾"), "{reopened}");
     }
 }

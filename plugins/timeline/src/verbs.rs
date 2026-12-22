@@ -17,6 +17,7 @@ use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use crate::focus;
+use crate::identity::IdentityStore;
 use crate::model::{Builder, DEFAULT_DAYS, load_sessions};
 use crate::peek;
 use crate::{PLUGIN_ID, run};
@@ -286,7 +287,19 @@ impl Verb for Timeline {
             let window = run::initial_window(&saved, &flags);
             let days = options.days.max(window / 1440.0);
             let payload = run::payload(core, &mut builder, days, now).map_err(failed)?;
-            let text = run::snapshot(payload, now, saved, flags, options.columns, options.rows);
+            let identity = IdentityStore::load(
+                &core.config().plugin_data_dir(PLUGIN_ID),
+                options.key.as_deref(),
+            );
+            let text = run::snapshot_with_identity(
+                payload,
+                now,
+                saved,
+                flags,
+                identity,
+                options.columns,
+                options.rows,
+            );
             writeln!(io.stdout, "{text}").map_err(failed)?;
             return Ok(0);
         }

@@ -34,6 +34,7 @@ use tx_core::{CoreError, TxCore};
 
 use super::app::App;
 use super::focus::{self, FocusEntry, FocusPublisher};
+use super::identity::IdentityStore;
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
@@ -161,6 +162,7 @@ pub fn run(
     let now = tx_core::events::now();
     let first = days_for(days, initial_window(&saved, &run));
     let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
+    app.identity = IdentityStore::load(&core.config().plugin_data_dir(PLUGIN_ID), focus_key);
     app.messenger = Messenger::from_core(core);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
@@ -278,6 +280,16 @@ fn event_loop(
             match outcome {
                 Ok(()) => app.status = Some(sent_confirmation(&name)),
                 Err(error) => app.notice = Some(error),
+            }
+            dirty = true;
+        }
+        if app.identity_dirty {
+            app.identity_dirty = false;
+            if let Err(error) = app
+                .identity
+                .save(&core.config().plugin_data_dir(PLUGIN_ID), focus_key)
+            {
+                app.notice = Some(format!("save identity: {error}"));
             }
             dirty = true;
         }
@@ -627,7 +639,21 @@ pub fn snapshot(
     columns: u16,
     rows: u16,
 ) -> String {
+    snapshot_with_identity(payload, now, saved, run, IdentityStore::default(), columns, rows)
+}
+
+/// One frame at `columns` × `rows` with a preloaded per-`focus_key` [`IdentityStore`].
+pub fn snapshot_with_identity(
+    payload: Payload,
+    now: f64,
+    saved: Values,
+    run: Values,
+    identity: IdentityStore,
+    columns: u16,
+    rows: u16,
+) -> String {
     let mut app = App::new(payload, now, saved, run);
+    app.identity = identity;
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
         .draw(|frame| ui::render(&mut app, frame))

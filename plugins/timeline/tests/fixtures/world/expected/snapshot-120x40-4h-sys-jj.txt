@@ -7,7 +7,7 @@ TX-SYSTEM (1)                                                                   
 ○ tx-assistant ✳  ····································································································│
 ALPHA (2)                                                                                                             │
 ● lead         ✳                                                    ━━··•·································▴━━━━━━━━━━━│●
-○ worker       ⬡                                                        ▾─────────────················────•···········│
+○   worker     ⬡                                                        ▾─────────────················────•···········│
                                                                                                                       │
                                                                                                                       │
                                                                                                                       │
@@ -37,4 +37,4 @@ ALPHA (2)                                                                       
                                                                                                                       │
                                                                                                                       │
 claude-opus-4 · effort high · ctx 6.0K · lead · claude · working · 4 msgs · 3 messages
-h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q
+h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  m message  A artifacts  tab  /  s/i  n  C cfg  q   2.

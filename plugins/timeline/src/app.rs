@@ -10,12 +10,13 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tx_client::message::{MessageAction, MessageBox, Messenger};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
+use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
 use super::model::{Edge, EdgeKind, Lane, Payload};
 use super::settings::{Settings, declarations};
 
@@ -26,10 +27,23 @@ pub const ZOOM_LEVELS: [f64; 12] = [
 /// At or below this many minutes per column the exact turn spans (`work`) are drawn instead of
 /// the coarse 3 h-gap segments — the HTML view's 60 px/h switch.
 pub const FINE_TIER_MAX: f64 = 10.0;
+/// Display metadata for a single lane row with its resolved outline level and fold state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneRow {
+    pub index: usize,
+    pub level: u8,
+    /// Number of deeper lanes currently folded under this lane (0 when open or leaf).
+    pub hidden_children: usize,
+    /// Whether this lane has at least one deeper lane immediately beneath it in its group.
+    pub has_nested: bool,
+    /// Nearest preceding lane in the same group with a strictly shallower level, if any.
+    pub enclosing_parent: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowItem {
-    Group(usize),
-    Lane(usize),
+    Group { index: usize, total: usize },
+    Lane(LaneRow),
 }
 
 /// Where the last frame put things; mouse hits resolve against it.
@@ -85,6 +99,10 @@ pub struct App {
     pub status: Option<String>,
     /// The `C` settings panel, while open.
     pub panel: Option<Panel>,
+    /// Per-`focus_key` manual lane importance levels.
+    pub identity: IdentityStore,
+    /// Set when the operator changes manual lane levels; the event loop persists it.
+    pub identity_dirty: bool,
     /// The message drawer for `(lane_index, box)`, while open.
     pub message_box: Option<(usize, MessageBox)>,
     /// Shared message drawer entry point.
@@ -135,6 +153,8 @@ impl App {
             notice,
             status: None,
             panel: None,
+            identity: IdentityStore::default(),
+            identity_dirty: false,
             message_box: None,
             messenger: Messenger::text_only(),
             send_message: None,
@@ -349,9 +369,9 @@ impl App {
         })
     }
 
-    /// Group headers and recently active lanes, after the sys / idle / host / search filters.
-    pub fn rows(&self) -> Vec<RowItem> {
-        let mut rows = Vec::new();
+    /// All filtered lanes in each group, ordered with resolved outline levels (before folding).
+    fn group_lane_levels(&self) -> Vec<(usize, Vec<(usize, u8)>)> {
+        let mut groups = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
             let lanes: Vec<usize> = self
                 .payload
@@ -381,21 +401,164 @@ impl App {
                 .filter(|(_, lane)| self.lane_matches(lane))
                 .map(|(index, _)| index)
                 .collect();
-            if lanes.is_empty() {
-                continue;
+            if !lanes.is_empty() {
+                groups.push((group_index, self.order_group_lanes(&group.key, &lanes)));
             }
-            rows.push(RowItem::Group(group_index));
-            rows.extend(lanes.into_iter().map(RowItem::Lane));
         }
-        rows
+        groups
+    }
+
+    fn order_group_lanes(&self, group_key: &str, lanes: &[usize]) -> Vec<(usize, u8)> {
+        let by_sid: HashMap<&str, usize> = lanes
+            .iter()
+            .map(|&index| (self.payload.lanes[index].sid.as_str(), index))
+            .collect();
+        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+        let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &index in lanes {
+            if let Some(parent_sid) = self.payload.lanes[index].parent_sid.as_deref()
+                && let Some(&parent_index) = by_sid.get(parent_sid)
+                && parent_index != index
+            {
+                parent_of.insert(index, parent_index);
+                children_of.entry(parent_index).or_default().push(index);
+            }
+        }
+
+        let mut natural = Vec::with_capacity(lanes.len());
+        let mut visited = HashSet::new();
+        let mut stack = Vec::new();
+        for &index in lanes
+            .iter()
+            .filter(|index| !parent_of.contains_key(index))
+            .chain(lanes)
+        {
+            if !visited.contains(&index) {
+                stack.push(index);
+                while let Some(node) = stack.pop() {
+                    if !visited.insert(node) {
+                        continue;
+                    }
+                    natural.push(node);
+                    if let Some(children) = children_of.get(&node) {
+                        for &child in children.iter().rev() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        }
+
+        let desired_level = |index: usize| -> u8 {
+            let mut current = index;
+            for hops in 0..MAX_LEVEL {
+                if let Some(manual) = self.identity.level_of(&self.payload.lanes[current].sid) {
+                    return (manual + hops).min(MAX_LEVEL);
+                }
+                let Some(&parent) = parent_of.get(&current) else {
+                    return (MIN_LEVEL + hops).min(MAX_LEVEL);
+                };
+                current = parent;
+            }
+            MAX_LEVEL
+        };
+
+        let ordered = if let Some(saved) = self.identity.group_order(group_key) {
+            let mut merged = Vec::with_capacity(lanes.len());
+            let mut placed = HashSet::new();
+            for sid in saved {
+                if let Some(&index) = by_sid.get(sid.as_str())
+                    && placed.insert(index)
+                {
+                    merged.push(index);
+                }
+            }
+            for index in natural {
+                if !placed.insert(index) {
+                    continue;
+                }
+                if let Some(&parent_index) = parent_of.get(&index)
+                    && let Some(parent_pos) = merged.iter().position(|&item| item == parent_index)
+                {
+                    let parent_level = desired_level(parent_index);
+                    let mut insert_at = parent_pos + 1;
+                    while insert_at < merged.len()
+                        && desired_level(merged[insert_at]) > parent_level
+                    {
+                        insert_at += 1;
+                    }
+                    merged.insert(insert_at, index);
+                } else {
+                    merged.push(index);
+                }
+            }
+            merged
+        } else {
+            natural
+        };
+
+        // Strict outline invariant: top of group is level 1, each lane <= prev + 1.
+        let mut previous_level = None;
+        ordered
+            .into_iter()
+            .map(|index| {
+                let max_allowed =
+                    previous_level.map_or(MIN_LEVEL, |previous: u8| (previous + 1).min(MAX_LEVEL));
+                let level = desired_level(index).min(max_allowed);
+                previous_level = Some(level);
+                (index, level)
+            })
+            .collect()
+    }
+
+    /// Group headers and visible lanes after per-session folding (search shows folded lanes too).
+    pub fn rows(&self) -> Vec<RowItem> {
+        let searching = !self.search.is_empty();
+        let mut items = Vec::new();
+        for (group_index, lanes) in self.group_lane_levels() {
+            items.push(RowItem::Group {
+                index: group_index,
+                total: lanes.len(),
+            });
+            let mut parent_stack: Vec<(usize, u8)> = Vec::new();
+            let mut position = 0;
+            while position < lanes.len() {
+                let (index, level) = lanes[position];
+                while parent_stack
+                    .last()
+                    .is_some_and(|&(_, stack_level)| stack_level >= level)
+                {
+                    parent_stack.pop();
+                }
+                let enclosing_parent = parent_stack.last().map(|&(parent_index, _)| parent_index);
+                let nested_count = span_deeper(&lanes, position + 1, level) - (position + 1);
+                let collapsed = nested_count > 0
+                    && !searching
+                    && self.identity.is_collapsed(&self.payload.lanes[index].sid);
+                items.push(RowItem::Lane(LaneRow {
+                    index,
+                    level,
+                    hidden_children: if collapsed { nested_count } else { 0 },
+                    has_nested: nested_count > 0,
+                    enclosing_parent,
+                }));
+                if collapsed {
+                    position += 1 + nested_count;
+                } else {
+                    parent_stack.push((index, level));
+                    position += 1;
+                }
+            }
+        }
+        items
     }
 
     pub fn visible_lanes(&self) -> Vec<usize> {
         self.rows()
             .into_iter()
             .filter_map(|row| match row {
-                RowItem::Lane(index) => Some(index),
-                RowItem::Group(_) => None,
+                RowItem::Lane(lane) => Some(lane.index),
+                RowItem::Group { .. } => None,
             })
             .collect()
     }
@@ -423,7 +586,10 @@ impl App {
     fn ensure_cursor_row_visible(&mut self) {
         let Some(cursor) = self.cursor else { return };
         let rows = self.rows();
-        let Some(row) = rows.iter().position(|row| *row == RowItem::Lane(cursor)) else {
+        let Some(row) = rows
+            .iter()
+            .position(|row| matches!(row, RowItem::Lane(lane) if lane.index == cursor))
+        else {
             return;
         };
         let height = usize::from(self.geometry.lanes.height.max(1));
@@ -547,16 +713,20 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if control => self.quit = true,
-            KeyCode::Char('h') | KeyCode::Left if shift => self.pan(-quarter * 4.0),
-            KeyCode::Char('l') | KeyCode::Right if shift => self.pan(quarter * 4.0),
-            KeyCode::Char('H') => self.pan(-quarter * 4.0),
-            KeyCode::Char('L') => self.pan(quarter * 4.0),
-            KeyCode::Char('h') | KeyCode::Left => self.pan(-quarter),
-            KeyCode::Char('l') | KeyCode::Right => self.pan(quarter),
+            KeyCode::Left if shift => self.pan(-quarter * 4.0),
+            KeyCode::Right if shift => self.pan(quarter * 4.0),
+            KeyCode::Left => self.pan(-quarter),
+            KeyCode::Right => self.pan(quarter),
+            KeyCode::Char('H') => self.step_cursor_level(-1),
+            KeyCode::Char('L') => self.step_cursor_level(1),
+            KeyCode::Char('h') => self.close_level(),
+            KeyCode::Char('l') => self.open_level(),
             KeyCode::Char('+' | '=' | ']') => self.zoom_by(-1),
             KeyCode::Char('-' | '[') => self.zoom_by(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Char('J') => self.move_cursor_lane(1),
+            KeyCode::Char('K') => self.move_cursor_lane(-1),
             KeyCode::Enter => self.goto_peek = self.cursor.is_some(),
             KeyCode::Char('f') => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
@@ -619,6 +789,215 @@ impl App {
                 self.message_box = Some((lane_index, message_box));
             }
         }
+    }
+
+    fn cursor_lane_row(&self) -> Option<LaneRow> {
+        let cursor = self.cursor?;
+        self.rows().into_iter().find_map(|item| match item {
+            RowItem::Lane(row) if row.index == cursor => Some(row),
+            _ => None,
+        })
+    }
+
+    fn cursor_group_lanes(&self) -> Option<CursorGroup> {
+        let cursor = self.cursor?;
+        let (group, lanes) = self
+            .group_lane_levels()
+            .into_iter()
+            .find(|(_, lanes)| lanes.iter().any(|&(index, _)| index == cursor))?;
+        let position = lanes.iter().position(|&(index, _)| index == cursor)?;
+        Some(CursorGroup {
+            group,
+            position,
+            lanes,
+        })
+    }
+
+    fn save_group_order(&mut self, group_index: usize, lanes: &[(usize, u8)]) {
+        let group_key = self.payload.groups[group_index].key.clone();
+        let order = lanes
+            .iter()
+            .map(|&(index, _)| self.payload.lanes[index].sid.clone())
+            .collect();
+        self.identity.set_group_order(&group_key, order);
+    }
+
+    /// `h`: fold deeper lanes under the cursor lane only (or, if already folded or a leaf, fold
+    /// its enclosing shallower lane and move cursor there).
+    fn close_level(&mut self) {
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        if row.has_nested && row.hidden_children == 0 {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, true);
+            self.identity_dirty = true;
+        } else if let Some(parent_index) = row.enclosing_parent {
+            let parent_sid = self.payload.lanes[parent_index].sid.clone();
+            self.identity.set_collapsed(&parent_sid, true);
+            self.cursor = Some(parent_index);
+            self.identity_dirty = true;
+            self.ensure_cursor_row_visible();
+        }
+    }
+
+    /// `l`: unfold deeper lanes under the cursor lane only.
+    fn open_level(&mut self) {
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        if row.hidden_children > 0 {
+            let sid = self.payload.lanes[row.index].sid.clone();
+            self.identity.set_collapsed(&sid, false);
+            self.identity_dirty = true;
+        }
+    }
+
+    /// Preceding visible lane in the same group as `cursor`, if any.
+    fn previous_visible_in_group(&self, cursor: usize) -> Option<LaneRow> {
+        let mut previous = None;
+        for item in self.rows() {
+            match item {
+                RowItem::Group { .. } => previous = None,
+                RowItem::Lane(row) if row.index == cursor => return previous,
+                RowItem::Lane(row) => previous = Some(row),
+            }
+        }
+        None
+    }
+
+    /// `J` (`delta > 0`) / `K` (`delta < 0`): move the cursor lane (and its deeper subtree)
+    /// down or up within its own group, enforcing the outline invariant.
+    fn move_cursor_lane(&mut self, delta: i64) {
+        let Some(CursorGroup {
+            group: group_index,
+            position: cursor_pos,
+            mut lanes,
+        }) = self.cursor_group_lanes()
+        else {
+            return;
+        };
+        let cursor_level = lanes[cursor_pos].1;
+        let block_end = span_deeper(&lanes, cursor_pos + 1, cursor_level);
+
+        if delta > 0 {
+            if block_end >= lanes.len() {
+                return;
+            }
+            let (next_index, next_level) = lanes[block_end];
+            let next_end = if next_level >= cursor_level {
+                span_deeper(&lanes, block_end + 1, cursor_level)
+            } else {
+                let next_lane = &self.payload.lanes[next_index];
+                let next_folded = block_end + 1 < lanes.len()
+                    && lanes[block_end + 1].1 > next_level
+                    && self.search.is_empty()
+                    && self.identity.is_collapsed(&next_lane.sid);
+                if next_folded {
+                    self.notice = Some(format!("unfold {} first", next_lane.target()));
+                    return;
+                }
+                if (next_level + 1).min(MAX_LEVEL) < cursor_level {
+                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
+                    return;
+                }
+                block_end + 1
+            };
+            lanes[cursor_pos..next_end].rotate_left(block_end - cursor_pos);
+        } else {
+            if cursor_pos == 0 {
+                return;
+            }
+            let prev_start = if lanes[cursor_pos - 1].1 >= cursor_level {
+                let mut start = cursor_pos - 1;
+                while start > 0 && lanes[start].1 > cursor_level {
+                    start -= 1;
+                }
+                start
+            } else {
+                let parent_pos = cursor_pos - 1;
+                let Some(visible_above) = (parent_pos > 0)
+                    .then(|| self.previous_visible_in_group(lanes[parent_pos].0))
+                    .flatten()
+                else {
+                    self.notice = Some("already at top; press H to make top level".to_owned());
+                    return;
+                };
+                if visible_above.hidden_children > 0 {
+                    let name = self.payload.lanes[visible_above.index].target();
+                    self.notice = Some(format!("unfold {name} first"));
+                    return;
+                }
+                if (lanes[parent_pos - 1].1 + 1).min(MAX_LEVEL) < cursor_level {
+                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
+                    return;
+                }
+                parent_pos
+            };
+            lanes[prev_start..block_end].rotate_right(block_end - cursor_pos);
+        }
+
+        self.save_group_order(group_index, &lanes);
+        self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
+    }
+
+    /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
+    /// enforcing the strict outline guards.
+    fn step_cursor_level(&mut self, delta: i8) {
+        let Some(row) = self.cursor_lane_row() else {
+            return;
+        };
+        let new_level = (row.level as i8 + delta).clamp(MIN_LEVEL as i8, MAX_LEVEL as i8) as u8;
+        if new_level == row.level {
+            return;
+        }
+        let sid = self.payload.lanes[row.index].sid.clone();
+        let target = self.payload.lanes[row.index].target();
+        if new_level > row.level {
+            let Some(previous) = self.previous_visible_in_group(row.index) else {
+                self.notice = Some(format!("{target}: no session above to nest under"));
+                return;
+            };
+            if previous.hidden_children > 0 && new_level > previous.level {
+                let parent_name = self.payload.lanes[previous.index].target();
+                self.notice =
+                    Some(format!("{target}: unfold {parent_name} first to nest under it"));
+                return;
+            }
+            if new_level > (previous.level + 1).min(MAX_LEVEL) {
+                self.notice = Some(format!(
+                    "{target}: cannot set level {new_level} directly below level {}",
+                    previous.level
+                ));
+                return;
+            }
+        } else if let Some(CursorGroup {
+            group: group_index,
+            position: cursor_pos,
+            mut lanes,
+        }) = self.cursor_group_lanes()
+        {
+            // Outdenting: drop this lane (and its deeper children) below any remaining siblings
+            // of its old parent so it never accidentally captures them.
+            let own_block_end = span_deeper(&lanes, cursor_pos + 1, row.level);
+            let parent_block_end = span_deeper(&lanes, own_block_end, new_level);
+            if parent_block_end > own_block_end {
+                for &(child_index, child_level) in &lanes[cursor_pos + 1..own_block_end] {
+                    let child_sid = &self.payload.lanes[child_index].sid;
+                    if self.identity.level_of(child_sid).is_some() {
+                        self.identity
+                            .set_level(child_sid, (child_level - 1).max(MIN_LEVEL));
+                    }
+                }
+                lanes[cursor_pos..parent_block_end].rotate_left(own_block_end - cursor_pos);
+                self.save_group_order(group_index, &lanes);
+            }
+        }
+        self.identity.set_level(&sid, new_level);
+        self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
+        self.status = Some(format!("{target}: level {new_level}"));
     }
 
     fn keep_cursor_visible(&mut self) {
@@ -792,8 +1171,8 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 match self.row_at(row) {
-                    Some(RowItem::Lane(index)) => {
-                        self.cursor = Some(index);
+                    Some(RowItem::Lane(lane)) => {
+                        self.cursor = Some(lane.index);
                         self.message = None;
                         if column >= self.geometry.canvas.x {
                             let canvas_column = i64::from(column - self.geometry.canvas.x);
@@ -802,7 +1181,7 @@ impl App {
                             });
                         }
                     }
-                    Some(RowItem::Group(index)) => {
+                    Some(RowItem::Group { index, .. }) => {
                         let key = self.payload.groups[index].key.clone();
                         self.search = if self.search == key {
                             String::new()
@@ -952,10 +1331,25 @@ impl App {
         };
         let message_hint = self.messenger.key_hint();
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  {message_hint}  A artifacts  tab msg  / search{host_hint}  s/i  n now  C cfg  q   {zoom} {}",
+            "h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
+}
+
+struct CursorGroup {
+    group: usize,
+    position: usize,
+    lanes: Vec<(usize, u8)>,
+}
+
+/// First index at or after `from` whose level is no deeper than `level`.
+fn span_deeper(lanes: &[(usize, u8)], from: usize, level: u8) -> usize {
+    let mut end = from;
+    while end < lanes.len() && lanes[end].1 > level {
+        end += 1;
+    }
+    end
 }
 
 pub fn first_line(text: &str) -> String {
@@ -980,6 +1374,7 @@ mod tests {
             host: None,
             group: group.into(),
             tags: vec![group.into()],
+            parent_sid: None,
             meta: "claude · alive · 3 msgs".into(),
             metadata: Default::default(),
             blurb: "hello".into(),
@@ -1079,15 +1474,15 @@ mod tests {
     #[test]
     fn rows_group_lanes_and_cursor_walks_them() {
         let mut app = app();
-        assert_eq!(
-            app.rows(),
-            vec![
-                RowItem::Group(0),
-                RowItem::Lane(0),
-                RowItem::Group(1),
-                RowItem::Lane(1)
-            ]
-        );
+        let summary: Vec<(bool, usize)> = app
+            .rows()
+            .into_iter()
+            .map(|item| match item {
+                RowItem::Group { index, .. } => (true, index),
+                RowItem::Lane(row) => (false, row.index),
+            })
+            .collect();
+        assert_eq!(summary, vec![(true, 0), (false, 0), (true, 1), (false, 1)]);
         assert_eq!(app.cursor, Some(0));
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         assert_eq!(app.cursor, Some(1));
@@ -1435,5 +1830,151 @@ mod tests {
         // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));
         assert_eq!(app.visible_lanes(), vec![0, 1]);
+    }
+
+    fn child_lane(name: &str, group: &str, parent: &str, a: f64) -> Lane {
+        let mut child = lane(name, group, a, 500.0);
+        child.parent_sid = Some(format!("sid-{parent}"));
+        child
+    }
+
+    fn app_with(world: Payload) -> App {
+        let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
+        app.geometry.canvas = Rect::new(20, 3, 60, 10);
+        app.geometry.lanes = Rect::new(0, 3, 80, 10);
+        app.fit_initial();
+        app
+    }
+
+    #[test]
+    fn hl_folds_and_unfolds_only_the_selected_session_branch() {
+        let mut world = payload();
+        world.lanes.extend([
+            child_lane("worker", "alpha", "one", 40.0),
+            child_lane("subworker", "alpha", "worker", 60.0),
+            child_lane("beta-worker", "beta", "two", 80.0),
+        ]);
+        let mut app = app_with(world);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1, 4]);
+
+        // `h` on `one` folds ONLY alpha; beta stays open.
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+        assert!(app.identity.is_collapsed("sid-one"));
+
+        // `H`/`L` on `beta-worker` never unfolds `one`.
+        app.cursor = Some(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert!(app.identity.is_collapsed("sid-one"));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+
+        // Search finds folded lanes inside `one`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for character in "subworker".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.visible_lanes(), vec![3]);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+
+        // `l` unfolds `one`, then `h` on `worker` folds `subworker`, and second `h` folds `one`.
+        app.cursor = Some(0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1, 4]);
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.cursor, Some(0));
+        assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
+    }
+
+    #[test]
+    fn level_guard_blocks_invalid_nesting_and_outdent_drops_below_siblings() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("second", "alpha", 20.0, 500.0),
+            lane("third", "alpha", 30.0, 500.0),
+        ]);
+        let mut app = app_with(world);
+
+        // First lane in group cannot be indented.
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-one"), None);
+        assert!(app.notice.as_deref().unwrap().contains("no session above"));
+
+        // `second` below L1: `L` -> 2, second `L` refused (no L3 below L1).
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-second"), Some(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-second"), Some(2));
+        assert!(app.notice.as_deref().unwrap().contains("cannot set level 3"));
+
+        // `third` below L2: `L` -> 2, `L` -> 3; outdenting `second` clamps `third` to 2.
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity.level_of("sid-third"), Some(3));
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        let third_level = app
+            .rows()
+            .into_iter()
+            .find_map(|item| match item {
+                RowItem::Lane(row) if row.index == 3 => Some(row.level),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(third_level, 2);
+
+        // Outdenting a middle sibling drops it below remaining siblings without capturing them.
+        let mut sibling_world = payload();
+        sibling_world.lanes.extend([
+            child_lane("worker-1", "alpha", "one", 20.0),
+            child_lane("worker-2", "alpha", "one", 30.0),
+            child_lane("worker-3", "alpha", "one", 40.0),
+            lane("lead-next", "alpha", 50.0, 500.0),
+        ]);
+        let mut app = app_with(sibling_world);
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 3, 5, 1]);
+        app.cursor = Some(0);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 3, 5, 1]);
+    }
+
+    #[test]
+    fn jk_moves_lanes_and_subtrees_within_group_to_reparent() {
+        let mut world = payload();
+        world.lanes.extend([
+            child_lane("worker-a", "alpha", "one", 20.0),
+            child_lane("worker-b", "alpha", "one", 30.0),
+            lane("lead-two", "alpha", 40.0, 500.0),
+        ]);
+        let mut app = app_with(world);
+
+        // Move `worker-b`(3, L2) down below `lead-two`(4, L1) so it reparents under `lead-two`.
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 3, 1]);
+
+        // Folding `lead-two`(4) folds `worker-b`, and `K` moves the folded subtree above `[0, 2]`.
+        app.cursor = Some(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(app.visible_lanes(), vec![4, 0, 2, 1]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert_eq!(app.visible_lanes(), vec![4, 3, 0, 2, 1]);
+
+        // `K` on `worker-b` directly under top row `lead-two` is refused.
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(app.visible_lanes(), vec![4, 3, 0, 2, 1]);
+        assert!(app.notice.as_deref().unwrap().contains("press H"));
     }
 }

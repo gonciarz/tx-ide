@@ -2255,6 +2255,7 @@ dependencies = [
  "libc",
  "ratatui",
  "regex",
+ "serde",
  "serde_json",
  "tempfile",
  "tx-chat",

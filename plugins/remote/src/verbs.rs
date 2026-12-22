@@ -780,16 +780,10 @@ fn list_remote_agents(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Re
     let mut json_rows = Vec::new();
     let mut had_error = false;
     for (host_name, host) in targets {
-        let remote_tag = host.effective_tag(host_name);
         match ssh::list_agents(host_name, host, ended) {
             Ok(agents) => {
                 for agent in agents {
-                    let mut tags = vec![remote_tag.clone()];
-                    for tag in &agent.tags {
-                        if tag != &remote_tag {
-                            tags.push(tag.clone());
-                        }
-                    }
+                    let tags = &agent.tags;
                     let qualified = format!("{host_name}:{}", agent.name);
                     if as_json {
                         json_rows.push(json!({
@@ -955,7 +949,11 @@ fn open_remote_agent(
             .map_err(|error| VerbError::Failed(error.to_string()))?;
         let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
         let remote_tag = host.effective_tag(host_name);
-        let tags = vec![remote_tag.clone()];
+        let tags: Vec<String> = tx_client::remote::cached_agents(core)
+            .into_iter()
+            .find(|entry| entry.host == host_name && entry.agent.name == agent)
+            .map(|entry| entry.agent.tags)
+            .unwrap_or_default();
         let working_directory = core.config().directories.data.clone();
         views::open(
             &ui,

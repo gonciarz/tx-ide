@@ -163,15 +163,15 @@ pub fn open(
     Ok(view)
 }
 
-/// The local view name for a remote artifact: `<host>--<title>` (plus `-diff` / `-tour`), with
-/// the id's first 8 chars appended on collision.
-pub fn remote_view_name(ui: &Ui, host: &str, artifact: &FetchedRemoteArtifact) -> String {
+/// The local view name for a remote artifact: sanitized title (plus `-diff` / `-tour`), with
+/// the id's first 8 chars appended on collision (same convention as local [`view_name`]).
+pub fn remote_view_name(ui: &Ui, artifact: &FetchedRemoteArtifact) -> String {
     let suffix = match artifact.kind.as_str() {
         "diff" => "-diff",
         "tour" => "-tour",
         _ => "",
     };
-    let base = sanitize(&format!("{host}--{}{suffix}", artifact.display_name()));
+    let base = sanitize(&format!("{}{suffix}", artifact.display_name()));
     if ui.has_session(&base) {
         let short: String = artifact.id.chars().take(8).collect();
         return format!("{base}-{}", sanitize(&short));
@@ -238,13 +238,12 @@ pub fn open_remote(
     host: &str,
     owner_agent: &str,
     artifact: &FetchedRemoteArtifact,
-    remote_tag: &str,
+    tags: &[String],
     editor: &str,
 ) -> Result<View, VerbError> {
     tx_client::remote::ensure_artifact_watcher(core, host);
-    let name = remote_view_name(ui, host, artifact);
+    let name = remote_view_name(ui, artifact);
     let bound = remote_artifact_bound(host, &artifact.id);
-    let tags = vec![remote_tag.to_owned()];
     let local_path = artifact.local_path.to_string_lossy().into_owned();
     let working_directory = artifact
         .local_path
@@ -270,7 +269,7 @@ pub fn open_remote(
             program: editor,
             arguments: &arguments,
             working_directory,
-            tags: &tags,
+            tags,
             parent_id: None,
             bound: Some(&bound),
         },

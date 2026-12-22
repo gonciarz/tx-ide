@@ -98,6 +98,8 @@ pub struct Node {
     /// `None` for the operator.
     pub id: Option<AgentId>,
     pub name: String,
+    /// Remote host short name (`Some("vps-wiktor")`), or `None` for local nodes / operator.
+    pub host: Option<String>,
     pub state: NodeState,
     pub waiting_on: Option<WaitingOn>,
     pub depth: usize,
@@ -116,6 +118,18 @@ pub struct Node {
     pub created_at: f64,
     pub last_activity: Option<f64>,
     pub context: Option<Context>,
+}
+
+impl Node {
+    /// Bare agent name without `<host>:` prefix.
+    pub fn display_name(&self) -> &str {
+        tx_client::remote::split_target(&self.name).map_or(&self.name, |(_, agent)| agent)
+    }
+
+    /// Plain host label (`"local"` or remote host short name).
+    pub fn host_label(&self) -> &str {
+        self.host.as_deref().unwrap_or("local")
+    }
 }
 
 /// One edge per pair of nodes, from the left node (`from`) to the right one.
@@ -413,7 +427,14 @@ pub fn group_of(agent: &Agent, by_id: &HashMap<&str, &Agent>) -> String {
             ancestor = parent_of(current, by_id);
         }
     }
-    agent.tags.first().unwrap_or(&agent.name).clone()
+    let fallback = tx_client::remote::split_target(&agent.name)
+        .map_or(agent.name.as_str(), |(_, bare)| bare);
+    agent
+        .tags
+        .first()
+        .map(String::as_str)
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 fn parent_of<'a>(agent: &Agent, by_id: &HashMap<&str, &'a Agent>) -> Option<&'a Agent> {
@@ -507,6 +528,7 @@ pub fn build(
         nodes.push(Node {
             id: None,
             name: OPERATOR_NAME.to_owned(),
+            host: None,
             state: NodeState::Operator,
             waiting_on: None,
             depth: 0,
@@ -534,9 +556,11 @@ pub fn build(
             .parent_id
             .as_ref()
             .and_then(|parent| index_by_id.get(parent.as_str()).copied());
+        let host = tx_client::remote::split_target(&agent.name).map(|(host, _)| host.to_owned());
         nodes.push(Node {
             id: Some(agent.id.clone()),
             name: agent.name.clone(),
+            host,
             state: node_state(agent),
             waiting_on: (agent.state == LlmEngineState::Waiting)
                 .then_some(agent.waiting_on)

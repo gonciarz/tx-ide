@@ -10,6 +10,7 @@
 mod picker_filter;
 mod picker_keys;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -23,14 +24,18 @@ use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, Ver
 
 use tx_client::message::compose;
 use tx_client::render::{
-    BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_namew, picker_rows, role_of,
+    BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_hostw,
+    picker_namew_with_host, picker_rows_with_host, role_of,
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
 use tx_client::tmux::Ui;
 use tx_client::views::{self, View};
 
-use picker_filter::{chips_line, hidden_path, panel_legend, panel_rows, read_hidden};
+use picker_filter::{
+    LOCAL_HOST, chips_line_with_hosts, hidden_hosts_path, hidden_path, panel_legend,
+    panel_rows_with_hosts, read_hidden, read_hidden_hosts,
+};
 use picker_keys::{
     NORMAL_PROMPT, SEARCH_PROMPT, ignored_keys, normal_footer, search_footer, toggle_normal_keys,
 };
@@ -70,6 +75,32 @@ fn namew_from(raw: Option<&str>) -> i64 {
     raw.filter(|raw| !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|raw| raw.parse().ok())
         .unwrap_or(DEFAULT_NAMEW)
+}
+
+/// `HOSTW` as the picker exports it: ASCII digits only, else `None`.
+fn hostw_from(raw: Option<&str>) -> Option<i64> {
+    raw.filter(|raw| !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|raw| raw.parse().ok())
+}
+
+/// Hosts offered in the picker filter & HOST column: empty when no enabled remotes exist,
+/// else `["local", <sorted remote hosts...>]`.
+fn configured_hosts(core: &TxCore) -> Vec<String> {
+    let mut remotes = BTreeSet::new();
+    if tx_client::remote::available(core) {
+        for (host_name, host) in &core.config().remotes {
+            if host.enabled {
+                remotes.insert(host_name.clone());
+            }
+        }
+    }
+    if remotes.is_empty() {
+        return Vec::new();
+    }
+    let mut hosts = Vec::with_capacity(1 + remotes.len());
+    hosts.push(LOCAL_HOST.to_owned());
+    hosts.extend(remotes);
+    hosts
 }
 
 /// Terminal width: the controlling tty, else `COLUMNS`, else 80.
@@ -131,14 +162,38 @@ pub fn fzf_args(
     hidden: &[&str],
     binds: Binds,
 ) -> Vec<String> {
+    fzf_args_with_hosts(own, tx, client, namew, 0, query, hidden, &[], &[], binds)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fzf_args_with_hosts(
+    own: &str,
+    tx: &str,
+    client: &str,
+    namew: i64,
+    hostw: i64,
+    query: &str,
+    hidden: &[&str],
+    available_hosts: &[String],
+    hidden_hosts: &[String],
+    binds: Binds,
+) -> Vec<String> {
     let namew = namew.max(0) as usize;
+    let hostw = hostw.max(0) as usize;
     let reload = format!("reload({own} _list)");
     let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
     let choose = |choice: Choice| format!("print({})+accept", choice.name());
-    let header_cols = format!(
-        "{:<namew$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
-        "NAME", "LOCATION", "STARTED", "IDLE", "ROLE"
-    );
+    let header_cols = if hostw > 0 {
+        format!(
+            "{:<namew$}   {:<hostw$}  {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
+            "NAME", "HOST", "LOCATION", "STARTED", "IDLE", "ROLE"
+        )
+    } else {
+        format!(
+            "{:<namew$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
+            "NAME", "LOCATION", "STARTED", "IDLE", "ROLE"
+        )
+    };
     let theme = active();
     let accent_ansi = theme.ansi_fg(Role::Accent);
     let fg_ansi = theme.ansi_fg(Role::Text);
@@ -177,7 +232,10 @@ pub fn fzf_args(
         "--track".to_owned(),
         "--with-shell=sh -c".to_owned(),
         theme.fzf_color_arg(false),
-        format!("--header={}\n{header_cols}", chips_line(hidden)),
+        format!(
+            "--header={}\n{header_cols}",
+            chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
+        ),
         format!("--footer={footer}"),
         format!("--query={query}"),
         format!(
@@ -253,11 +311,13 @@ pub fn fzf_args(
 }
 
 /// What the picker lists: reconciled with tmux and with the views whose agent is gone closed,
-/// the running agents and programs, less the hidden roles.
+/// the running agents and programs, less the hidden roles and hosts.
 struct Listing {
     agents: Vec<Agent>,
     views: Vec<View>,
     hidden: Vec<&'static str>,
+    available_hosts: Vec<String>,
+    hidden_hosts: Vec<String>,
 }
 
 impl Listing {
@@ -266,6 +326,20 @@ impl Listing {
         views::close_orphans(ui, core).map_err(ui_failed)?;
         tx_client::remote::trigger_refresh(core);
         let remote_entries = tx_client::remote::cached_agents(core);
+        let mut available_hosts = configured_hosts(core);
+        if !remote_entries.is_empty() {
+            let mut host_set: BTreeSet<String> = available_hosts
+                .iter()
+                .filter(|host| host.as_str() != LOCAL_HOST)
+                .cloned()
+                .collect();
+            for entry in &remote_entries {
+                host_set.insert(entry.host.clone());
+            }
+            available_hosts.clear();
+            available_hosts.push(LOCAL_HOST.to_owned());
+            available_hosts.extend(host_set);
+        }
         let remote_targets: std::collections::HashSet<String> = remote_entries
             .iter()
             .map(|entry| entry.target.clone())
@@ -292,10 +366,13 @@ impl Listing {
             })
             .collect();
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
+        let hidden_hosts = read_hidden_hosts(&hidden_hosts_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
             agents,
             views,
             hidden,
+            available_hosts,
+            hidden_hosts,
         })
     }
 
@@ -304,19 +381,41 @@ impl Listing {
             .iter()
             .map(PickerEntry::Agent)
             .chain(self.views.iter().map(PickerEntry::View))
-            .filter(|entry| listed(*entry) && !self.hidden.contains(&role_of(*entry)))
+            .filter(|entry| {
+                listed(*entry)
+                    && !self.hidden.contains(&role_of(*entry))
+                    && (self.available_hosts.is_empty()
+                        || !self
+                            .hidden_hosts
+                            .iter()
+                            .any(|hidden| hidden == entry.host()))
+            })
     }
 
-    /// The widest NAME cell.
+    /// The widest NAME cell (bare display name, without `<host>:` prefix).
     fn longest_name(&self) -> i64 {
         self.entries()
-            .map(|entry| entry.name().chars().count() as i64)
+            .map(|entry| entry.display_name().chars().count() as i64)
             .max()
             .unwrap_or(0)
     }
 
+    /// Width of the optional `HOST` column (`0` when no remotes are active).
+    fn hostw(&self) -> i64 {
+        if self.available_hosts.is_empty() {
+            return 0;
+        }
+        let longest = self
+            .available_hosts
+            .iter()
+            .map(|host| host.chars().count() as i64)
+            .max()
+            .unwrap_or(0);
+        picker_hostw(longest)
+    }
+
     /// The picker feed, newline-terminated.
-    fn feed(&self, ui: &Ui, namew: i64) -> String {
+    fn feed(&self, ui: &Ui, namew: i64, hostw: i64) -> String {
         let (targets, attachments) = ui.live_targets_and_attachments();
         let rows: Vec<Row<'_>> = self
             .entries()
@@ -334,7 +433,7 @@ impl Listing {
                 }
             })
             .collect();
-        format!("{}\n", picker_rows(&rows, namew, now()))
+        format!("{}\n", picker_rows_with_host(&rows, namew, hostw, now()))
     }
 }
 
@@ -352,7 +451,10 @@ impl Verb for List {
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, _argv: &[String]) -> Result<i32, VerbError> {
         let namew = namew_from(std::env::var("NAMEW").ok().as_deref());
         let ui = Ui::from_core(core);
-        let text = Listing::gather(core, &ui)?.feed(&ui, namew);
+        let listing = Listing::gather(core, &ui)?;
+        let hostw = hostw_from(std::env::var("HOSTW").ok().as_deref())
+            .unwrap_or_else(|| listing.hostw());
+        let text = listing.feed(&ui, namew, hostw);
         io.stdout
             .write_all(text.as_bytes())
             .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
@@ -402,9 +504,11 @@ impl Verb for Pick {
         };
         let ui = Ui::from_core(core);
         let mut initial_listing = Some(Listing::gather(core, &ui)?);
-        let namew = picker_namew(
+        let hostw = initial_listing.as_ref().map_or(0, Listing::hostw);
+        let namew = picker_namew_with_host(
             detect_term_cols(),
             initial_listing.as_ref().map_or(0, Listing::longest_name),
+            hostw,
         );
         // The two-press kill's arm file and cached role-chips header line; removed on drop.
         let arm_file = tempfile::Builder::new()
@@ -441,9 +545,28 @@ impl Verb for Pick {
                 None => Listing::gather(core, &ui)?,
             };
             let hidden = &listing.hidden;
-            let _ = std::fs::write(&chips_file, format!("{}\n", chips_line(hidden)));
-            let text = listing.feed(&ui, namew);
-            let mut args = fzf_args(&own, &tx, &client, namew, &query, hidden, binds);
+            let available_hosts = &listing.available_hosts;
+            let hidden_hosts = &listing.hidden_hosts;
+            let _ = std::fs::write(
+                &chips_file,
+                format!(
+                    "{}\n",
+                    chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
+                ),
+            );
+            let text = listing.feed(&ui, namew, hostw);
+            let mut args = fzf_args_with_hosts(
+                &own,
+                &tx,
+                &client,
+                namew,
+                hostw,
+                &query,
+                hidden,
+                available_hosts,
+                hidden_hosts,
+                binds,
+            );
             let mut load_actions = Vec::new();
             if start_in_search && query.is_empty() {
                 load_actions.push(format!(
@@ -474,7 +597,7 @@ impl Verb for Pick {
             if !load_actions.is_empty() {
                 args.push(format!("--bind=load:{}", load_actions.join("+")));
             }
-            let Some(output) = select(&args, namew, &arm_file, &chips_file, &text)? else {
+            let Some(output) = select(&args, namew, hostw, &arm_file, &chips_file, &text)? else {
                 if !ui.inside() {
                     print!("\x1b[2J\x1b[H");
                     let _ = std::io::stdout().flush();
@@ -726,6 +849,7 @@ fn run_artifacts_overlay(
 fn select(
     args: &[String],
     namew: i64,
+    hostw: i64,
     arm_file: &Path,
     chips_file: &Path,
     feed: &str,
@@ -733,6 +857,7 @@ fn select(
     let mut child = Command::new(&args[0])
         .args(&args[1..])
         .env("NAMEW", namew.to_string())
+        .env("HOSTW", hostw.to_string())
         .env("TX_ARM_FILE", arm_file)
         .env("TX_CHIPS_FILE", chips_file)
         .stdin(Stdio::piped())
@@ -827,19 +952,21 @@ impl Verb for Roles {
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
+        let available_hosts = configured_hosts(core);
+        let hidden_hosts = read_hidden_hosts(&hidden_hosts_path(core)).map_err(hidden_failed)?;
         let text = if argv.iter().any(|arg| arg == "--chips") {
-            chips_line(&hidden)
+            chips_line_with_hosts(&hidden, &available_hosts, &hidden_hosts)
         } else {
-            panel_rows(&hidden)
+            panel_rows_with_hosts(&hidden, &available_hosts, &hidden_hosts)
         };
         writeln!(io.stdout, "{text}").map_err(|e| VerbError::Failed(format!("write: {e}")))?;
         Ok(0)
     }
 }
 
-/// `_toggle-hide <role>|--all|--click <column> <line>`: flip a role in the hidden set. `--click`
-/// takes the word of the clicked header line under the column; a word that is not a role (a
-/// click on the header's other words) is ignored.
+/// `_toggle-hide <role>|--all|--click <column> <line>`: flip a role or host in the hidden set.
+/// `--click` takes the word of the clicked header line under the column; a word that is neither a
+/// role nor an active host is ignored.
 pub struct ToggleHide;
 
 impl Verb for ToggleHide {
@@ -848,15 +975,18 @@ impl Verb for ToggleHide {
     }
 
     fn usage(&self) -> &'static str {
-        "_toggle-hide <role>|--all|--click <column> <line>   flip a role the picker hides; --all: all on, or all off when none is hidden (internal)"
+        "_toggle-hide <role>|--all|--click <column> <line>   flip a role or host the picker hides; --all: all on, or all off when none is hidden (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         let path = hidden_path(core);
+        let hosts_path = hidden_hosts_path(core);
+        let available_hosts = configured_hosts(core);
         let word = match argv {
             [all] if all == "--all" => {
-                picker_filter::toggle_all(&path).map_err(hidden_failed)?;
-                refresh_chips_cache(&path);
+                picker_filter::toggle_all_with_hosts(&path, &hosts_path, &available_hosts)
+                    .map_err(hidden_failed)?;
+                refresh_chips_cache(&path, &hosts_path, &available_hosts);
                 return Ok(0);
             }
             [click, column, line] if click == "--click" => {
@@ -868,24 +998,44 @@ impl Verb for ToggleHide {
                 return Ok(2);
             }
         };
-        if let Some(role) = picker_filter::role_named(word) {
+        if let Some(role_token) = word.strip_prefix("role:") {
+            if let Some(role) = picker_filter::role_named(role_token) {
+                picker_filter::toggle(&path, role).map_err(hidden_failed)?;
+                refresh_chips_cache(&path, &hosts_path, &available_hosts);
+            }
+        } else if let Some(host_token) = word.strip_prefix("host:") {
+            if available_hosts.iter().any(|host| host == host_token) {
+                picker_filter::toggle_host(&hosts_path, host_token).map_err(hidden_failed)?;
+                refresh_chips_cache(&path, &hosts_path, &available_hosts);
+            }
+        } else if let Some(role) = picker_filter::role_named(word) {
             picker_filter::toggle(&path, role).map_err(hidden_failed)?;
-            refresh_chips_cache(&path);
+            refresh_chips_cache(&path, &hosts_path, &available_hosts);
+        } else if available_hosts.iter().any(|host| host == word) {
+            picker_filter::toggle_host(&hosts_path, word).map_err(hidden_failed)?;
+            refresh_chips_cache(&path, &hosts_path, &available_hosts);
         }
         Ok(0)
     }
 }
 
-fn refresh_chips_cache(hidden_file: &Path) {
+fn refresh_chips_cache(hidden_file: &Path, hidden_hosts_file: &Path, available_hosts: &[String]) {
     if let Ok(chips_file) = std::env::var("TX_CHIPS_FILE")
         && let Ok(hidden) = read_hidden(hidden_file)
     {
-        let _ = std::fs::write(chips_file, format!("{}\n", chips_line(&hidden)));
+        let hidden_hosts = read_hidden_hosts(hidden_hosts_file).unwrap_or_default();
+        let _ = std::fs::write(
+            chips_file,
+            format!(
+                "{}\n",
+                chips_line_with_hosts(&hidden, available_hosts, &hidden_hosts)
+            ),
+        );
     }
 }
 
-/// `_roles-panel`: the TAB roles panel, an fzf over the four roles in the picker's own
-/// terminal; space toggles the cursor's role, `a` toggles all, Enter/TAB/q/Esc close.
+/// `_roles-panel`: the TAB filter panel, an fzf over roles (and hosts when remotes are active) in
+/// the picker's own terminal; space toggles the cursor's item, `a` toggles all, Enter/TAB/q/Esc close.
 pub struct RolesPanel;
 
 impl Verb for RolesPanel {
@@ -903,7 +1053,15 @@ impl Verb for RolesPanel {
         let toggle = format!("execute-silent({own} _toggle-hide {{1}})+{reload}");
         let toggle_all = format!("execute-silent({own} _toggle-hide --all)+{reload}");
         let color = active().fzf_color_arg(true);
-        let feed = panel_rows(&read_hidden(&hidden_path(core)).map_err(hidden_failed)?);
+        let available_hosts = configured_hosts(core);
+        let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
+        let hidden_hosts = read_hidden_hosts(&hidden_hosts_path(core)).map_err(hidden_failed)?;
+        let feed = panel_rows_with_hosts(&hidden, &available_hosts, &hidden_hosts);
+        let prompt = if available_hosts.is_empty() {
+            "--prompt=  roles "
+        } else {
+            "--prompt=  filter "
+        };
         let mut child = Command::new("fzf")
             .args([
                 "--ansi",
@@ -917,7 +1075,7 @@ impl Verb for RolesPanel {
                 "--with-nth=2..",
                 "--height=100%",
                 "--with-shell=sh -c",
-                "--prompt=  roles ",
+                prompt,
                 &format!("--header={}", panel_legend()),
                 &color,
                 &format!("--bind=space:{toggle}"),
@@ -942,6 +1100,7 @@ impl Verb for RolesPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picker_filter::chips_line;
 
     const HEADER: &str = "NAME           LOCATION                  STARTED IDLE   ROLE  TAGS";
 
@@ -1185,5 +1344,30 @@ mod tests {
         // A session named `popup`, as `--filter` prints it, is an attach.
         let named = "popup\t\tL\t$1\tpopup\n";
         assert_eq!(split_choice(named), (Choice::Attach, named));
+    }
+
+    #[test]
+    fn fzf_args_with_hosts_adds_host_column_and_host_chips() {
+        let hosts = vec!["local".to_owned(), "vps-wiktor".to_owned()];
+        let hidden_hosts = vec!["local".to_owned()];
+        let actual = fzf_args_with_hosts(
+            "/x/tx-picker",
+            "/x/tx",
+            "/dev/ttys1",
+            16,
+            10,
+            "",
+            &[],
+            &hosts,
+            &hidden_hosts,
+            ALL,
+        );
+        let header = actual
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--header="))
+            .unwrap();
+        assert!(header.contains("○ local"), "{header}");
+        assert!(header.contains("● vps-wiktor"), "{header}");
+        assert!(header.contains("NAME               HOST        LOCATION"), "{header}");
     }
 }

@@ -13,9 +13,7 @@ use tx_core::{
 use tx_client::render::{PickerEntry, activity_at, reltime};
 use tx_client::theme::{Role, active};
 use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
-use tx_client::views::{
-    REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
-};
+use tx_client::views::{REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION};
 
 pub const PLUGIN_ID: &str = "labels";
 
@@ -317,8 +315,8 @@ fn nested_label(
     }
 }
 
-/// Pane header for a local tmux proxy session showing a remote agent: live remote agent state
-/// when connected and cached, otherwise the proxy connection status, `<host>:<agent>`, and tag.
+/// Pane header for a local tmux proxy session showing a remote agent: live remote agent state,
+/// bare name, real tags, and plain host label when connected and cached.
 fn remote_proxy_label(
     core: &TxCore,
     ui: &Ui,
@@ -330,9 +328,6 @@ fn remote_proxy_label(
     let state = ui
         .session_option(inner, REMOTE_STATE_OPTION)
         .unwrap_or_else(|| "connecting".to_owned());
-    let tag = ui
-        .session_option(inner, REMOTE_TAG_OPTION)
-        .unwrap_or_else(|| format!("remote:{host}"));
     let target = format!("{host}:{agent}");
     if state == "connected"
         && let Some(cached) = tx_client::remote::cached_agents(core)
@@ -340,11 +335,17 @@ fn remote_proxy_label(
             .find(|entry| entry.target == target)
     {
         let mut label = format!(
-            "{}#[#{{?pane_active,bold,nobold}}]{target}#[default]{}",
+            "{}#[#{{?pane_active,bold,nobold}}]{agent}#[default]{}",
             state_mark(&cached.agent, theme),
             state_age(&cached.agent, events::now())
         );
-        label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(&tag)));
+        for tag in &cached.agent.tags {
+            label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(tag)));
+        }
+        label.push_str(&format!(
+            "  #[{}]{host}#[default]",
+            theme.tmux_fg_style(Role::Muted)
+        ));
         return Some(label);
     }
     let glyphs = theme.glyphs;
@@ -355,7 +356,7 @@ fn remote_proxy_label(
         _ => (glyphs.needs_you, Role::Signal, "  disconnected"),
     };
     let mut label = format!(
-        "#[{}]{glyph}#[default] #[#{{?pane_active,bold,nobold}}]{target}#[default]",
+        "#[{}]{glyph}#[default] #[#{{?pane_active,bold,nobold}}]{agent}#[default]",
         theme.tmux_fg_style(role)
     );
     if !status_suffix.is_empty() {
@@ -364,7 +365,10 @@ fn remote_proxy_label(
             theme.tmux_fg_style(role)
         ));
     }
-    label.push_str(&format!("  #[fg={}]{tag}#[default]", theme.tag_tmux(&tag)));
+    label.push_str(&format!(
+        "  #[{}]{host}#[default]",
+        theme.tmux_fg_style(Role::Muted)
+    ));
     Some(label)
 }
 

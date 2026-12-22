@@ -140,7 +140,7 @@ pub fn context(
             Some(index) => index,
             None => {
                 projects.push(Project {
-                    name: entry.remote_tag.clone(),
+                    name: entry.host.clone(),
                     path: remote_project_path,
                 });
                 projects.len() - 1
@@ -155,7 +155,7 @@ pub fn context(
         rows.push(AgentRow {
             id: display.id.to_string(),
             name: entry.target.clone(),
-            tag: entry.remote_tag.clone(),
+            tag: entry.agent.tags.first().cloned().unwrap_or_default(),
             state: entry.agent.state,
             waiting: entry.agent.needs_operator(),
             waiting_on: entry.agent.waiting_on,

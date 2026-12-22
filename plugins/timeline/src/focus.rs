@@ -66,7 +66,7 @@ pub struct FocusEntry {
 impl FocusEntry {
     pub fn from_lane(lane: &Lane) -> Self {
         Self {
-            name: lane.name.clone(),
+            name: lane.target(),
             sid: lane.sid.clone(),
             live: lane.live,
             state: lane.state.clone(),

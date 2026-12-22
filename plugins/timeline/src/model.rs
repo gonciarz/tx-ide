@@ -102,8 +102,13 @@ pub struct Edge {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lane {
     pub sid: String,
+    /// Bare display name (`model-backtest-scout`, `tx-assistant`).
     pub name: String,
+    /// Remote host short name (`Some("vps-wiktor")`), or `None` for local lanes.
+    pub host: Option<String>,
     pub group: String,
+    /// Real tags on the agent record (never includes synthetic `remote:<host>` tags).
+    pub tags: Vec<String>,
     pub meta: String,
     pub metadata: Metadata,
     pub blurb: String,
@@ -134,6 +139,19 @@ impl Lane {
         let base_name = tx_client::remote::split_target(&self.name)
             .map_or(self.name.as_str(), |(_, agent)| agent);
         SUFFIX_RX.replace(base_name, "") == ASSISTANT_NAME
+    }
+
+    /// Routing target for tmux / remote commands: `<host>:<name>` when remote, else `<name>`.
+    pub fn target(&self) -> String {
+        match &self.host {
+            Some(host) => format!("{host}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Plain host label for display and filtering (`"local"` or the remote host name).
+    pub fn host_label(&self) -> &str {
+        self.host.as_deref().unwrap_or("local")
     }
 }
 
@@ -285,21 +303,24 @@ impl Payload {
                 if !metadata.is_empty() {
                     object.insert("metadata".into(), Value::Object(metadata));
                 }
+                if !lane.tags.is_empty() {
+                    object.insert("tags".into(), json!(lane.tags));
+                }
             }
         }
         value
     }
 
-    /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under a
-    /// distinct `⇄ <remote_tag>` group with `<host>:<name>` lane labels. Timestamps are shifted
-    /// from the remote payload's `epoch_ms` into `self.epoch`.
+    /// Merges one remote host's pre-parsed `_timeline-json` payload into this payload under each
+    /// lane's own remote group (`g`), storing `host = Some(host_name)` separately from `name` and
+    /// `tags`. Timestamps are shifted from the remote payload's `epoch_ms` into `self.epoch`.
     pub fn merge_remote_json(
         &mut self,
         host_name: &str,
-        remote_tag: &str,
         raw: &Value,
         waiting_targets: &HashSet<String>,
         remote_waiting_on: &HashMap<String, WaitingOn>,
+        remote_tags: &HashMap<String, Vec<String>>,
     ) {
         let Some(remote_epoch_ms) = raw.get("epoch_ms").and_then(Value::as_f64) else {
             return;
@@ -312,13 +333,6 @@ impl Payload {
         }
         let remote_epoch = remote_epoch_ms / 1000.0;
         let shift = (remote_epoch - self.epoch) / 60.0;
-        let group_key = format!("⇄ {remote_tag}");
-        if !self.groups.iter().any(|group| group.key == group_key) {
-            self.groups.push(Group {
-                key: group_key.clone(),
-                cube: 45,
-            });
-        }
 
         let base_index = self.lanes.len();
         let parse_spans = |value: Option<&Value>| -> Vec<(f64, f64)> {
@@ -345,6 +359,32 @@ impl Payload {
                 .and_then(Value::as_str)
                 .unwrap_or(remote_name);
             let qualified_name = format!("{host_name}:{remote_name}");
+            let remote_group = session
+                .get("g")
+                .and_then(Value::as_str)
+                .filter(|group| !group.is_empty())
+                .unwrap_or(remote_name)
+                .to_owned();
+            if !self.groups.iter().any(|group| group.key == remote_group) {
+                self.groups.push(Group {
+                    cube: tag_cube(&remote_group),
+                    key: remote_group.clone(),
+                });
+            }
+            let tags: Vec<String> = session
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|tag| !tag.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|items| !items.is_empty())
+                .or_else(|| remote_tags.get(&qualified_name).cloned())
+                .unwrap_or_else(|| vec![remote_group.clone()]);
             let a = session.get("a").and_then(Value::as_f64).unwrap_or(0.0) + shift;
             let b = (session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift).max(a);
             let kill = session.get("kill").and_then(Value::as_f64).map(|value| value + shift);
@@ -422,8 +462,10 @@ impl Payload {
 
             self.lanes.push(Lane {
                 sid: format!("{host_name}__{remote_sid}"),
-                name: qualified_name,
-                group: group_key.clone(),
+                name: remote_name.to_owned(),
+                host: Some(host_name.to_owned()),
+                group: remote_group,
+                tags,
                 meta: session
                     .get("meta")
                     .and_then(Value::as_str)
@@ -508,11 +550,19 @@ impl Payload {
     fn resolve_cross_host_edges(&mut self) {
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (index, lane) in self.lanes.iter().enumerate() {
-            let base = SUFFIX_RX.replace(&lane.name, "").into_owned();
-            if base != lane.name {
-                by_name.entry(lane.name.clone()).or_default().push(index);
+            let target = lane.target();
+            let target_base = SUFFIX_RX.replace(&target, "").into_owned();
+            if target_base != target {
+                by_name.entry(target).or_default().push(index);
             }
-            by_name.entry(base).or_default().push(index);
+            by_name.entry(target_base).or_default().push(index);
+            if lane.host.is_some() {
+                let bare_base = SUFFIX_RX.replace(&lane.name, "").into_owned();
+                if bare_base != lane.name {
+                    by_name.entry(lane.name.clone()).or_default().push(index);
+                }
+                by_name.entry(bare_base).or_default().push(index);
+            }
         }
         for edge in &mut self.edges {
             if edge.from.is_some() || edge.kind != EdgeKind::Message {
@@ -1192,10 +1242,20 @@ impl Builder {
             let lane_start = round2(minutes(times[0]).max(0.0));
             let lane_end = round2(minutes(latest_activity)).max(lane_start);
             let waiting = live && primary.needs_operator();
+            let mut lane_tags: Vec<String> = primary.tags.clone();
+            for record in records {
+                for tag in &record.tags {
+                    if !lane_tags.contains(tag) {
+                        lane_tags.push(tag.clone());
+                    }
+                }
+            }
             lanes.push(Lane {
                 sid: primary.id.to_string(),
                 name: seed.name.clone(),
+                host: None,
                 group: session_group(primary, &by_id),
+                tags: lane_tags,
                 meta: format!("{} · {meta_state} · {message_count} msgs", engines.join("/")),
                 metadata,
                 blurb: if blurb.is_empty() {
@@ -1441,7 +1501,9 @@ mod tests {
             lanes: vec![Lane {
                 sid: "loc-1".into(),
                 name: "local-dev".into(),
+                host: None,
                 group: "local".into(),
+                tags: vec!["local".into()],
                 meta: "antigravity · working · 2 msgs".into(),
                 metadata: Metadata::default(),
                 blurb: "hi".into(),
@@ -1475,7 +1537,9 @@ mod tests {
             lanes: vec![Lane {
                 sid: "rem-1".into(),
                 name: "remote-agy".into(),
+                host: None,
                 group: "work".into(),
+                tags: vec!["work".into(), "extra".into()],
                 meta: "antigravity · waiting · 1 shell · 4 msgs".into(),
                 metadata: Metadata {
                     model: Some("gemini-4-neon".into()),
@@ -1517,15 +1581,20 @@ mod tests {
         let extended = remote.to_remote_json();
         local.merge_remote_json(
             "studio",
-            "remote:studio",
             &extended,
             &HashSet::new(),
+            &HashMap::new(),
             &HashMap::new(),
         );
 
         assert_eq!(local.lanes.len(), 2);
         let merged = &local.lanes[1];
-        assert_eq!(merged.name, "studio:remote-agy");
+        assert_eq!(merged.name, "remote-agy");
+        assert_eq!(merged.host.as_deref(), Some("studio"));
+        assert_eq!(merged.target(), "studio:remote-agy");
+        assert_eq!(merged.group, "work");
+        assert_eq!(merged.tags, vec!["work", "extra"]);
+        assert!(local.groups.iter().any(|group| group.key == "work"));
         assert_eq!(merged.work, vec![(2.0, 4.0), (10.0, 12.0)]);
         assert_eq!(
             merged.activities,
@@ -1644,18 +1713,27 @@ mod tests {
             }],
             "edges": []
         });
+        let mut cached_tags = HashMap::new();
+        cached_tags.insert(
+            "vps-test:senscience-service-manager".to_owned(),
+            vec!["sen".to_owned(), "service".to_owned()],
+        );
         built.merge_remote_json(
             "vps-test",
-            "remote:vps-test",
             &corrupt_remote,
             &HashSet::new(),
             &HashMap::new(),
+            &cached_tags,
         );
         let merged = built
             .lanes
             .iter()
-            .find(|lane| lane.name == "vps-test:senscience-service-manager")
+            .find(|lane| lane.target() == "vps-test:senscience-service-manager")
             .expect("remote lane merged");
+        assert_eq!(merged.name, "senscience-service-manager");
+        assert_eq!(merged.host.as_deref(), Some("vps-test"));
+        assert_eq!(merged.group, "sen");
+        assert_eq!(merged.tags, vec!["sen", "service"]);
         assert!(merged.b >= merged.a, "merged remote b >= a: {:?}", (merged.a, merged.b));
     }
 }

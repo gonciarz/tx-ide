@@ -59,8 +59,8 @@ pub struct CachedRemoteAgent {
 
 impl CachedRemoteAgent {
     /// Converts this cached entry into a display [`Agent`] suitable for local UI surfaces:
-    /// - `name` becomes `<host>:<agent>`
-    /// - `remote_tag` is prepended to `tags` (deduplicated)
+    /// - `name` becomes `<host>:<agent>` (internal routing target)
+    /// - `tags` remain the agent's own remote tags (host is kept separate from tags)
     /// - `id` and `parent_id` are host-scoped so they never collide with local UUIDs while
     ///   preserving remote lineage edges.
     pub fn to_display_agent(&self) -> Agent {
@@ -72,14 +72,6 @@ impl CachedRemoteAgent {
             .as_ref()
             .map(|parent| scoped_agent_id(&self.host, parent));
         agent.name = self.target.clone();
-        let mut tags = Vec::with_capacity(1 + self.agent.tags.len());
-        tags.push(self.remote_tag.clone());
-        for tag in &self.agent.tags {
-            if tag != &self.remote_tag {
-                tags.push(tag.clone());
-            }
-        }
-        agent.tags = tags;
         agent
     }
 
@@ -1411,7 +1403,7 @@ mod tests {
         };
         let display = entry.to_display_agent();
         assert_eq!(display.name, "studio:tx-assistant");
-        assert_eq!(display.tags, vec!["remote:studio", "tx-system"]);
+        assert_eq!(display.tags, vec!["tx-system"]);
         assert_ne!(display.id, entry.agent.id);
         assert_eq!(entry.proxy_session(), "tx-assistant@studio");
     }

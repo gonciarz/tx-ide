@@ -214,18 +214,11 @@ pub fn remote_sections(
     }
     let session_row = |session: &Agent| {
         let proxy = proxy_session_name(&payload.host, &session.name);
-        let mut chips = Vec::with_capacity(1 + session.tags.len());
-        chips.push(payload.remote_tag.clone());
-        for tag in &session.tags {
-            if tag != &payload.remote_tag {
-                chips.push(tag.clone());
-            }
-        }
         (
             Row {
                 name: session.name.clone(),
                 location: locate(&proxy),
-                chips,
+                chips: session.tags.clone(),
             },
             Target {
                 kind: "session",
@@ -497,7 +490,7 @@ impl Nav<'_> {
         };
         let (_, columns) = tx_client::editor::Terminal::size();
         let listing = self.remote_listing(&payload, columns)?;
-        let chosen = picker::pick_overlay(target, &listing.header, &listing.items)
+        let chosen = picker::pick_overlay(&payload.agent.name, &listing.header, &listing.items)
             .map_err(|error| failed(format!("picker: {error}")))?;
         let Some((show, index)) = chosen else {
             return Ok(CANCELLED_EXIT);
@@ -769,7 +762,7 @@ impl Nav<'_> {
             location_text(&self.ui.attached_to(name))
         });
         Ok(layout_listing(
-            format!(" {}:{} ", payload.host, payload.agent.name),
+            format!(" {} ", payload.agent.name),
             computed,
             columns,
         ))
@@ -804,7 +797,7 @@ impl Nav<'_> {
         artifact_id: &str,
     ) -> Result<i32, VerbError> {
         if let Some((host, agent)) = tx_client::remote::split_target(session) {
-            return self.go_remote_artifact(session, host, agent, client, pane, show, artifact_id);
+            return self.go_remote_artifact(host, agent, client, pane, show, artifact_id);
         }
         let Some(record) = self.record(session, client) else {
             return Ok(1);
@@ -841,10 +834,8 @@ impl Nav<'_> {
         self.show(session, client, pane, show, &shown)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn go_remote_artifact(
         &self,
-        target: &str,
         host: &str,
         agent: &str,
         client: &str,
@@ -885,28 +876,28 @@ impl Nav<'_> {
                             }
                         },
                     };
-                let remote_tag = self.remote_tag(host);
+                let tags = self.remote_agent_tags(host, agent);
                 views::open_remote(
                     self.core,
                     &self.ui,
                     host,
                     agent,
                     &fetched,
-                    &remote_tag,
+                    &tags,
                     self.editor,
                 )?
                 .into()
             }
         };
-        self.show_with_owner(Some(target), client, pane, show, &shown)
+        self.show_with_owner(Some(agent), client, pane, show, &shown)
     }
 
-    fn remote_tag(&self, host: &str) -> String {
-        self.core
-            .config()
-            .remotes
-            .get(host)
-            .map_or_else(|| format!("remote:{host}"), |entry| entry.effective_tag(host))
+    fn remote_agent_tags(&self, host: &str, agent: &str) -> Vec<String> {
+        tx_client::remote::cached_agents(self.core)
+            .into_iter()
+            .find(|entry| entry.host == host && entry.agent.name == agent)
+            .map(|entry| entry.agent.tags)
+            .unwrap_or_default()
     }
 
     /// Open-by-convention, as `artifact open` does: runs `tx <kind> open <id> [--tag …]`
@@ -966,7 +957,7 @@ impl Nav<'_> {
         show: Show,
         target_id: &str,
     ) -> Result<i32, VerbError> {
-        if let Some((host, _)) = tx_client::remote::split_target(session) {
+        if let Some((host, owner_agent)) = tx_client::remote::split_target(session) {
             let qualified = format!("{host}:{target_id}");
             if show == Show::Focus
                 && let Err(reason) = self.ui.check_focus(client, &qualified)
@@ -983,9 +974,9 @@ impl Nav<'_> {
             };
             let shown = Shown {
                 name: proxy,
-                tags: vec![self.remote_tag(host)],
+                tags: self.remote_agent_tags(host, target_id),
             };
-            return self.show_with_owner(Some(session), client, pane, show, &shown);
+            return self.show_with_owner(Some(owner_agent), client, pane, show, &shown);
         }
         let Some(target) = self.running(client, target_id) else {
             return Ok(1);
@@ -1476,20 +1467,20 @@ mod tests {
             ],
         };
         let bound_diff = remote_artifact_bound("vps-wiktor", "art-diff");
-        let views = [view("vps-wiktor--Review-diff", None, Some(&bound_diff))];
+        let views = [view("Review-diff", None, Some(&bound_diff))];
         let out = remote_sections(&payload, &views, |name| format!("at-{name}"));
         let titles: Vec<&str> = out.sections.iter().map(|(title, _)| *title).collect();
         assert_eq!(titles, ["ARTIFACTS", "PARENT", "CHILDREN"]);
         let artifacts = &out.sections[0].1;
         assert_eq!(artifacts[0].name, "Review");
-        assert_eq!(artifacts[0].location, "at-vps-wiktor--Review-diff");
+        assert_eq!(artifacts[0].location, "at-Review-diff");
         assert_eq!(artifacts[0].chips, ["diff", "worker", "user"]);
         assert_eq!(artifacts[1].name, "Plan");
         assert_eq!(artifacts[1].location, "—");
         assert_eq!(artifacts[1].chips, ["worker"]);
         assert_eq!(out.sections[1].1[0].name, "boss");
         assert_eq!(out.sections[1].1[0].location, "at-boss@vps-wiktor");
-        assert_eq!(out.sections[1].1[0].chips, ["remote:vps-wiktor", "core"]);
+        assert_eq!(out.sections[1].1[0].chips, ["core"]);
         assert_eq!(out.sections[2].1[0].name, "helper");
         assert_eq!(out.sections[2].1[0].location, "at-helper@vps-wiktor");
         let kinds: Vec<(&str, &str)> = out

@@ -13,6 +13,8 @@ use tx_core::TxCore;
 
 /// The four roles `role_of` gives a row, in panel and chip order.
 pub const ROLES: [&str; 4] = ["llm", "nvim", "shell", "other"];
+/// Host label used for local agents and views in the picker.
+pub const LOCAL_HOST: &str = "local";
 
 const ON: &str = "●";
 const OFF: &str = "○";
@@ -23,6 +25,75 @@ pub fn hidden_path(core: &TxCore) -> PathBuf {
         .state
         .join("picker")
         .join("hidden")
+}
+
+pub fn hidden_hosts_path(core: &TxCore) -> PathBuf {
+    core.config()
+        .directories
+        .state
+        .join("picker")
+        .join("hidden-hosts")
+}
+
+pub fn read_hidden_hosts(path: &Path) -> io::Result<Vec<String>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(parse_hidden_hosts(&text))
+}
+
+pub fn parse_hidden_hosts(text: &str) -> Vec<String> {
+    let mut hidden: Vec<String> = text
+        .split(['\n', ','])
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect();
+    hidden.sort();
+    hidden.dedup();
+    hidden
+}
+
+pub fn write_hidden_hosts(path: &Path, hidden: &[String]) -> io::Result<()> {
+    if let Some(directory) = path.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    let text: String = hidden.iter().map(|host| format!("{host}\n")).collect();
+    fs::write(path, text)
+}
+
+pub fn toggle_host(path: &Path, host: &str) -> io::Result<()> {
+    let mut hidden = read_hidden_hosts(path)?;
+    match hidden.iter().position(|candidate| candidate == host) {
+        Some(index) => {
+            hidden.remove(index);
+        }
+        None => hidden.push(host.to_owned()),
+    }
+    write_hidden_hosts(path, &hidden)
+}
+
+/// All on when anything (role or host) is hidden, else all off.
+pub fn toggle_all_with_hosts(
+    roles_path: &Path,
+    hosts_path: &Path,
+    available_hosts: &[String],
+) -> io::Result<()> {
+    if available_hosts.is_empty() {
+        return toggle_all(roles_path);
+    }
+    let hidden_roles = read_hidden(roles_path)?;
+    let hidden_hosts = read_hidden_hosts(hosts_path)?;
+    if hidden_roles.is_empty() && hidden_hosts.is_empty() {
+        write_hidden(roles_path, &ROLES)?;
+        write_hidden_hosts(hosts_path, available_hosts)?;
+    } else {
+        write_hidden(roles_path, &[])?;
+        write_hidden_hosts(hosts_path, &[])?;
+    }
+    Ok(())
 }
 
 pub fn read_hidden(path: &Path) -> io::Result<Vec<&'static str>> {
@@ -110,23 +181,86 @@ fn chip(role: &str, hidden: &[&str]) -> String {
     }
 }
 
+fn host_chip(host: &str, hidden_hosts: &[String]) -> String {
+    let theme = active();
+    if hidden_hosts.iter().any(|hidden| hidden == host) {
+        let muted = theme.ansi_fg(Role::Muted);
+        format!("{muted}{OFF} {host}{RESET_FG}")
+    } else if host == LOCAL_HOST {
+        let fg = theme.ansi_fg(Role::Text);
+        format!("{fg}{ON} {host}{RESET_FG}")
+    } else {
+        format!("{}{ON} {host}{RESET_FG}", theme.tag_ansi(host))
+    }
+}
+
 /// The picker's header line: one chip per role, then the key hint.
+#[cfg(test)]
 pub fn chips_line(hidden: &[&str]) -> String {
+    chips_line_with_hosts(hidden, &[], &[])
+}
+
+/// The picker's header line: role chips, optional host chips (when remotes exist), then key hint.
+pub fn chips_line_with_hosts(
+    hidden: &[&str],
+    available_hosts: &[String],
+    hidden_hosts: &[String],
+) -> String {
     let muted = active().ansi_fg(Role::Muted);
-    let chips: Vec<String> = ROLES.iter().map(|role| chip(role, hidden)).collect();
+    let role_chips: Vec<String> = ROLES.iter().map(|role| chip(role, hidden)).collect();
+    if available_hosts.is_empty() {
+        return format!(
+            "{muted}roles{RESET_FG}  {}   {muted}TAB filter{RESET_FG}",
+            role_chips.join("  ")
+        );
+    }
+    let host_chips: Vec<String> = available_hosts
+        .iter()
+        .map(|host| host_chip(host, hidden_hosts))
+        .collect();
     format!(
-        "{muted}roles{RESET_FG}  {}   {muted}TAB filter{RESET_FG}",
-        chips.join("  ")
+        "{muted}roles{RESET_FG}  {}   {muted}hosts{RESET_FG}  {}   {muted}TAB filter{RESET_FG}",
+        role_chips.join("  "),
+        host_chips.join("  ")
     )
 }
 
 /// The TAB panel's fzf feed: `role \t chip`, one row per role.
+#[cfg(test)]
 pub fn panel_rows(hidden: &[&str]) -> String {
-    ROLES
+    panel_rows_with_hosts(hidden, &[], &[])
+}
+
+/// The TAB panel's fzf feed: role rows plus optional host rows when remotes exist.
+pub fn panel_rows_with_hosts(
+    hidden: &[&str],
+    available_hosts: &[String],
+    hidden_hosts: &[String],
+) -> String {
+    if available_hosts.is_empty() {
+        return ROLES
+            .iter()
+            .map(|role| format!("{role}\t{}", chip(role, hidden)))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let muted = active().ansi_fg(Role::Muted);
+    let mut rows: Vec<String> = ROLES
         .iter()
-        .map(|role| format!("{role}\t{}", chip(role, hidden)))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|role| {
+            format!(
+                "role:{role}\t{muted}role{RESET_FG}  {}",
+                chip(role, hidden)
+            )
+        })
+        .collect();
+    for host in available_hosts {
+        rows.push(format!(
+            "host:{host}\t{muted}host{RESET_FG}  {}",
+            host_chip(host, hidden_hosts)
+        ));
+    }
+    rows.join("\n")
 }
 
 /// The TAB panel's header: a bold key legend.

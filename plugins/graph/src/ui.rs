@@ -382,12 +382,7 @@ fn column_labels(app: &App, width: u16) -> Paragraph<'static> {
     Paragraph::new(Line::styled(cut(&text, usize::from(width)), dim()))
 }
 
-fn legend_line(app: &App) -> Paragraph<'static> {
-    let has_remote = app
-        .graph
-        .nodes
-        .iter()
-        .any(|node| tx_client::remote::split_target(&node.name).is_some());
+fn legend_line(_app: &App) -> Paragraph<'static> {
     let swatch = |glyph: &'static str, target: Role, label: &'static str| {
         [
             Span::styled(glyph, bold(target)),
@@ -399,9 +394,6 @@ fn legend_line(app: &App) -> Paragraph<'static> {
     spans.extend(swatch("╭╮", Role::Working, " working   "));
     spans.extend(swatch("╭╮", Role::Signal, " needs you   "));
     spans.extend(swatch("╭╮", Role::Rule, " idle   "));
-    if has_remote {
-        spans.extend(swatch("╔╗", Role::Info, " remote   "));
-    }
     spans.extend(swatch("⠉⠒⠤", Role::Info, " messages   "));
     spans.extend(swatch("⠁⠂⠄", Role::Rule, " lineage only"));
     Paragraph::new(Line::from(spans))
@@ -411,7 +403,10 @@ fn legend_line(app: &App) -> Paragraph<'static> {
 fn detail_line(app: &App) -> Paragraph<'static> {
     let graph = &app.graph;
     let node = &graph.nodes[app.selected];
-    let mut spans = vec![Span::styled(format!("  {}  ", node.name), bold(Role::Text))];
+    let mut spans = vec![Span::styled(
+        format!("  {}  ", node.display_name()),
+        bold(Role::Text),
+    )];
     let mut pair = |label: &str, value: String| {
         if spans.len() > 1 {
             spans.push(Span::styled(" · ", dim()));
@@ -530,8 +525,9 @@ fn draw_sidebar(app: &App, frame: &mut Frame, area: Rect) {
             fact("group", node.group.clone()),
             fact("last active", active),
         ];
-        if let Some((host, _)) = tx_client::remote::split_target(&node.name) {
-            info.insert(0, fact("host", format!("{host} (remote)")));
+        let has_remote = graph.nodes.iter().any(|candidate| candidate.host.is_some());
+        if has_remote {
+            info.insert(0, fact("host", node.host_label().to_owned()));
         }
         info
     };
@@ -652,7 +648,6 @@ fn draw_canvas(app: &App, frame: &mut Frame, view: Rect) {
     let area = Rect::new(0, 0, view.width, height);
     let mut buffer = Buffer::empty(area);
     draw_edges(app, area, &mut buffer);
-    draw_sections(app, area, &mut buffer);
     for (index, node) in app.graph.nodes.iter().enumerate() {
         let rect = app.placement.boxes[index];
         let selected = index == app.selected;
@@ -1060,50 +1055,10 @@ fn title_style(node: &Node, selected: bool) -> Style {
     }
 }
 
-fn draw_sections(app: &App, area: Rect, buffer: &mut Buffer) {
-    let left = layout::MARGIN;
-    let max_width = area.width.saturating_sub(2 * layout::MARGIN);
-    if max_width < 4 {
-        return;
-    }
-    for section in &app.placement.sections {
-        if section.row >= area.height {
-            continue;
-        }
-        let prefix = if section.remote {
-            format!("── ⇄ {} ", section.label)
-        } else {
-            format!("── {} ", section.label)
-        };
-        let used = prefix.chars().count();
-        let fill = usize::from(max_width).saturating_sub(used);
-        let rule_tail = "─".repeat(fill);
-        let (label_style, rule_style) = if section.remote {
-            (bold(Role::Info), role(Role::Info))
-        } else {
-            (bold(Role::Muted), role(Role::Rule))
-        };
-        let line = Line::from(vec![
-            Span::styled("── ", rule_style),
-            Span::styled(
-                if section.remote {
-                    format!("⇄ {} ", section.label)
-                } else {
-                    format!("{} ", section.label)
-                },
-                label_style,
-            ),
-            Span::styled(rule_tail, rule_style),
-        ]);
-        Paragraph::new(line).render(Rect::new(left, section.row, max_width, 1), buffer);
-    }
-}
-
 fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut Buffer) {
     let node = &app.graph.nodes[index];
     let state = node.state;
     let theme = active();
-    let remote = tx_client::remote::split_target(&node.name);
     let border_style = if selected {
         bold(Role::Accent)
     } else {
@@ -1112,13 +1067,7 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
             NodeState::Waiting => bold(Role::Info),
             NodeState::NeedsYou => bold(Role::Signal),
             NodeState::Operator => bold(Role::Text),
-            NodeState::Starting | NodeState::Idle | NodeState::Ended => {
-                if remote.is_some() {
-                    role(Role::Info)
-                } else {
-                    role(Role::Rule)
-                }
-            }
+            NodeState::Starting | NodeState::Idle | NodeState::Ended => role(Role::Rule),
         }
     };
     let name_style = title_style(node, selected);
@@ -1128,19 +1077,13 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
         bold(state_role(state))
     };
     let room = usize::from(rect.width.saturating_sub(8));
-    let display_name = remote.map_or(node.name.as_str(), |(_, agent_name)| agent_name);
     let title = Line::from(vec![
         Span::raw(" "),
         Span::styled(glyph(state), glyph_style),
-        Span::styled(format!(" {} ", cut(display_name, room)), name_style),
+        Span::styled(format!(" {} ", cut(node.display_name(), room)), name_style),
     ]);
-    let border_type = if remote.is_some() {
-        BorderType::Double
-    } else {
-        BorderType::Rounded
-    };
     let block = Block::bordered()
-        .border_type(border_type)
+        .border_type(BorderType::Rounded)
         .border_style(border_style)
         .title(title);
     let inner = block.inner(rect).inner(Margin::new(1, 0));
@@ -1171,18 +1114,9 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
     ]);
     Paragraph::new(status).render(status_area, buffer);
     let Some(context) = node.context else {
-        if let Some((host, _)) = remote {
-            let tag = node
-                .tags
-                .first()
-                .map(String::as_str)
-                .unwrap_or(host);
+        if let Some(host) = &node.host {
             let room = usize::from(context_area.width);
-            Paragraph::new(Line::styled(
-                cut(&format!("⇄ {tag}"), room),
-                role(Role::Info),
-            ))
-            .render(context_area, buffer);
+            Paragraph::new(Line::styled(cut(host, room), dim())).render(context_area, buffer);
         }
         return;
     };
@@ -1212,26 +1146,17 @@ fn draw_node(app: &App, index: usize, rect: Rect, selected: bool, buffer: &mut B
 
 /// One borderless line: `glyph name`.
 fn draw_compact_node(node: &Node, rect: Rect, selected: bool, buffer: &mut Buffer) {
-    let remote = tx_client::remote::split_target(&node.name);
-    let name_style = if !selected && remote.is_some() {
-        role(Role::Info)
-    } else {
-        title_style(node, selected)
-    };
+    let name_style = title_style(node, selected);
     let glyph_style = if selected {
         name_style
     } else {
         bold(state_role(node.state))
     };
     let room = usize::from(rect.width.saturating_sub(3));
-    let label = match remote {
-        Some((_, agent_name)) => format!("⇄ {agent_name}"),
-        None => node.name.clone(),
-    };
     Clear.render(rect, buffer);
     Paragraph::new(Line::from(vec![
         Span::styled(glyph(node.state), glyph_style),
-        Span::styled(format!(" {:<room$}", cut(&label, room)), name_style),
+        Span::styled(format!(" {:<room$}", cut(node.display_name(), room)), name_style),
     ]))
     .render(rect, buffer);
 }

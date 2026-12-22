@@ -1129,14 +1129,9 @@ fn cached_remote_agents(core: &TxCore, filter_tag: Option<&str>) -> Vec<CachedRe
             if agent.state == LlmEngineState::Ended {
                 continue;
             }
-            let mut tags = Vec::with_capacity(1 + agent.tags.len());
-            tags.push(effective_tag.clone());
-            for tag in agent.tags {
-                if tag != effective_tag {
-                    tags.push(tag);
-                }
-            }
+            let tags = agent.tags;
             if let Some(required) = filter_tag
+                && required != effective_tag
                 && !tags.iter().any(|candidate| candidate == required)
             {
                 continue;

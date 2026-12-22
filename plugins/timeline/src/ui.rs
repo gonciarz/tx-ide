@@ -20,8 +20,30 @@ use super::turns::{ActivityKind, ActivitySpan};
 const AXIS_ROWS: u16 = 3;
 const FOOTER_ROWS: u16 = 2;
 const MAX_LABEL_WIDTH: u16 = 30;
+const MIN_HOST_COLUMN_WIDTH: u16 = 5;
+const MAX_HOST_COLUMN_WIDTH: u16 = 14;
 /// The cursor lane's fill where the theme has no quiet selection colour.
 const CURSOR_FALLBACK: Color = Color::Indexed(236);
+
+/// Width reserved for the optional plain `HOST` column (including a leading gap space), or `0`
+/// when `host_column` is off or no remote lanes exist.
+fn host_column_width(app: &App) -> u16 {
+    if !app.settings.host_column {
+        return 0;
+    }
+    let has_remote = app.payload.lanes.iter().any(|lane| lane.host.is_some());
+    if !has_remote {
+        return 0;
+    }
+    let longest = app
+        .payload
+        .lanes
+        .iter()
+        .map(|lane| lane.host_label().chars().count() as u16)
+        .max()
+        .unwrap_or(MIN_HOST_COLUMN_WIDTH);
+    longest.clamp(MIN_HOST_COLUMN_WIDTH, MAX_HOST_COLUMN_WIDTH) + 1
+}
 
 fn put(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -68,7 +90,8 @@ pub fn render(app: &mut App, frame: &mut Frame) {
         area.width,
         body_height.saturating_sub(axis.height),
     );
-    let label_width = MAX_LABEL_WIDTH.min(area.width / 3);
+    let host_width = host_column_width(app);
+    let label_width = (MAX_LABEL_WIDTH + host_width).min(area.width / 3);
     let canvas = Rect::new(
         area.x + label_width,
         lanes.y,
@@ -270,6 +293,67 @@ fn draw_rows(app: &App, buffer: &mut Buffer) {
         .map(|(offset, row)| (lanes_rect.y + offset as u16, *row))
         .collect();
 
+    // Scroll overflow indicator in the empty label margin on the axis rule row so clipped groups
+    // never look like mismatched counts.
+    let hidden_above = app.row_scroll;
+    let hidden_below = rows.len().saturating_sub(app.row_scroll + visible.len());
+    if (hidden_above > 0 || hidden_below > 0) && app.geometry.axis.height >= AXIS_ROWS {
+        let mut cue_parts = Vec::new();
+        if hidden_above > 0 {
+            cue_parts.push(format!("↑{hidden_above}"));
+        }
+        if hidden_below > 0 {
+            cue_parts.push(format!("↓{hidden_below}"));
+        }
+        let cue = cue_parts.join(" ");
+        let cue_width = cue.chars().count() as u16;
+        let label_limit = app.geometry.label_width.saturating_sub(1);
+        if cue_width <= label_limit {
+            let x = app.geometry.lanes.x + label_limit - cue_width;
+            let y = app.geometry.axis.y + AXIS_ROWS - 1;
+            buffer.set_stringn(
+                x,
+                y,
+                &cue,
+                usize::from(cue_width),
+                active().style(Role::Muted),
+            );
+        }
+    }
+
+    // Count total vs currently-visible lanes per group so clipped groups show (shown/total).
+    let mut group_total: Vec<usize> = vec![0; app.payload.groups.len()];
+    let mut group_shown: Vec<usize> = vec![0; app.payload.groups.len()];
+    let mut current_group: Option<usize> = None;
+    for row in &rows {
+        match row {
+            RowItem::Group(group_index) => current_group = Some(*group_index),
+            RowItem::Lane(_) => {
+                if let Some(group_index) = current_group {
+                    group_total[group_index] += 1;
+                }
+            }
+        }
+    }
+    let mut visible_group: Option<usize> = rows
+        .iter()
+        .take(app.row_scroll)
+        .rev()
+        .find_map(|row| match row {
+            RowItem::Group(group_index) => Some(*group_index),
+            RowItem::Lane(_) => None,
+        });
+    for (_, row) in &visible {
+        match row {
+            RowItem::Group(group_index) => visible_group = Some(*group_index),
+            RowItem::Lane(_) => {
+                if let Some(group_index) = visible_group {
+                    group_shown[group_index] += 1;
+                }
+            }
+        }
+    }
+
     // grid: day boundaries
     let grid_style = active().style(Role::Rule);
     for (y, _) in &visible {
@@ -281,13 +365,16 @@ fn draw_rows(app: &App, buffer: &mut Buffer) {
         }
     }
 
+    let host_width = host_column_width(app);
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
     for (y, row) in &visible {
         match row {
-            RowItem::Group(index) => draw_group_header(app, buffer, *y, *index),
+            RowItem::Group(index) => {
+                draw_group_header(app, buffer, *y, *index, group_total[*index], group_shown[*index])
+            }
             RowItem::Lane(index) => {
                 lane_row[*index] = Some(*y);
-                draw_lane(app, buffer, *y, *index);
+                draw_lane(app, buffer, *y, *index, host_width);
             }
         }
     }
@@ -383,20 +470,22 @@ fn apply_selection_fill(app: &App, buffer: &mut Buffer, y: u16) {
     }
 }
 
-fn draw_group_header(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
+fn draw_group_header(
+    app: &App,
+    buffer: &mut Buffer,
+    y: u16,
+    index: usize,
+    total_count: usize,
+    shown_count: usize,
+) {
     let group = &app.payload.groups[index];
     let theme = active();
-    let style = if group.key.starts_with("⇄ ") {
-        theme.bold(Role::Info)
+    let style = theme.bold(Role::Text);
+    let text = if shown_count < total_count {
+        format!("{} ({shown_count}/{total_count})", group.key.to_uppercase())
     } else {
-        theme.bold(Role::Text)
+        format!("{} ({total_count})", group.key.to_uppercase())
     };
-    let count = app
-        .visible_lanes()
-        .into_iter()
-        .filter(|index| app.payload.lanes[*index].group == group.key)
-        .count();
-    let text = format!("{} ({count})", group.key.to_uppercase());
     buffer.set_stringn(
         app.geometry.lanes.x,
         y,
@@ -414,13 +503,13 @@ fn is_activity_bar(symbol: &str) -> bool {
     matches!(symbol, "━" | "┣" | "-" | "|")
 }
 
-fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
+fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize, host_width: u16) {
     let theme = active();
     let glyphs = theme.glyphs;
     let lane = &app.payload.lanes[index];
     let canvas = app.geometry.canvas;
     let selected = app.cursor == Some(index);
-    let muted = !app.lane_matches(lane) || app.lane_dim(lane);
+    let muted = app.lane_dim(lane);
     let dim = if muted {
         Modifier::DIM
     } else {
@@ -500,29 +589,23 @@ fn draw_lane(app: &App, buffer: &mut Buffer, y: u16, index: usize) {
             Modifier::empty()
         })
         .add_modifier(dim);
-    let name_room = label_width.saturating_sub(usize::from(name_offset) + 1);
+    let host_reserve = usize::from(host_width);
+    let name_room = label_width.saturating_sub(usize::from(name_offset) + host_reserve + 1);
     let name = truncate_with_ellipsis(&lane.name, name_room, glyphs.ellipsis);
     if name_room > 0 {
         let name_x = app.geometry.lanes.x + name_offset;
-        if let Some((host, _)) = tx_client::remote::split_target(&lane.name) {
-            let prefix = format!("{host}:");
-            let host_style = theme.bold(Role::Info).add_modifier(dim);
-            if let Some(rest) = name.strip_prefix(&prefix) {
-                let prefix_width = prefix.chars().count();
-                buffer.set_stringn(name_x, y, &prefix, name_room, host_style);
-                buffer.set_stringn(
-                    name_x + prefix_width as u16,
-                    y,
-                    rest,
-                    name_room.saturating_sub(prefix_width),
-                    name_style,
-                );
-            } else {
-                buffer.set_stringn(name_x, y, &name, name_room, host_style);
-            }
+        buffer.set_stringn(name_x, y, &name, name_room, name_style);
+    }
+    if host_width > 1 {
+        let host_text_room = usize::from(host_width - 1);
+        let host_text = truncate_with_ellipsis(lane.host_label(), host_text_room, glyphs.ellipsis);
+        let host_x = app.geometry.lanes.x + app.geometry.label_width - host_width;
+        let host_style = if lane.host.is_some() {
+            theme.style(Role::Info).add_modifier(dim)
         } else {
-            buffer.set_stringn(name_x, y, &name, name_room, name_style);
-        }
+            theme.style(Role::Muted).add_modifier(dim)
+        };
+        buffer.set_stringn(host_x, y, &host_text, host_text_room, host_style);
     }
 
     // Single-row semantic bar by priority: needs you > working > subagent > shell > dotted idle.
@@ -780,7 +863,9 @@ mod tests {
                          activities: Vec<ActivitySpan>| Lane {
             sid: format!("sid-{name}"),
             name: name.into(),
+            host: None,
             group: "work".into(),
+            tags: vec!["work".into()],
             meta: format!("{engine} · working · 2 msgs"),
             metadata: Default::default(),
             blurb: String::new(),

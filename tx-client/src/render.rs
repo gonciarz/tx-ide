@@ -104,9 +104,30 @@ pub fn location_text(locations: &[Location]) -> String {
     format!("{name}{tail}")
 }
 
+/// Minimum width of the optional `HOST` column when remotes are active (`"local"`).
+const HOSTW_FLOOR: i64 = 5;
+/// Maximum width of the optional `HOST` column so long hostnames stay compact.
+const HOSTW_CEILING: i64 = 20;
+
+/// Width of the optional `HOST` column: `0` when no remotes are present, else fits the longest
+/// host name clamped to `[HOSTW_FLOOR, HOSTW_CEILING]`.
+pub fn picker_hostw(longest_remote_host: i64) -> i64 {
+    if longest_remote_host <= 0 {
+        0
+    } else {
+        HOSTW_FLOOR.max(longest_remote_host).min(HOSTW_CEILING)
+    }
+}
+
 /// The picker NAME column width: fit the longest name, capped so the other columns fit `cols`.
 pub fn picker_namew(cols: i64, longest: i64) -> i64 {
-    let ceiling = NAMEW_FLOOR.max(NAMEW_CEILING.min(cols - NAMEW_OVERHEAD));
+    picker_namew_with_host(cols, longest, 0)
+}
+
+/// The picker NAME column width accounting for an optional `HOST` column (`hostw == 0` omits it).
+pub fn picker_namew_with_host(cols: i64, longest: i64, hostw: i64) -> i64 {
+    let host_overhead = if hostw > 0 { hostw + 2 } else { 0 };
+    let ceiling = NAMEW_FLOOR.max(NAMEW_CEILING.min(cols - NAMEW_OVERHEAD - host_overhead));
     NAMEW_FLOOR.max(longest).min(ceiling)
 }
 
@@ -127,6 +148,31 @@ impl<'a> PickerEntry<'a> {
         match self {
             PickerEntry::Agent(session) => &session.name,
             PickerEntry::View(view) => &view.name,
+        }
+    }
+
+    /// The display name shown in the NAME column: bare agent name without `<host>:` prefix.
+    pub fn display_name(self) -> &'a str {
+        let name = self.name();
+        crate::remote::split_target(name).map_or(name, |(_, agent)| agent)
+    }
+
+    /// The host running this entry: `"local"` for local records/views, else the remote host name
+    /// (derived from `<host>:<agent>` on agents or `@tx-view-bound` on remote proxy/artifact views).
+    pub fn host(self) -> &'a str {
+        match self {
+            PickerEntry::Agent(session) => {
+                crate::remote::split_target(&session.name).map_or("local", |(host, _)| host)
+            }
+            PickerEntry::View(view) => view
+                .bound
+                .as_deref()
+                .and_then(|bound| {
+                    crate::remote::parse_remote_artifact_bound(bound)
+                        .map(|(host, _)| host)
+                        .or_else(|| crate::remote::split_target(bound).map(|(host, _)| host))
+                })
+                .unwrap_or("local"),
         }
     }
 
@@ -205,28 +251,23 @@ fn trunc(text: &str, width: i64) -> String {
 }
 
 /// One fzf row: `name \t plain_chips \t L \t target \t visual`; the binds read fields 1 to 4.
-fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
+fn picker_row(row: &Row<'_>, namew: i64, hostw: i64, now: f64) -> String {
     let entry = row.entry;
     let role = role_of(entry);
-    let name_disp = trunc(entry.name(), namew);
+    let name_disp = trunc(entry.display_name(), namew);
     let pad = " ".repeat((namew - name_disp.chars().count() as i64).max(0) as usize);
-    let remote = crate::remote::split_target(entry.name());
-    let styled_name = match remote {
-        Some((host, _)) => {
-            let remote_tag = entry
-                .tags()
-                .first()
-                .map(String::as_str)
-                .unwrap_or(host);
-            let host_color = tag_ansi(remote_tag);
-            let prefix = format!("{host}:");
-            if let Some(rest) = name_disp.strip_prefix(&prefix) {
-                format!("{host_color}{BOLD}{prefix}{RESET}{rest}")
-            } else {
-                format!("{host_color}{BOLD}{name_disp}{RESET}")
-            }
-        }
-        None => name_disp,
+    let host_cell = if hostw > 0 {
+        let host = entry.host();
+        let host_disp = trunc(host, hostw);
+        let host_pad = " ".repeat((hostw - host_disp.chars().count() as i64).max(0) as usize);
+        let host_color = if host == "local" {
+            DIM_FG_ANSI.to_owned()
+        } else {
+            tag_ansi(host)
+        };
+        format!("{host_color}{host_disp}{RESET_FG}{host_pad}  ")
+    } else {
+        String::new()
     };
     let colored_chips: String = entry
         .tags()
@@ -236,32 +277,25 @@ fn picker_row(row: &Row<'_>, namew: i64, now: f64) -> String {
     let started = reltime(Some(entry.created_at()), now);
     let idle = idle_cell(entry, now);
     let role_cell = format!("{}{role:<ROLE_W$}{RESET_FG}", tag_ansi(role));
-    let location_cell = match (row.attached.is_empty(), remote) {
-        (true, Some((host, _))) => {
-            let remote_tag = entry
-                .tags()
-                .first()
-                .map(String::as_str)
-                .unwrap_or(host);
-            let label = trunc(&format!("⇄ {host}"), LOCATION_W as i64);
-            let loc_pad = " ".repeat(LOCATION_W.saturating_sub(label.chars().count()));
-            format!("{}{label}{RESET_FG}{loc_pad}", tag_ansi(remote_tag))
-        }
-        _ => format!("{:<LOCATION_W$}", location_text(row.attached)),
-    };
+    let location_cell = format!("{:<LOCATION_W$}", location_text(row.attached));
     let visual = format!(
-        "{styled_name}{pad}   {location_cell} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
+        "{name_disp}{pad}   {host_cell}{location_cell} {started:<7} {WARN_ANSI}{idle:<6}{RESET_FG} {role_cell}{colored_chips}"
     );
     [entry.name(), &chips(entry.tags()), "L", row.target, &visual].join("\t")
 }
 
 /// The fzf picker feed: one flat list, newest activity first (stable for ties).
 pub fn picker_rows(rows: &[Row<'_>], namew: i64, now: f64) -> String {
+    picker_rows_with_host(rows, namew, 0, now)
+}
+
+/// The fzf picker feed with an optional `HOST` column (`hostw == 0` omits it).
+pub fn picker_rows_with_host(rows: &[Row<'_>], namew: i64, hostw: i64, now: f64) -> String {
     let mut sorted: Vec<&Row<'_>> = rows.iter().collect();
     sorted.sort_by(|a, b| activity_at(b.entry).total_cmp(&activity_at(a.entry)));
     sorted
         .iter()
-        .map(|row| picker_row(row, namew, now))
+        .map(|row| picker_row(row, namew, hostw, now))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -619,5 +653,49 @@ mod tests {
         let session = agent("w", NOW - 90.0);
         assert_eq!(activity_at(PickerEntry::Agent(&session)), NOW - 90.0);
         assert_eq!(idle_cell(PickerEntry::Agent(&session), NOW), "1m");
+    }
+
+    #[test]
+    fn remote_row_uses_bare_name_plain_host_column_and_clean_tags() {
+        let mut remote = agent("model-backtest-scout", NOW - 120.0);
+        remote.name = "vps-wiktor:model-backtest-scout".into();
+        remote.tags = vec!["model-backtest".into(), "taker-factory".into()];
+        let mut local = agent("pane-size-fix", NOW - 60.0);
+        local.tags = vec!["tx-ide".into()];
+        let attached = [location("work", "1")];
+        let rows = [
+            Row {
+                entry: PickerEntry::Agent(&remote),
+                target: "",
+                attached: &[],
+            },
+            Row {
+                entry: PickerEntry::Agent(&local),
+                target: "$2",
+                attached: &attached,
+            },
+        ];
+        let hostw = picker_hostw("vps-wiktor".len() as i64);
+        assert_eq!(hostw, 10);
+        let out = picker_rows_with_host(&rows, 20, hostw, NOW);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let local_fields: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(local_fields[0], "pane-size-fix");
+        assert!(local_fields[4].starts_with("pane-size-fix          "));
+        assert!(local_fields[4].contains("local"));
+        assert!(local_fields[4].contains("work[1]"));
+        assert!(!local_fields[4].contains('⇄'));
+
+        let remote_fields: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(remote_fields[0], "vps-wiktor:model-backtest-scout");
+        assert_eq!(remote_fields[1], " [model-backtest] [taker-factory]");
+        assert!(remote_fields[4].starts_with("model-backtest-scout   "));
+        assert!(remote_fields[4].contains("vps-wiktor"));
+        assert!(remote_fields[4].contains("[model-backtest]"));
+        assert!(remote_fields[4].contains("[taker-factory]"));
+        assert!(!remote_fields[4].contains("remote:vps-wiktor"));
+        assert!(!remote_fields[4].contains('⇄'));
     }
 }

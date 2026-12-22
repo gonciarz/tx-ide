@@ -22,6 +22,7 @@ pub struct Settings {
     pub hide_ended: bool,
     pub engine_icons: bool,
     pub attached_marker: bool,
+    pub host_column: bool,
     pub arrows: bool,
 }
 
@@ -73,6 +74,14 @@ pub fn declarations() -> Vec<Setting> {
             default: json!(true),
         },
         Setting {
+            key: "host_column",
+            section: "lanes",
+            label: "Host column",
+            description: "Show a plain host column beside each lane name when remote hosts are active.",
+            kind: Kind::Toggle,
+            default: json!(false),
+        },
+        Setting {
             key: "arrows",
             section: "details",
             label: "Arrows",
@@ -118,6 +127,7 @@ impl Settings {
             hide_ended: toggle("hide_ended")?,
             engine_icons: toggle("engine_icons")?,
             attached_marker: toggle("attached_marker")?,
+            host_column: toggle("host_column")?,
             arrows: toggle("arrows")?,
         })
     }
@@ -149,6 +159,7 @@ mod tests {
                 hide_ended: false,
                 engine_icons: true,
                 attached_marker: true,
+                host_column: false,
                 arrows: false,
             })
         );

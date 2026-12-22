@@ -8,6 +8,7 @@ settings:
   hide_ended: false              # true: hide the lanes whose agents have all ended (the × lanes)
   engine_icons: true             # show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name
   attached_marker: true          # show the attached marker (◫) beside lanes that have an attached tmux client
+  host_column: false             # show a plain host column (local / remote host) beside lane names when remotes exist
   arrows: true                   # message and spawn arrows between lanes; false: only a selected one shows
   keys:
     open: T                      # prefix+T: the timeline in a popup

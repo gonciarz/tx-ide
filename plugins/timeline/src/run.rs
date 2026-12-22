@@ -78,28 +78,44 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
         .map(|entry| entry.target.clone())
         .collect();
     let remote_waiting_on: std::collections::HashMap<String, tx_core::WaitingOn> = cached
-        .into_iter()
+        .iter()
         .filter_map(|entry| {
             (entry.agent.state == tx_core::LlmEngineState::Waiting)
                 .then_some(entry.agent.waiting_on)
                 .flatten()
-                .map(|waiting_on| (entry.target, waiting_on))
+                .map(|waiting_on| (entry.target.clone(), waiting_on))
         })
         .collect();
-    for (host_name, remote_tag, raw) in tx_client::remote::cached_timelines(core) {
+    let remote_tags: std::collections::HashMap<String, Vec<String>> = cached
+        .into_iter()
+        .filter(|entry| !entry.agent.tags.is_empty())
+        .map(|entry| (entry.target, entry.agent.tags))
+        .collect();
+    for (host_name, _remote_tag, raw) in tx_client::remote::cached_timelines(core) {
         built.merge_remote_json(
             &host_name,
-            &remote_tag,
             &raw,
             &waiting_targets,
             &remote_waiting_on,
+            &remote_tags,
         );
+    }
+    let saved_order = super::model::load_group_order(&core.config().plugin_data_dir(PLUGIN_ID));
+    if !saved_order.is_empty() {
+        let position = |key: &str| {
+            saved_order
+                .iter()
+                .position(|known| known == key)
+                .unwrap_or(saved_order.len())
+        };
+        built.groups.sort_by_key(|group| position(&group.key));
     }
     let attached = Ui::from_core(core).attached_sessions();
     for lane in &mut built.lanes {
+        let target = lane.target();
         lane.attached = lane.live
             && lane.state != "ended"
-            && tx_client::tmux::is_attached(&lane.name, &attached);
+            && tx_client::tmux::is_attached(&target, &attached);
     }
     Ok(built)
 }
@@ -413,16 +429,17 @@ fn jump(
     resident: Option<&str>,
 ) {
     let lane = &app.payload.lanes[index];
+    let target = lane.target();
     let outcome = if !lane.live {
         Err("not running".to_owned())
     } else {
-        show_from(core, tmux, resident, show, &lane.name).map_err(|reason| match show {
+        show_from(core, tmux, resident, show, &target).map_err(|reason| match show {
             Show::Focus => format!("{reason} (a attach, p popup)"),
             _ => reason,
         })
     };
     if let Err(reason) = outcome {
-        app.notice = Some(format!("{}: {reason}", lane.name));
+        app.notice = Some(format!("{target}: {reason}"));
     }
 }
 

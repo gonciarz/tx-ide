@@ -248,10 +248,11 @@ fn row_lines(row: &Row<'_>, context: &Context) -> Vec<Line<'static>> {
             let path_text = project.path.display().to_string();
             if let Some(host_display) = path_text.strip_prefix("remote://") {
                 let host_display = host_display.trim_end_matches('/');
-                vec![Line::from(vec![
-                    Span::styled(format!("⇄ {}", project.name), active().bold(Role::Info)),
-                    Span::styled(format!("  {host_display}"), dim()),
-                ])]
+                let mut spans = vec![Span::styled(project.name.clone(), active().bold(Role::Text))];
+                if host_display != project.name {
+                    spans.push(Span::styled(format!("  {host_display}"), dim()));
+                }
+                vec![Line::from(spans)]
             } else {
                 vec![Line::from(vec![
                     Span::styled(project.name.clone(), active().bold(Role::Text)),
@@ -292,36 +293,15 @@ fn agent_line(agent: &AgentRow, now: f64) -> Line<'static> {
         role(Role::Text)
     };
     let age = reltime(Some(agent.age_at), now);
-    let remote = tx_client::remote::split_target(&agent.name);
+    let bare_name = tx_client::remote::split_target(&agent.name)
+        .map_or(agent.name.as_str(), |(_, bare)| bare);
+    let name = truncate(bare_name, NAME_W);
     let mut spans = vec![
         Span::styled("  ", body),
         Span::styled(glyph, glyph_style),
         Span::styled(" ", body),
+        Span::styled(format!("{name:<NAME_W$} {word:<9}{age:>5}"), body),
     ];
-    match remote {
-        Some((host, _)) => {
-            let display = truncate(&agent.name, NAME_W);
-            let pad = " ".repeat(NAME_W.saturating_sub(display.chars().count()));
-            let prefix = format!("{host}:");
-            if let Some(rest) = display.strip_prefix(&prefix) {
-                spans.push(Span::styled(prefix, active().bold(Role::Info)));
-                spans.push(Span::styled(format!("{rest}{pad}"), body));
-            } else {
-                spans.push(Span::styled(format!("{display}{pad}"), active().bold(Role::Info)));
-            }
-            spans.push(Span::styled(format!(" {word:<9}{age:>5}"), body));
-            if !agent.tag.is_empty() {
-                spans.push(Span::styled(format!("  [{}]", agent.tag), role(Role::Info)));
-            }
-        }
-        None => {
-            let name = truncate(&agent.name, NAME_W);
-            spans.push(Span::styled(
-                format!("{name:<NAME_W$} {word:<9}{age:>5}"),
-                body,
-            ));
-        }
-    }
     if agent.state == LlmEngineState::Waiting
         && let Some(summary) = agent.waiting_on.and_then(tx_core::WaitingOn::task_summary)
     {

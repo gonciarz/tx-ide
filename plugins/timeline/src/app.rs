@@ -10,7 +10,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tx_client::message::{MessageAction, MessageBox};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
@@ -69,6 +69,8 @@ pub struct App {
     pub hide_idle: bool,
     pub search: String,
     pub searching: bool,
+    /// `r`: optional host filter (`None` = all, `Some("local")`, `Some("<host>")`).
+    pub host_filter: Option<String>,
     pub geometry: Geometry,
     pub quit: bool,
     /// f / a / p on a lane: the event loop shows that session that way, then clears it.
@@ -122,6 +124,7 @@ impl App {
             hide_idle: false,
             search: String::new(),
             searching: false,
+            host_filter: None,
             geometry: Geometry::default(),
             quit: false,
             goto: None,
@@ -285,17 +288,65 @@ impl App {
         !has_work && !has_activity
     }
 
+    /// Hosts present across the payload (`["local", <sorted remote hosts...>]`), or empty when
+    /// all lanes are local.
+    pub fn available_hosts(&self) -> Vec<String> {
+        let remotes: BTreeSet<&str> = self
+            .payload
+            .lanes
+            .iter()
+            .filter_map(|lane| lane.host.as_deref())
+            .collect();
+        if remotes.is_empty() {
+            return Vec::new();
+        }
+        let mut hosts = Vec::with_capacity(1 + remotes.len());
+        hosts.push("local".to_owned());
+        hosts.extend(remotes.into_iter().map(str::to_owned));
+        hosts
+    }
+
+    /// Cycles `host_filter`: all → local → remote host(s) → all.
+    fn cycle_host_filter(&mut self) {
+        let hosts = self.available_hosts();
+        if hosts.is_empty() {
+            self.host_filter = None;
+            return;
+        }
+        self.host_filter = match self.host_filter.as_deref() {
+            None => hosts.first().cloned(),
+            Some(current) => hosts
+                .iter()
+                .position(|host| host == current)
+                .and_then(|index| hosts.get(index + 1))
+                .cloned(),
+        };
+    }
+
     pub fn lane_matches(&self, lane: &Lane) -> bool {
         if self.search.is_empty() {
             return true;
         }
-        let needle = self.search.to_lowercase();
-        [&lane.name, &lane.group, &lane.meta]
-            .iter()
-            .any(|field| field.to_lowercase().contains(&needle))
+        let target = lane.target().to_lowercase();
+        let host = lane.host_label().to_lowercase();
+        let name = lane.name.to_lowercase();
+        let group = lane.group.to_lowercase();
+        let meta = lane.meta.to_lowercase();
+        self.search.split_whitespace().all(|token| {
+            let needle = token.to_lowercase();
+            name.contains(&needle)
+                || target.contains(&needle)
+                || host.contains(&needle)
+                || group.contains(&needle)
+                || meta.contains(&needle)
+                || lane
+                    .tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&needle))
+        })
     }
 
-    /// Group headers and recently active lanes, after the sys / idle toggles.
+    /// Group headers and recently active lanes, after the sys / idle / host / search filters.
     pub fn rows(&self) -> Vec<RowItem> {
         let mut rows = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
@@ -319,6 +370,12 @@ impl App {
                 .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
                 .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
                 .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
+                .filter(|(_, lane)| {
+                    self.host_filter
+                        .as_deref()
+                        .is_none_or(|host| lane.host_label() == host)
+                })
+                .filter(|(_, lane)| self.lane_matches(lane))
                 .map(|(index, _)| index)
                 .collect();
             if lanes.is_empty() {
@@ -432,13 +489,13 @@ impl App {
         self.ensure_minute_visible(minute);
     }
 
-    /// `from → to` for an edge, by lane names.
+    /// `from → to` for an edge, by lane routing target.
     pub fn message_parties(&self, edge: &Edge) -> (String, String) {
         let sender = edge.from.map_or_else(
             || edge.token.clone(),
-            |index| self.payload.lanes[index].name.clone(),
+            |index| self.payload.lanes[index].target(),
         );
-        (sender, self.payload.lanes[edge.to].name.clone())
+        (sender, self.payload.lanes[edge.to].target())
     }
 
     // ----- input -----------------------------------------------------------------------------
@@ -472,7 +529,7 @@ impl App {
                 MessageAction::Cancel => {}
                 MessageAction::Submit(text) => {
                     let lane = &self.payload.lanes[lane_index];
-                    self.send_message = Some((lane.sid.clone(), lane.name.clone(), text));
+                    self.send_message = Some((lane.sid.clone(), lane.target(), text));
                 }
             }
             return;
@@ -506,9 +563,9 @@ impl App {
                 if let Some(index) = self.cursor {
                     let lane = &self.payload.lanes[index];
                     if lane.live {
-                        self.message_box = Some((index, MessageBox::new(lane.name.clone())));
+                        self.message_box = Some((index, MessageBox::new(lane.target())));
                     } else {
-                        self.notice = Some(format!("{}: not running", lane.name));
+                        self.notice = Some(format!("{}: not running", lane.target()));
                     }
                 }
             }
@@ -519,10 +576,13 @@ impl App {
             KeyCode::Esc => {
                 if self.message.is_some() {
                     self.message = None;
-                } else {
+                } else if !self.search.is_empty() {
                     self.search.clear();
+                } else {
+                    self.host_filter = None;
                 }
             }
+            KeyCode::Char('r') => self.cycle_host_filter(),
             KeyCode::Char('s') => self.show_sys = !self.show_sys,
             KeyCode::Char('i') => self.hide_idle = !self.hide_idle,
             KeyCode::Char('C') => self.panel = Some(Panel::default()),
@@ -650,6 +710,11 @@ impl App {
             KeyCode::Char(character) => self.search.push(character),
             _ => {}
         }
+        self.keep_cursor_visible();
+        let height = usize::from(self.geometry.lanes.height.max(1));
+        self.row_scroll = self
+            .row_scroll
+            .min(self.rows().len().saturating_sub(height));
     }
 
     fn row_at(&self, screen_row: u16) -> Option<RowItem> {
@@ -801,10 +866,19 @@ impl App {
             }
             None => {
                 let messages = self.lane_messages().len();
-                format!(
-                    "{metadata} · {} · {} · {messages} messages",
-                    lane.name, lane.meta
-                )
+                let mut parts = vec![metadata];
+                if let Some(host) = &lane.host {
+                    parts.push(host.clone());
+                }
+                parts.push(lane.name.clone());
+                let show_tags = lane.tags.len() > 1
+                    || lane.tags.iter().any(|tag| tag != &lane.group);
+                if show_tags {
+                    parts.push(format!("[{}]", lane.tags.join(", ")));
+                }
+                parts.push(lane.meta.clone());
+                parts.push(format!("{messages} messages"));
+                parts.join(" · ")
             }
         }
     }
@@ -826,18 +900,30 @@ impl App {
             "{}{unit}/col",
             scale.trim_end_matches('0').trim_end_matches('.')
         );
-        let flags = [
-            (self.show_sys, "sys"),
-            (self.hide_idle, "no-idle"),
-            (self.follow, "follow"),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, label)| *label)
-        .collect::<Vec<_>>()
-        .join(" ");
+        let mut flags: Vec<String> = Vec::new();
+        if let Some(host) = &self.host_filter {
+            flags.push(format!("host:{host}"));
+        }
+        if !self.search.is_empty() {
+            flags.push(format!("/{}", self.search));
+        }
+        if self.show_sys {
+            flags.push("sys".to_owned());
+        }
+        if self.hide_idle {
+            flags.push("no-idle".to_owned());
+        }
+        if self.follow {
+            flags.push("follow".to_owned());
+        }
+        let host_hint = if self.available_hosts().is_empty() {
+            ""
+        } else {
+            "  r host"
+        };
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search  s/i  n now  C cfg  q   {zoom} {flags}"
+            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search{host_hint}  s/i  n now  C cfg  q   {zoom} {}",
+            flags.join(" ")
         )
     }
 }
@@ -861,7 +947,9 @@ mod tests {
         Lane {
             sid: format!("sid-{name}"),
             name: name.into(),
+            host: None,
             group: group.into(),
+            tags: vec![group.into()],
             meta: "claude · alive · 3 msgs".into(),
             metadata: Default::default(),
             blurb: "hello".into(),
@@ -1221,17 +1309,15 @@ mod tests {
     #[test]
     fn hide_inactive_controls_live_lanes_outside_window() {
         let mut world = payload();
-        world.groups.push(Group {
-            key: "⇄ remote:vps-test".into(),
-            cube: 45,
-        });
         let mut old_live = lane("old-live", "alpha", 10.0, 20.0);
         old_live.work.clear();
         old_live.segs = vec![(10.0, 20.0)];
         let mut old_ended = lane("old-ended", "alpha", 10.0, 20.0);
         old_ended.live = false;
         old_ended.kill = Some(25.0);
-        let mut remote_idle = lane("vps-test:idle-worker", "⇄ remote:vps-test", 0.0, 0.0);
+        let mut remote_idle = lane("idle-worker", "alpha", 0.0, 0.0);
+        remote_idle.host = Some("vps-test".into());
+        remote_idle.tags = vec!["alpha".into(), "extra-tag".into()];
         remote_idle.work.clear();
         remote_idle.segs = vec![(0.0, 1.0)];
         world.lanes.push(old_live);
@@ -1244,8 +1330,29 @@ mod tests {
         app.fit_initial();
 
         assert!(!app.settings.hide_inactive);
-        // Lanes 0, 1 (recent), 2 (old_live), 4 (remote_idle) are visible; 3 (old_ended) is hidden.
-        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+        // Lanes 0, 2 (old_live), 4 (remote_idle) in alpha, plus 1 in beta; 3 (old_ended) is hidden.
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
+
+        // Cycling host filter (`r`) filters local → vps-test → all.
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.host_filter.as_deref(), Some("local"));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.host_filter.as_deref(), Some("vps-test"));
+        assert_eq!(app.visible_lanes(), vec![4]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        assert_eq!(app.host_filter, None);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
+
+        // `/` search filters by secondary tag and host.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for character in "vps-test extra-tag".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.visible_lanes(), vec![4]);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
 
         // Enabling hide_inactive hides live lanes whose latest activity predates the window.
         app.set_for_run("hide_inactive", true.into());
@@ -1255,7 +1362,7 @@ mod tests {
         // Disabling hide_inactive restores all live lanes.
         app.set_for_run("hide_inactive", false.into());
         assert!(!app.settings.hide_inactive);
-        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
 
         // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.
         app.handle_key(KeyEvent::from(KeyCode::Char('i')));

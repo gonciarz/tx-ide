@@ -1,4 +1,4 @@
-//! Drawing the timeline: axis with activity legend, quiet group bands, adaptive name-first
+//! Drawing the timeline: axis with activity legend, group bands, adaptive name-first
 //! single-row swimlanes (`─` dimmed active, `━` highlighted cursor row, `·` idle), message
 //! arrows, and the footer. The axis is anchored at now: the thin red `│` carries the clock time,
 //! ticks to its left read as offsets from it (`-5m`, `-1h`, `-2d`). Active bars are colored by
@@ -630,16 +630,11 @@ fn draw_group_header(
 ) {
     let group = &app.payload.groups[index];
     let theme = active();
-    let style = theme.style(Role::Muted);
-    let prefix = if theme.glyph_tier == GlyphTier::Ascii {
-        "-- "
-    } else {
-        "── "
-    };
+    let style = theme.bold(Role::Text);
     let text = if shown_count < total_count {
-        format!("{prefix}{} ({shown_count}/{total_count})", group.key)
+        format!("{} ({shown_count}/{total_count})", group.key.to_uppercase())
     } else {
-        format!("{prefix}{} ({total_count})", group.key)
+        format!("{} ({total_count})", group.key.to_uppercase())
     };
     buffer.set_stringn(
         app.geometry.lanes.x,
@@ -1130,7 +1125,12 @@ mod tests {
             text.contains("─ work  ─ shell  ─ subagent  ─ needs you  · idle  ◫ attached"),
             "{text}"
         );
-        assert!(text.contains("── work (3)"), "{text}");
+        assert!(text.contains("WORK (3)"), "{text}");
+        let group_row = text
+            .lines()
+            .position(|line| line.contains("WORK (3)"))
+            .unwrap() as u16;
+        assert!(buffer[(0, group_row)].modifier.contains(Modifier::BOLD));
         assert!(text.contains("● agy-dev     ✦ ◫"), "{text}");
         assert!(text.contains("● claude-lead ✳"), "{text}");
         assert!(text.contains("● codex-qa    ⬡"), "{text}");

@@ -1,16 +1,16 @@
 ─ work  ─ shell  ─ subagent  ─ needs you  · idle  ◫ attached                             now 12:00│
                    -1d       -21h      -18h      -15h      -12h      -9h       -6h       -3h      │
                    ┬─────────┬─────────┬─────────┬─────────┳─────────┬─────────┬─────────┬────────│
-── scratch (1)                                             ┊                                      │
+SCRATCH (1)                                                ┊                                      │
 × scratch@Oct10 ✳            ━··×                          ┊                                      │
-── beta (1)                                                ┊                                      │
+BETA (1)                                                   ┊                                      │
 ○ reviewer      ✳                            ─·······································▾─···········│
-── infra (2)                                               ┊                                      │
+INFRA (2)                                                  ┊                                      │
 × infra         ✳                                          ┊                   •×                 │
 × infra-child   ·                                          ┊                   ▾×                 │
-── tx-system (1)                                           ┊                                      │
+TX-SYSTEM (1)                                              ┊                                      │
 ○ tx-assistant  ✳                                          ┊                      ─···············│
-── alpha (2)                                               ┊                                      │
+ALPHA (2)                                                  ┊                                      │
 ● lead          ✳                                          ┊                                •────▴│●
 ○ worker        ⬡                                          ┊                                ▾────•│
                                                                                                   │

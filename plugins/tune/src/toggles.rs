@@ -15,6 +15,7 @@ use tx_core::harness::{AgentDefinition, read_agent};
 use tx_core::{Agent, AgentId, CoreError, TxCore, VerbError, VerbIo, effort_word};
 
 use crate::output::{self, Align, Table, thousands};
+use crate::probe::anthropic;
 use crate::probe::launch::Choice;
 use crate::probe::report::{Size, estimate};
 
@@ -37,35 +38,69 @@ pub struct Toggle {
     /// What goes wrong while it is off.
     pub when_off: &'static str,
     pub mechanism: Mechanism,
+    /// The engines, by kind, that switch it off themselves in every launch: their plan is laid
+    /// over an agent's own environment, so there is nothing to switch and it is not offered.
+    pub fixed_by: &'static [&'static str],
 }
 
 /// Every toggle. One enters only when `tx tune probe` shows what it changes.
-pub const CATALOGUE: [Toggle; 4] = [
+pub const CATALOGUE: [Toggle; 6] = [
     Toggle {
         name: "subagents",
         gives: "the agent can start subagents of its own",
         when_off: "it cannot delegate; a definition that tells it to will be ignored",
         mechanism: Mechanism::Tools(&["Agent"]),
+        fixed_by: &[],
     },
     Toggle {
         name: "ask-user",
         gives: "structured questions to the operator",
         when_off: "it asks in plain chat instead",
         mechanism: Mechanism::Tools(&["AskUserQuestion"]),
+        fixed_by: &[],
     },
     Toggle {
         name: "web",
         gives: "web search and fetch",
         when_off: "it cannot look anything up on the web",
         mechanism: Mechanism::Tools(&["WebFetch", "WebSearch"]),
+        fixed_by: &[],
     },
     Toggle {
         name: "git-context",
         gives: "the git status snapshot and commit instructions at the start",
         when_off: "it has to run git itself to see the state, and gets no commit conventions",
         mechanism: Mechanism::Environment("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+        fixed_by: &[],
+    },
+    Toggle {
+        name: "thinking",
+        gives: "the model thinks before it answers or calls a tool",
+        when_off: "every step is answered at once: quicker, and weaker where a step takes working out",
+        mechanism: Mechanism::Environment("CLAUDE_CODE_DISABLE_THINKING", "1"),
+        fixed_by: &[],
+    },
+    Toggle {
+        name: "attribution-header",
+        gives: "Claude Code's billing line, the first part of the system prompt",
+        when_off: "requests go without it: for a model server other than Anthropic's, whose prefix cache the line breaks",
+        mechanism: Mechanism::Environment("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
+        fixed_by: &["neywa"],
     },
 ];
+
+impl Toggle {
+    /// Whether an agent of `engine` has it to switch. A tool is named the same for every
+    /// engine; a variable is Claude Code's own.
+    fn offered_for(&self, engine: EngineKind) -> bool {
+        match self.mechanism {
+            Mechanism::Tools(_) => true,
+            Mechanism::Environment(..) => {
+                anthropic::speaks(engine) && !self.fixed_by.contains(&engine.as_str())
+            }
+        }
+    }
+}
 
 /// What is being tuned: one agent, or an agent definition, which every agent of it shares.
 #[derive(Clone, Debug, PartialEq)]
@@ -276,10 +311,7 @@ pub fn list(core: &TxCore, target: &Target) -> Result<Listing, VerbError> {
     let mut pending = read_pending(core, target);
     let toggles = CATALOGUE
         .iter()
-        // A tool is named the same for every engine; a variable is Claude Code's own.
-        .filter(|toggle| {
-            engine == EngineKind::CLAUDE || matches!(toggle.mechanism, Mechanism::Tools(_))
-        })
+        .filter(|toggle| toggle.offered_for(engine))
         .map(|toggle| {
             let off_in_agent = match target {
                 Target::Agent(agent) => toggle.mechanism.off_in(
@@ -660,6 +692,32 @@ mod tests {
         assert_eq!(
             with_key(text, "env", "{}"),
             "---\nname: pm\ndisallowedTools:\n  - A\n  - B\ntools: Bash\nenv: {}\n---\nBody: x\n"
+        );
+    }
+
+    #[test]
+    fn a_variable_is_offered_to_claude_code_alone_and_not_where_its_engine_fixes_it() {
+        let offered = |engine: &str| -> Vec<&str> {
+            let engine: EngineKind = engine.parse().unwrap();
+            CATALOGUE
+                .iter()
+                .filter(|toggle| toggle.offered_for(engine))
+                .map(|toggle| toggle.name)
+                .collect()
+        };
+        let tools = ["subagents", "ask-user", "web"];
+        assert_eq!(offered("codex"), tools);
+        assert_eq!(
+            offered("claude"),
+            [
+                &tools[..],
+                &["git-context", "thinking", "attribution-header"]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            offered("neywa"),
+            [&tools[..], &["git-context", "thinking"]].concat()
         );
     }
 

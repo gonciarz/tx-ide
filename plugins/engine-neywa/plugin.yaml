@@ -1,0 +1,46 @@
+api: 1
+id: engine-neywa
+description: The Neywa Labs engine, for local MLX models served by Nativ or mlx-vlm, through Claude Code.
+tier: extra
+needs: [claude, curl]
+settings:
+  base_url: "http://127.0.0.1:8080"
+  api_key: nativ
+  default_model: null            # the model of an agent created without --model
+  models: {}                     # short names for the server's model ids (`qwen4: org/Qwen4-MLX`)
+  endpoints: {}                  # a model's own server, by model id or short name; else base_url
+  max_output_tokens: 16384
+  autocompact_pct: null          # compact at this share of the context, 1-100; null: Claude Code's
+  auto_start: false              # start Nativ when the server on this machine is down
+  preload: true
+  microphone: ":default"         # what `tx neywa talk` records: ffmpeg's avfoundation audio input
+  speech_model: mlx-community/cohere-transcribe-2.0-nano-8bit   # what transcribes: Cohere
+                                 # Transcribe 2 Nano; null: the speech model the server holds
+  speech_language: null          # the language spoken (`en`, `pl`); null: the model's own default
+  live_speech_model: null        # a streaming speech model for `talk`, such as
+                                 # mlx-community/nemotron-3.5-asr-streaming-0.6b; null:
+                                 # speech_model is asked again and again while you speak
+  keys:
+    talk: null                   # `v`: prefix+v records; again: types what was heard into the pane
+    talk_assistant: null         # `V`: the same, asked of the tx-assistant
+    talk_cancel: null            # `C-v`: drop the recording
+verbs:
+  - name: neywa
+    usage: "neywa setup | models | load <model> | unload | transcribe <file> | talk   speech turned into text: `setup` installs it; and a model server's models, by hand"
+    bin: tx-engine-neywa
+    args: [neywa]
+resources:
+  - keys/engine-neywa.tmux
+engine:
+  kind: neywa
+  ext_key: neywa
+  bin: tx-engine-neywa
+  args: [--tx-engine]
+  hook: { bin: tx-engine-neywa, args: [--tx-hook] }
+  methods: [prepare, archive, restore, tools, check, models]
+  interrupt: { key: Escape, state: idle }
+  notes:
+    - "neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`): address in plugins.engine-neywa.settings.base_url or --option base_url=URL"
+    - "neywa sets APC-safe env vars (CLAUDE_CODE_ATTRIBUTION_HEADER=0, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, --exclude-dynamic-system-prompt-sections) and bounds max_output_tokens"
+    - "neywa: pass --model ID or set plugins.engine-neywa.settings.default_model / models aliases; one server holds one text model at a time"
+  efforts: [low, medium, high, xhigh, max]

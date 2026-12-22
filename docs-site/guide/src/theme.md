@@ -102,7 +102,8 @@ plugins' formats refer to, so no fragment holds a colour.
 - **The status line.** A bar in `surface`. `status-left` is the mark as a chip
   (`#[#{@tx-chip-style}] #{@tx-mark} `), then the `attention` plugin's queue: at most two named
   agents that need you, then `▲ +N`. The windows follow, the active one a chip in `selection`.
-  `status-right` is the swarm counted by state (`2● 1▲ 3○`, the option `@tx-swarm`), the machine's
+  `status-right` is the swarm counted by state (`2● 1▲ 3○`, the option `@tx-swarm`), the model
+  servers the running agents are on (the option `@tx-model-stats`, see [Tune](tune.md#stats)), the machine's
   load and the clock. All three are tmux's own slots and stay yours; a `status-left` of your own
   keeps the mark by keeping `#{@tx-mark}`.
 - **Pane headers.** In a view each pane has a header row (`pane-border-status top`): its number,

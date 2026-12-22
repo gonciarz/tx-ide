@@ -1,15 +1,21 @@
 //! Anthropic's Messages API as Claude Code speaks it: where Claude Code is pointed, what it is
 //! answered, and how one of its requests divides into parts. The only protocol `probe` stands in
 //! for so far; the rest of `probe` does not know it.
+//!
+//! Every engine that runs Claude Code speaks it, whichever server the engine means it for: the
+//! redirect goes over the engine's own address and credential.
 
 use std::path::Path;
 
 use serde_json::{Map, Value, json};
+use tx_core::engine::EngineKind;
 
 use super::Exchange;
 use super::recorder::{Recorded, Response};
 use super::report::{Group, Owner, Part, Split};
 
+/// The engines that run Claude Code, by kind: Anthropic's own, and the one for a local server.
+const KINDS: [&str; 2] = ["claude", "neywa"];
 const MESSAGES_PATH: &str = "/v1/messages";
 /// Never a real credential: the endpoint is the probe's own.
 const TOKEN: &str = "tx-tune-probe";
@@ -17,6 +23,12 @@ const TOKEN: &str = "tx-tune-probe";
 const NOT_SETTINGS: [&str; 5] = ["system", "tools", "messages", "metadata", "model"];
 /// The tools the stub may call, most harmless first.
 const HARMLESS_TOOLS: [&str; 2] = ["Read", "Bash"];
+
+/// Whether `engine` runs Claude Code: this stand-in can answer it, and what is Claude Code's own
+/// (a variable it reads) holds for it.
+pub fn speaks(engine: EngineKind) -> bool {
+    KINDS.contains(&engine.as_str())
+}
 
 /// The environment that points Claude Code at `endpoint`, with a configuration directory of its
 /// own under `scratch`, so that nothing of the operator's is read, written or sent. Its state

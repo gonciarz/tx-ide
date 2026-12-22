@@ -308,6 +308,8 @@ impl EngineKind {
     pub const CODEX: EngineKind = EngineKind::constant("codex");
     /// The kind the Cursor engine provides.
     pub const CURSOR: EngineKind = EngineKind::constant("cursor");
+    /// The kind the Neywa engine provides.
+    pub const NEYWA: EngineKind = EngineKind::constant("neywa");
 
     /// `None` unless `name` is `[a-z0-9-]{1,31}`.
     const fn new(name: &str) -> Option<Self> {
@@ -516,7 +518,9 @@ pub trait LlmEngine: Send + Sync {
     }
 
     /// The models the new-agent form offers, the one the CLI runs without a `model` option
-    /// first. Pure. The default offers none.
+    /// first. An engine may ask its model server for them, and then answers within a couple of
+    /// seconds, with none when the server does not: the form waits for the answer. The default
+    /// offers none.
     fn models(&self) -> Vec<String> {
         Vec::new()
     }

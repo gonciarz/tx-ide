@@ -25,13 +25,24 @@ pub fn binaries_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let executable = std::env::current_exe().expect("current test executable path");
-        let parent = executable.parent().expect("test executable parent");
-        if parent.file_name() == Some(OsStr::new("deps")) {
-            parent.parent().expect("profile dir").to_path_buf()
-        } else {
-            parent.to_path_buf()
-        }
+        profile_directory(&executable).to_path_buf()
     })
+}
+
+/// The `<target>/<profile>` a test `executable` was built in. Cargo runs it from `deps/` in
+/// there, or, when it keeps a directory per package, from `build/<package>/<hash>/out/`.
+fn profile_directory(executable: &Path) -> &Path {
+    let named = |directory: &Path, name: &str| directory.file_name() == Some(OsStr::new(name));
+    let directory = executable.parent().expect("test executable parent");
+    if named(directory, "deps") {
+        return directory.parent().expect("profile dir");
+    }
+    match directory.ancestors().nth(3) {
+        Some(build) if named(directory, "out") && named(build, "build") => {
+            build.parent().expect("profile dir")
+        }
+        _ => directory,
+    }
 }
 
 fn built_packages() -> &'static Mutex<HashSet<String>> {
@@ -840,4 +851,29 @@ pub fn pane_id_of(cli: &Cli, name: &str) -> String {
         &format!("={name}:"),
         "#{pane_id}",
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_profile_directory_is_found_in_every_layout_cargo_has() {
+        for (executable, profile) in [
+            ("/w/target/debug/deps/cli-1", "/w/target/debug"),
+            ("/w/target/debug/build/tx/1/out/cli-1", "/w/target/debug"),
+            ("/w/target/debug/cli", "/w/target/debug"),
+            // A package, and a directory around the workspace, may have Cargo's own names.
+            ("/w/target/debug/build/build/1/out/cli-1", "/w/target/debug"),
+            ("/w/target/debug/build/deps/1/out/cli-1", "/w/target/debug"),
+            ("/build/w/target/release/cli", "/build/w/target/release"),
+            ("/deps/w/target/debug/deps/cli-1", "/deps/w/target/debug"),
+        ] {
+            assert_eq!(
+                profile_directory(Path::new(executable)),
+                Path::new(profile),
+                "{executable}"
+            );
+        }
+    }
 }

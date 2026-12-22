@@ -66,6 +66,8 @@ fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
             ["ask-user", false, "definition", null],
             ["web", true, "default", null],
             ["git-context", true, "default", null],
+            ["thinking", true, "default", null],
+            ["attribution-header", true, "default", null],
         ])
     );
     let refused = cli.fails(&["tune", "set", "a", "ask-user", "on"], 1);
@@ -97,6 +99,8 @@ fn a_toggle_is_pending_until_applied_to_the_agent_or_the_definition() {
             ["ask-user", false, "definition", null],
             ["web", true, "default", { "on": false, "by": "a" }],
             ["git-context", true, "default", null],
+            ["thinking", true, "default", null],
+            ["attribution-header", true, "default", null],
         ])
     );
     let shown: Value = serde_json::from_str(&cli.ok(&["show", "a"])).unwrap();

@@ -89,6 +89,7 @@ fn answer(engine: &dyn LlmEngine, request: &str) -> String {
             };
             written(&Reply::from(engine.tools(&request).map(ToolsReport::from)))
         }
+        Call::Models {} => written(&Reply::Ok(engine.models())),
     }
 }
 
@@ -356,6 +357,11 @@ mod tests {
                 problems: Vec::new(),
                 notes: Vec::new(),
             })
+        }
+
+        fn models(&self) -> Vec<String> {
+            self.note("models");
+            vec!["served".to_owned()]
         }
 
         fn tools(&self, request: &ToolsRequest<'_>) -> Result<EngineTools, EngineError> {
@@ -632,9 +638,17 @@ mod tests {
         let tools = EngineTools::from(report);
         assert_eq!(tools.heading, "test:");
         assert_eq!(tools.mcp, Some(Err("no answer".to_owned())));
+        let models: Vec<String> = asked(&engine, &Call::Models {}).unwrap();
+        assert_eq!(models, ["served"]);
         assert_eq!(
             *seen.lock().unwrap(),
-            ["warnings /cache", "check /cache", "check /cache", "tools 0"]
+            [
+                "warnings /cache",
+                "check /cache",
+                "check /cache",
+                "tools 0",
+                "models"
+            ]
         );
     }
 

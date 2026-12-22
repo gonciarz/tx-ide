@@ -136,7 +136,7 @@ pub fn run(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, V
 pub fn probe(core: &TxCore, choice: &Choice) -> Result<Report, VerbError> {
     // Before anything is started: the engine is asked for its plan only if it can be probed.
     let engine = choice.engine.unwrap_or(core.config().agent_defaults.engine);
-    if engine != EngineKind::CLAUDE {
+    if !anthropic::speaks(engine) {
         return Err(failed(format!("no stand-in for engine {engine} yet")));
     }
     let scratch = tempfile::Builder::new()

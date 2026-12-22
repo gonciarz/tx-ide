@@ -12,6 +12,8 @@ tx tune diagnose <agent> [--json]
 tx tune ls <agent> | --definition <name> [--measure] [--json]
 tx tune set <agent> | --definition <name> <toggle> on|off [--json]
 tx tune apply | discard <agent> | --definition <name> [--json]
+tx tune stats [--json | --status | --line <agent>]
+tx tune models [--server URL]
 tx tune ui <agent>
 ```
 
@@ -74,8 +76,9 @@ contacted. Only `PATH`, `HOME` and the like are taken from the caller's environm
 that isolation: whatever the operator's account or engine settings add to a real agent is not in
 the figures.
 
-**Engines.** `probe` stands in for the protocol Claude Code speaks, so it works for the `claude`
-engine. For another engine it says `no stand-in for engine <kind> yet` and exits 1. When the
+**Engines.** `probe` stands in for the protocol Claude Code speaks, so it works for the engines
+that run it: `claude`, and `neywa` (which needs `--model`, or its `default_model` setting; its
+model server does not have to be up). For another engine it says `no stand-in for engine <kind> yet` and exits 1. When the
 engine does not get through its turn (it asks to log in, it is not installed), the error shows
 what its screen last said.
 
@@ -101,12 +104,137 @@ happened in the session:
   that ended the turn with nothing done, noting whether `<tool_call>` appeared inside thinking),
   and `compaction`.
 - **Local server:** when engine data names a `base_url` (as `neywa` does), a read-only
-  `GET /health` (1 s timeout) reads `loaded_model` and `effective_context_limit`. The context
-  limit is applied to peak utilization only when the server currently holds the session's model;
-  the section is omitted quietly when the server is unreachable.
+  `GET /health` (1 s timeout) reads `loaded_model`, `effective_context_limit` and
+  `loaded_tool_parser`: a loaded model with no tool parser is said, since its tool calls then
+  arrive as plain text. The context limit is applied to peak utilization only when the server
+  currently holds the session's model; the section is omitted quietly when the server is
+  unreachable.
+- **Prefix cache:** from the same server, where it has them: whether the cache is on
+  (`/health`), how many checkpoints of a prompt it keeps (`/v1/settings`), and the share of
+  prompt tokens it found with what it holds in memory against its cap (`/v1/cache/stats`). These
+  are the server's figures over every client since the model was loaded, not this agent's: the
+  agent's own share is `from cache` above. Values only; `tx harness check --engine neywa` says
+  which are too low. In `--json` they are `server.loaded_tool_parser` and `server.apc`
+  (`enabled`, `token_hit_rate`, `checkpoint_entries`, `memory_max_bytes`, `resident_bytes`).
 
 Claude-based transcripts (`claude`, `neywa`) are read in step 1; other engines exit 0 with
 `summary: null` and a note stating there is no reader for that engine yet.
+
+## stats
+
+`tx tune stats` says how the model servers of the running agents are doing right now. An agent
+whose engine data names a `base_url` (the `neywa` engine's) runs on a local model server; each
+such server is a block, however many agents are on it:
+
+```text
+http://127.0.0.1:8095  ready  lmstudio-community/Qwen4-35B-A3B-MLX-6bit
+agents        coder, helper
+decode        49 tok/s
+prefill       1,067 tok/s
+cache         99% of prompt tokens, in the last requests
+memory        52.1 GB at the last request's peak
+last request  12s ago · prompt 5,060 of 1,048,576 tokens
+other model   helper wants mlx-community/Qwen3.6-27B-8bit: each of its turns makes the server load it
+```
+
+- **Where it comes from.** One `GET <base_url>/metrics` per server (Nativ and `mlx_vlm server`
+  both answer it): the server's last completed request, what it holds, and its counters. No
+  model runs for it, and tx times nothing itself. The speeds and the memory are the last
+  request's, and are left out when that request was another model's.
+- **cache** is the share of prompt tokens that came from the server's prefix cache in the
+  requests completed between two samples: what the cache's `matched_tokens` gained over what
+  `prompt_tokens_total` gained. The server's own `token_hit_rate` is not used: it reads 100% for
+  a model cached by checkpoints whatever happens. There is no share until a request has
+  completed between two samples, and none is taken while a request is in flight.
+- **The state** is `ready`, `loading` (with the percent, when the server gives one),
+  `load failed`, `no model loaded`, or `down` when the server does not answer within a second.
+  A server that requires a bearer token reads as `down`: none is sent.
+- **other model** names a running agent whose model is not the one the server holds.
+- **Asked once.** A sample is kept in the run directory for two seconds, so two readers at the
+  same moment make one request. Nothing older is kept: there is no history.
+
+`--json` prints a list of servers: `base_url`, `agents`, `other_model`, `health`, `model`,
+`load_percent`, `decode_tok_s`, `prefill_tok_s`, `last_prompt_tokens`, `peak_memory_gb`,
+`last_request_at`, `context_limit`, `in_flight`, `cache_share`, `sampled_at`.
+
+**In the status line.** `--status` prints the servers as one segment, which the `ui` plugin's
+status line shows left of the system resources while the `tune` plugin is on:
+
+```text
+Qwen4-35B-A3B-MLX-6bit · 49 tok/s · cache 99% · 52 GB
+```
+
+A server that is not ready, and an agent on another model (`helper wants Qwen3.6-27B-8bit`),
+are in the signal colour. With no running agent on a model server the segment is empty. tmux
+runs its job once per `status-interval` (3 s) whatever the number of terminals, so a server in
+use is asked once every 3 s, and not at all otherwise.
+
+The status line runs that job only while the tmux option `@tx-model-servers` is set, so that
+an IDE with no local model runs nothing for the segment. A `neywa` agent sets it by its own
+status line (below), within seconds of starting, and `tx tune stats` by hand does; once no
+running agent is on a server, `--status` unsets it. An agent of another engine that you
+pointed at a model server yourself shows in the segment from the first `tx tune stats`.
+
+Only a home view draws tmux's status line (`tx ui attach`); an agent's session and every other
+view have none, and neither has a terminal that shows an agent some other way. So the segment
+is not what tells you, inside an agent, that it runs on a local model. This is:
+
+**In the agent's pane.** `--line <agent>` prints one agent's server as plain text, the engine's
+kind first:
+
+```text
+neywa · Qwen4-35B-A3B-MLX-6bit · 49 tok/s · cache 99% · 52 GB
+neywa · Qwen3.6-27B-8bit is not loaded · the server holds Qwen4-35B-A3B-MLX-6bit
+neywa · loading Qwen4-35B-A3B-MLX-6bit 42%
+neywa · model server down
+```
+
+The `neywa` engine gives every agent it launches a Claude Code status line that runs it
+(`statusLine` in the launch's `--settings`, which Claude Code reads with every other source of
+settings off), so the line stands under the prompt of the agent itself, in any terminal. Claude
+Code runs it after each message and every 5 s. The figures are the server's last request, which
+on a shared server may be another agent's. An agent that is on no model server prints nothing,
+and with the `tune` plugin off there is no line.
+
+## models
+
+`tx tune models` is a menu over what a local model server
+holds: the models it serves, the ones in memory marked, and the running agents on each. It opens
+in a popup with the key you give it (`plugins.tune.settings.keys.models: M`, for prefix+M); it
+has none by default.
+
+```text
+http://127.0.0.1:8095
+ ● ibm-granite/granite-speech-5.0-470m-turboctc  loaded · audio_stt
+ ● lmstudio-community/Qwen4-35B-A3B-MLX-6bit     loaded · local-developer
+   mlx-community/Qwen3.5-4B-MLX-4bit
+   mlx-community/Qwen3.6-27B-8bit
+
+enter load · u unload all · r read again · q quit
+```
+
+- **enter** loads the selected model as the server's text model, in place of the one it holds.
+  The load runs beside the menu, whose first line shows how far the server is; leaving the menu
+  does not stop it. When running agents are on the model in memory the menu says who and asks
+  first: their next turn loads theirs back.
+- **u** unloads, after a `y`. The server cannot drop one model: it drops everything it holds,
+  the speech models too.
+- A server lists its speech models beside the text models and says which is which only of the
+  ones in memory. Loading one that is not a text model is refused by the server, and the menu
+  shows what it said.
+
+The server is the `neywa` engine's `base_url` setting; `--server URL` names another. The menu
+is a screen over the engine's own commands, which do the same without one and are what a script
+or the tx-assistant uses:
+
+```text
+tx neywa models [--server URL] [--json]
+tx neywa load <model> [--server URL]
+tx neywa unload [--server URL]
+```
+
+`load` takes a model id or a name the engine's `models` setting gives one, and goes to the
+server the `endpoints` setting gives that model. It answers when the model is in memory.
 
 ## Toggles
 
@@ -119,9 +247,16 @@ toggle is in it only when `probe` shows what it changes.
 | `ask-user` | structured questions to the operator | `AskUserQuestion` disallowed | it asks in plain chat |
 | `web` | web search and fetch | `WebFetch`, `WebSearch` disallowed | it cannot look anything up |
 | `git-context` | the git status snapshot and commit instructions | `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1` | it runs git itself to see the state |
+| `thinking` | thinking before it answers or calls a tool | `CLAUDE_CODE_DISABLE_THINKING=1` | every step is answered at once: quicker, and weaker where a step takes working out |
+| `attribution-header` | Claude Code's billing line, the first part of the system prompt | `CLAUDE_CODE_ATTRIBUTION_HEADER=0` | requests go without it: for a model server other than Anthropic's, whose prefix cache the line breaks |
 
 The three tool toggles are listed for every engine, since tx names tools the same for all of
-them; `git-context` is a Claude Code variable and is listed only for the `claude` engine.
+them. The other three are Claude Code variables, listed for the engines that run it: `claude`
+and `neywa`. `neywa` switches the billing line off in every launch itself, and an engine's launch
+is laid over an agent's own environment, so `attribution-header` is not listed for it.
+
+`thinking` costs no characters: what it changes is the request's `thinking` setting, which
+`probe` shows per request.
 
 There are two scopes. **A definition** is shared by every agent of it: off there is its own
 `disallowedTools` or `env`. **An agent** adds to its definition: off there is what `tx create

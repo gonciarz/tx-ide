@@ -2041,6 +2041,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx-engine-neywa"
+version = "0.3.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tx-core",
+ "tx-engine-claude",
+ "unicode-width",
+]
+
+[[package]]
 name = "tx-graph"
 version = "0.3.1"
 dependencies = [

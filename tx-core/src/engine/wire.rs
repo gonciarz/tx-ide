@@ -23,6 +23,7 @@
 //! | `warnings` | `agents`, `skills`, `cache` ([`Definitions`]) | a list of [`Finding`](super::Finding)s |
 //! | `check` | `agents`, `skills`, `cache` | an [`EngineCheck`](super::EngineCheck) |
 //! | `tools` | `cache`, `mcp_servers` | a [`ToolsReport`] |
+//! | `models` | none | a list of model names |
 //!
 //! Every shape is what serde writes for the type core already has. The two types that only
 //! borrow what they name ([`LaunchRequest`], [`EnvelopeSender`]) have a twin here that owns it,
@@ -90,6 +91,7 @@ pub enum Call {
         cache: PathBuf,
         mcp_servers: BTreeMap<String, McpServer>,
     },
+    Models {},
 }
 
 impl Call {
@@ -109,6 +111,7 @@ impl Call {
             Call::Warnings(_) => "warnings",
             Call::Check(_) => "check",
             Call::Tools { .. } => "tools",
+            Call::Models {} => "models",
         }
     }
 }
@@ -475,6 +478,7 @@ mod tests {
                 )
                 .unwrap(),
             },
+            Call::Models {},
         ]
     }
 
@@ -582,7 +586,8 @@ mod tests {
                 "interrupt",
                 "warnings",
                 "check",
-                "tools"
+                "tools",
+                "models"
             ]
         );
         for call in calls {

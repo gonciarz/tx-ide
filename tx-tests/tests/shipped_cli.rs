@@ -49,7 +49,7 @@ fn engines_are_registered() {
     let cli = Cli::shipped();
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     assert!(cli.state().join("tmux.conf").is_file());
 }
@@ -146,7 +146,7 @@ fn without_a_yaml_every_plugin_is_active() {
     );
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
 }
 
@@ -161,7 +161,7 @@ fn a_disabled_engine_disappears() {
     position(&rows, "kill\tactive");
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncursor\n"
+        "antigravity\nclaude\ncursor\nneywa\n"
     );
 }
 
@@ -211,7 +211,7 @@ fn an_entry_that_names_no_plugin_keeps_shipped_verbs_working() {
     );
     assert_eq!(
         cli.ok_with_engine_clis(&["engines"]),
-        "antigravity\nclaude\ncodex\ncursor\n"
+        "antigravity\nclaude\ncodex\ncursor\nneywa\n"
     );
     assert!(cli.ok(&["help"]).contains("plugin verbs:"));
     cli.ok(&["ls"]);

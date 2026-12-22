@@ -315,14 +315,17 @@ impl Running {
 /// for every later call: one request line in, one response line out. It ends when the proxy is
 /// dropped: its input is closed, it has a second to exit, then it is killed. A method the
 /// manifest does not list is answered here as the trait's default answers it, without the
-/// program; so is `interrupt` when the manifest gives the fixed answer, `notes`, `models` and
-/// `efforts` always (the manifest's), and `conversation` always (the two reserved keys of the engine's data).
+/// program; so is `interrupt` when the manifest gives the fixed answer, `notes` and `efforts`
+/// always (the manifest's), and `conversation` always (the two reserved keys of the engine's
+/// data). `models` is the manifest's too, unless the manifest lists the method: then the program
+/// is asked, and the manifest's stand in for an answer it does not have.
 ///
 /// An exchange that breaks (the program cannot start, ends without answering, or says
 /// something that is not a response) is `EngineError::Refused("engine <kind>: <what
-/// happened>")`; the program is then discarded and the next call starts a new one. The four
-/// methods that cannot fail (`on_hook`, `receive_message`, `interrupt`, `warnings`) fall back
-/// to the trait's default and say why in one line on standard error.
+/// happened>")`; the program is then discarded and the next call starts a new one. The
+/// methods that cannot fail (`on_hook`, `receive_message`, `interrupt`, `warnings`, `models`)
+/// fall back to the trait's default, `models` to the manifest's, and say why in one line on
+/// standard error.
 pub struct ProcessEngine {
     kind: EngineKind,
     ext_key: String,
@@ -333,7 +336,8 @@ pub struct ProcessEngine {
     /// What the engine adds to every agent: the manifest's `notes`, answered without the
     /// program.
     notes: Vec<String>,
-    /// What the new-agent form offers: the manifest's `models` and `efforts`.
+    /// What the new-agent form offers: the manifest's `models` and `efforts`. The models are
+    /// what stands when the program is not asked for its own, or has none.
     models: Vec<String>,
     efforts: Vec<String>,
     /// The programs the engine's agents run: the manifest's `needs`.
@@ -614,7 +618,18 @@ impl LlmEngine for ProcessEngine {
     }
 
     fn models(&self) -> Vec<String> {
-        self.models.clone()
+        if !self.implements(EngineMethod::Models) {
+            return self.models.clone();
+        }
+        let asked: Vec<String> = self.ask(&Call::Models {}).unwrap_or_else(|error| {
+            complain(&error);
+            Vec::new()
+        });
+        if asked.is_empty() {
+            self.models.clone()
+        } else {
+            asked
+        }
     }
 
     fn efforts(&self) -> Vec<String> {
@@ -1278,6 +1293,7 @@ while IFS= read -r line; do
     '{"method":"warnings"'*) echo '{"ok":[{"path":"/a.md","line":5,"message":"brings in all"}]}' ;;
     '{"method":"check"'*) echo '{"ok":{"always_present":["a baseline"],"problems":[],"notes":[{"path":"/a.md","line":null,"message":"gets more"}]}}' ;;
     '{"method":"tools"'*) echo '{"ok":{"heading":"fake:","rows":[["Read","built-in"]],"footer":["# more"],"mcp":{"error":"no answer"}}}' ;;
+    '{"method":"models"'*) echo '{"ok":["loaded/one","other/two"]}' ;;
     *) echo '{"ok":null}' ;;
   esac
 done"##;
@@ -1371,6 +1387,29 @@ done"##;
             calls[2]["params"],
             json!({"cache": "/cache", "mcp_servers": {}})
         );
+    }
+
+    #[test]
+    fn the_models_are_the_programs_when_listed_and_the_manifests_when_it_has_none() {
+        let listed = |fixture: &Fixture| {
+            fixture.engine(&ManifestEngine {
+                models: vec!["fallback".to_owned()],
+                ..Fixture::section(&[EngineMethod::Models])
+            })
+        };
+        let fixture = Fixture::new(REPORTING);
+        assert_eq!(listed(&fixture).models(), ["loaded/one", "other/two"]);
+        assert_eq!(fixture.calls(), [json!({"method": "models", "params": {}})]);
+
+        // An empty answer, a refusal and a program that is gone: each leaves the manifest's.
+        for script in [
+            r#"read -r line; echo '{"ok":[]}'"#,
+            r#"read -r line; echo '{"error":{"kind":"refused","message":"no server"}}'"#,
+            "exit 0",
+        ] {
+            let fixture = Fixture::new(script);
+            assert_eq!(listed(&fixture).models(), ["fallback"], "{script}");
+        }
     }
 
     #[test]

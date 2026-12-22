@@ -93,9 +93,10 @@ fn diagnoses_live_claude_archived_neywa_mismatched_server_and_unsupported_engine
          {\"type\":\"assistant\",\"requestRef\":\"r2\",\"timestamp\":\"2026-12-01T13:02:10.000Z\",\"thinkingDurationMs\":95000,\"message\":{\"id\":\"m2\",\"model\":\"qwen-27b\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"try <tool_call>bash</tool_call>\"}],\"usage\":{\"input_tokens\":40000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":2000}}}\n",
     )
     .unwrap();
+    // Two agents are diagnosed against it, and each asks for its health, settings and cache.
     let health_url = serve_health(
-        r#"{"loaded_model":"qwen-27b","effective_context_limit":200000}"#,
-        2,
+        r#"{"loaded_model":"qwen-27b","effective_context_limit":200000,"loaded_tool_parser":"qwen3_coder"}"#,
+        6,
     );
     write_record(
         &cli,
@@ -146,6 +147,8 @@ fn diagnoses_live_claude_archived_neywa_mismatched_server_and_unsupported_engine
     assert!(report["summary"]["context_window"].is_null());
     assert!(report["summary"]["peak_context_pct"].is_null());
     assert_eq!(report["server"]["loaded_model"], "qwen-27b");
+    assert_eq!(report["server"]["loaded_tool_parser"], "qwen3_coder");
+    assert!(report["server"]["apc"]["checkpoint_entries"].is_null());
 
     // 4. Unsupported engine exits 0 with an explicit note
     let codex_id = "33333333-3333-4333-8333-333333333333";

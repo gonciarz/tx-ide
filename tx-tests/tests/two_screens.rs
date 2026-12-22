@@ -181,7 +181,7 @@ keys! {
     home => "m", true;
     usage => "U", true;
     tune => "u", true;
-    artifacts => "a", true;
+    artifacts => "A", true;
     attention => "Space", false;
     edit => "e", true;
     fork => "f", true;

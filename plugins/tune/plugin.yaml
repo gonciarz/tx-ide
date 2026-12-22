@@ -5,10 +5,11 @@ tier: ui
 settings:
   keys:
     open: u                      # prefix+u: the tune screen for the agent in the pane
+    models: null                 # `M`: prefix+M is the menu of the model server's models
 
 verbs:
   - name: tune
-    usage: "tune probe <definition> | diagnose <agent> | ls | set | apply | discard | ui   what shapes an agent: measure it, and switch named things on and off"
+    usage: "tune probe <definition> | diagnose <agent> | ls | set | apply | discard | stats | models | ui   what shapes an agent: measure it, and switch named things on and off"
     bin: tx-tune
     args: [tune]
 

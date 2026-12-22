@@ -274,6 +274,10 @@ replace `l` for last-window only if you install them.
 | C-Tab C-S-Tab | next / previous window | `ui` · `window_next`, `window_previous` |
 | M-1 … M-9 | select pane 1-9 | `ui` · `select_pane` (`M-`: modifiers only, the digit is added) |
 
+The keys for a local model server have no default: `engine-neywa` · `talk`, `talk_assistant` and
+`talk_cancel` ([push to talk](plugins.md#engines)), and `tune` · `models`
+([the model menu](tune.md#models)).
+
 Several of these replace what tmux binds there by default (`/` describe a key, `f` find window,
 `m` mark pane, `s` session tree, `t` clock, `n` next window, `Space` next layout, `?` list keys).
 `conf/tmux.conf` also unbinds tmux's `prefix+M-1` through `prefix+M-7` (`select-layout` presets,

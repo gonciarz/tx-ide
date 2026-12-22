@@ -517,6 +517,7 @@ prints the message as the error of the command.
 | `warnings`* | `agents`, `skills`, `cache` | findings | `tx harness check`, `tx create --agent` |
 | `check`* | `agents`, `skills`, `cache` | `{"always_present", "problems", "notes"}` | `tx harness check --engine` |
 | `tools`* | `cache`, `mcp_servers` | a tools report | `tx harness ls tools` |
+| `models`* | none | a list of model names | the new-agent form (prefix+n) opens |
 
 \* optional: asked only when `engine.methods` lists it. Otherwise tx answers itself, without
 starting the program: nothing to prepare, archive or restore; the standard `<from-user>` /
@@ -657,6 +658,12 @@ agent, skill and MCP definitions, in kind order. An engine that says nothing add
   form preselects it and passes no `model` when it is picked. The form preselects `high` when it
   is among the efforts, else the first. A list left out offers `default` alone, which passes no
   option. tx reads them from the manifest and never starts the program for them.
+- `models` (the method): for an engine whose models are whatever its server holds. Listed in
+  `methods`, the program is asked each time the form opens, and its answer replaces the
+  manifest's `models`: `{"ok": ["<name>", …]}`, the first again the one the engine runs
+  without a `model` option. The form waits for it, and tx sets no time limit, so the program
+  bounds its own request to a couple of seconds and answers `[]` when its server does not.
+  An empty answer, a refusal or a broken exchange leaves the manifest's `models`.
 - `warnings`: what the engine would do with an agent that its file does not let one expect.
   Params: `agents`, the agent definitions as `{"name", "path", "tools", "disallowed_tools",
   "skills", "lines": {<key>: <line>}}` (no prompt; `lines` is where each frontmatter key

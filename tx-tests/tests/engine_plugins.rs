@@ -80,6 +80,9 @@ fn what_the_engines_add_is_what_their_programs_report() {
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
+             # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`): address in plugins.engine-neywa.settings.base_url or --option base_url=URL\n\
+             # neywa sets APC-safe env vars (CLAUDE_CODE_ATTRIBUTION_HEADER=0, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, --exclude-dynamic-system-prompt-sections) and bounds max_output_tokens\n\
+             # neywa: pass --model ID or set plugins.engine-neywa.settings.default_model / models aliases; one server holds one text model at a time\n\
              \nroles:\nCOMMON\tstand-in role\nREVIEWER\tstand-in role\n\nskills:"
         ),
         "{out}"
@@ -105,7 +108,12 @@ fn what_the_engines_add_is_what_their_programs_report() {
     );
     assert!(
         out.ends_with(
-            "ScheduleWakeup\t--disable sleep_tool\n\nmcp docs:\nmcp__docs__find\tFinds a page.\n"
+            "ScheduleWakeup\t--disable sleep_tool\n\nneywa (Claude Code 2.1.999):\n\
+             Agent\tbuilt-in\nAskUserQuestion\tbuilt-in, interactive only\nBash\tbuilt-in\n\
+             EnterPlanMode\tbuilt-in, interactive only\nExitPlanMode\tbuilt-in, interactive only\n\
+             Read\tbuilt-in\nWrite\tbuilt-in\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\n\
+             mcp docs:\nmcp__docs__find\tFinds a page.\n"
         ),
         "{out}"
     );
@@ -127,6 +135,9 @@ fn what_the_engines_add_is_what_their_programs_report() {
              Antigravity: set a Gemini model when agent.model names a Claude one\n\
              # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n\
              # cursor ignores the effort option: pick it with the model id (gpt-5.3-codex-high)\n\
+             # neywa runs Claude Code against a local model server (Nativ, or `mlx_vlm server`): address in plugins.engine-neywa.settings.base_url or --option base_url=URL\n\
+             # neywa sets APC-safe env vars (CLAUDE_CODE_ATTRIBUTION_HEADER=0, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1, --exclude-dynamic-system-prompt-sections) and bounds max_output_tokens\n\
+             # neywa: pass --model ID or set plugins.engine-neywa.settings.default_model / models aliases; one server holds one text model at a time\n\
              {mine}:5: warning: bundled skill pdf brings in all bundled skills: pdf, and any \
              others this Claude version ships\nok: 1 agents, 0 roles, 0 skills, 0 MCP servers\n"
         )
@@ -231,7 +242,8 @@ fn without_codex_no_engine_lists_mcp_tools_and_codex_cannot_be_checked() {
         (
             1,
             String::new(),
-            "tx: engine codex is not enabled (enabled: antigravity, claude, cursor)\n".to_owned()
+            "tx: engine codex is not enabled (enabled: antigravity, claude, cursor, neywa)\n"
+                .to_owned()
         )
     );
 }
@@ -245,7 +257,13 @@ fn an_mcp_listing_that_fails_as_a_whole_fails_after_every_engines_section() {
     let (code, out, err) = reported(&cli, &["harness", "ls", "tools"], REFUSING_CODEX, &[]);
     assert_eq!(code, 1);
     assert!(
-        out.ends_with("ScheduleWakeup\t--disable sleep_tool\n"),
+        out.ends_with(
+            "ScheduleWakeup\t--disable sleep_tool\n\nneywa (Claude Code 2.1.999):\n\
+             Agent\tbuilt-in\nAskUserQuestion\tbuilt-in, interactive only\nBash\tbuilt-in\n\
+             EnterPlanMode\tbuilt-in, interactive only\nExitPlanMode\tbuilt-in, interactive only\n\
+             Read\tbuilt-in\nWrite\tbuilt-in\n\
+             # claude adds Skill when the launch has skills, and ToolSearch when it has MCP servers\n"
+        ),
         "{out}"
     );
     assert_eq!(err, "tx: <sandbox>/state: codex app-server: no answer\n");

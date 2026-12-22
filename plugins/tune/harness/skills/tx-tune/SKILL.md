@@ -15,7 +15,17 @@ session, and propose toggle changes:
   of what the engine sends every step (no model, no cost).
 - `tx tune diagnose <agent> [--json]` — real session figures from the agent's transcript: prompt
   growth, cache share and full misses, median/longest step time, output and thinking figures,
-  thinking-only ends, compactions, and local server `/health` when present.
+  thinking-only ends, compactions, and for a local server (`neywa`) its loaded model, tool
+  parser and prefix cache (server-wide figures, not this agent's).
+- `tx tune stats [--json]` — the model servers the running agents are on, live: state, model,
+  decode and prefill tokens/s and memory of the last request, the share of prompt tokens that
+  came from the prefix cache in the last requests, and any agent whose model is not the one
+  loaded. One read-only request per server; no model runs.
+- `tx neywa models [--json]` — what the local model server serves and holds, and the running
+  agents on each model. `tx neywa load <model>` swaps the server's text model (it answers when
+  the model is in memory; agents on the old one load theirs back at their next turn);
+  `tx neywa unload` drops every model the server holds, speech models included. Ask the operator
+  before either. `tx tune models` is the operator's menu over these; it needs a terminal.
 - `tx tune set <agent> | --definition <name> <toggle> on|off` — records a pending change marked
   with your name (`✦` in the screen). Never modifies anything live.
 - `tx tune apply <agent>` — writes pending changes to that agent's record (takes effect at the next

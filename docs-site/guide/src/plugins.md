@@ -32,6 +32,7 @@ internal helpers used by keys, hooks and popups.
 |  | `engine-codex` | core | `tx-engine-codex` |
 |  | `engine-cursor` | core | `tx-engine-cursor` |
 |  | `engine-antigravity` | core | `tx-engine-antigravity` |
+|  | `engine-neywa` | extra | `tx-engine-neywa` |
 |  | `harness-tx` | core | Resources only |
 |  | `tune` | ui | `tx-tune` |
 | Connections and setup | `remote` | ui | `tx-remote` |
@@ -156,6 +157,105 @@ together with your global `~/.gemini/config` servers, so those load too, along w
 hooks, skills and rules and `~/.agents/skills`. agy expands no `${VAR}`: a stdio server's `env`
 may pass a variable only under its own name, and a header naming one is refused. `tx harness
 check --engine antigravity` lists all of this.
+
+**`engine-neywa`** runs Claude Code against a local model server (Nativ, or `mlx_vlm server`)
+that speaks the Anthropic Messages API: the launch is `engine-claude`'s, with the environment
+that keeps every request on the server (`settings.base_url`) and its prefix cache warm, and a
+status line under the prompt that names the engine, the model and the server's figures
+([Tune](tune.md#stats)). `prepare` checks the server and loads the agent's model. Beside the
+engine it has a verb for the server itself:
+
+- `tx neywa models | load <model> | unload [--server URL]`: what the server holds, by hand; the
+  `tune` plugin's menu is the screen over these ([Tune](tune.md#models)).
+- `tx neywa setup` makes this Mac ready for speech, in one step. It installs what is missing
+  (`ffmpeg` and `uv` with Homebrew; the model server, `mlx-vlm`, with uv, in an environment of
+  its own), downloads the speech model (0.6 GB), has the server transcribe a second of silence,
+  and says which line turns the keys on. It shows each command that installs something as it
+  runs it. Run again, it does what is left.
+- `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
+  (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
+  Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
+  the speech model the server holds. `settings.speech_language` names the language (`en`,
+  `pl`); without it the model's own default holds, which for Cohere Transcribe is English.
+- **The speech model.** Cohere Transcribe 2 has open weights (Apache 2.0) and runs on the
+  model server like the text model; no audio leaves the machine and no API key is needed. A
+  server holds one speech model, so this one takes the place of another in use there;
+  `speech_model: null` keeps to the one it holds. Nano (0.45B parameters,
+  about 0.8 GB in memory) transcribes six seconds of speech in under 0.2 s on an M2. It is
+  weaker on very short utterances in languages other than English;
+  `mlx-community/cohere-transcribe-2.0-8bit` is the 2B model, a 2.6 GB download.
+- **The server starts when speech needs it.** When nothing answers at `settings.base_url` and
+  that is an address on this Mac, the first press of a talk key, or `transcribe`, starts the
+  server there, for this Mac alone. It is up by the time you have spoken, and stays, with the
+  model in memory: `speech-server-8080`, by its port, in `tx process ls`, ended with `tx process
+  close speech-server-8080`. Nothing starts at login. Where Nativ is installed it is the server, and yours
+  to open (or `auto_start: true`); so is a server on another machine.
+- **Push to talk.** It has no keys until you give it some, then run `tx update`:
+
+  ```yaml
+  plugins:
+    engine-neywa:
+      settings:
+        keys: { talk: v, talk_assistant: V, talk_cancel: C-v }
+  ```
+
+  With these, prefix+v starts recording the microphone, and what you say is typed into the
+  pane the key was pressed in while you say it; prefix+v again stops, and the text waits at the
+  prompt to be read, mended and sent. That is any agent's prompt, whatever its
+  engine. Started with prefix+V instead, the text is asked of the tx-assistant, which is how tx
+  itself is steered by voice ("spawn a developer on tx-ide", "stop the reviewer"). prefix+C-v
+  drops the recording and takes back what was typed. The key that starts says where the text goes; either one ends it.
+
+  While the microphone is open, a bar stands in place of the status line of the terminal the key
+  was pressed in, and follows it to another view:
+
+  ```text
+   ● REC 0:07  ▁▂▅▇▆▃▁▁▄▇▅▂  typed here · prefix+v ends it · prefix+C-v drops it
+  ```
+
+  The meter shows how loud you are heard. After three seconds of no sound at all it asks whether
+  the microphone is muted or not allowed: macOS hands a program it does not trust silence. The
+  bar says `◌ opening the microphone` until what you say is heard, about a second, and
+  `… transcribing` after the last press. What went wrong is a message on the same line. One of
+  tx's own screens (the home, the timeline) takes letters for keys, so there prefix+v refuses.
+
+  **While you speak.** The server is asked about twice a second for what was said so far, and
+  the pane follows: a word heard differently once more is known is taken back and typed anew.
+  At the end the recording is transcribed once more, whole, and that is what stands. The pane
+  stays yours: before each change it is checked that the cursor stands right behind what was
+  typed. If you have edited the line, moved the cursor, sent it or closed the pane, nothing more
+  is changed, and the whole text is in tmux's paste buffer at the end (prefix+]). A recording
+  that cannot be finished is kept, and the message names its file. Editors and pagers, where a
+  letter is a command, are not talked to. A program that hides the
+  cursor gets the text once, at the end. For the
+  tx-assistant nothing is shown before the end.
+
+  **A streaming speech model.** With `settings.live_speech_model` the microphone goes to the
+  server as it is recorded instead (a WebSocket session on
+  `/v1/audio/transcriptions/realtime`), and each piece of text is typed as the server sends it.
+  It needs a model that transcribes while it is fed, such as
+  `mlx-community/nemotron-3.5-asr-streaming-0.6b`: the server refuses the others, Cohere
+  Transcribe among them (`Model does not support live-input STT`), and the press says so. The
+  server holds one speech model beside the text model, so the agents' model stays in memory,
+  while another speech model in use (Nativ's own dictation) is swapped with this one on demand.
+  An utterance is two minutes at most, the server's limit. Nothing is written to disk.
+
+  The recorder is `ffmpeg`, on `settings.microphone`: `:default`, or
+  `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
+  runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
+  macOS asks once for microphone access for the terminal app the IDE's tmux server was started
+  from. A recording is kept in memory, is a file in the run directory
+  while the server transcribes it, and is dropped if nobody ends it in ten minutes;
+  nothing listens before the key is pressed, and an agent only ever gets text. If the
+  transcription fails the file stays, until the next recording: the message names it, for
+  `tx neywa transcribe`.
+
+  `● REC` comes about a second after
+  the key: what the recorder gives first is held back while its pace is taken, and is heard
+  all the same. ffmpeg now and then takes a microphone's samples for another format than they
+  are in and hands on twice the bytes, of noise (seen with a USB headset, about one opening
+  in five); a recorder out of pace is opened again, up to four times, and what was said
+  before it kept pace is then lost.
 
 ## The IDE
 

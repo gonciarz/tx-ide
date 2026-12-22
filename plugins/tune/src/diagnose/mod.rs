@@ -1,7 +1,7 @@
 //! `tx tune diagnose <agent>`: how a real agent's session went, read from its transcript.
 
 mod claude;
-mod server;
+pub(crate) mod server;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -519,13 +519,8 @@ fn render_text(report: &DiagnoseReport) -> String {
     }
 
     if let Some(server) = &report.server {
-        let info = join_parts([
-            server.loaded_model.clone(),
-            server
-                .effective_context_limit
-                .map(|limit| format!("context {}", thousands(limit))),
-        ]);
-        let _ = writeln!(text, "\nserver  {}  {info}", server.base_url);
+        text.push('\n');
+        text.push_str(&render_server(server));
     }
 
     if !report.signals.is_empty() {
@@ -540,6 +535,52 @@ fn render_text(report: &DiagnoseReport) -> String {
 
     if let Some(note) = &report.note {
         let _ = writeln!(text, "\nnote: {note}");
+    }
+    text
+}
+
+/// Bytes as gibibytes, `24.0 GiB`.
+fn gibibytes(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// The server's lines: what it holds, then its prefix cache, when it says anything of one.
+fn render_server(server: &ServerHealth) -> String {
+    let info = join_parts([
+        server.loaded_model.clone(),
+        server
+            .effective_context_limit
+            .map(|limit| format!("context {}", thousands(limit))),
+        match (&server.loaded_tool_parser, &server.loaded_model) {
+            (Some(parser), _) => Some(format!("tool parser {parser}")),
+            (None, Some(_)) => Some("no tool parser".to_owned()),
+            (None, None) => None,
+        },
+    ]);
+    let mut text = format!("server  {}  {info}\n", server.base_url);
+    let cache = &server.apc;
+    let figures = join_parts([
+        cache
+            .enabled
+            .map(|enabled| if enabled { "on" } else { "off" }.to_owned()),
+        cache
+            .token_hit_rate
+            .map(|rate| format!("{:.1}% of tokens found, all clients", rate * 100.0)),
+        cache
+            .checkpoint_entries
+            .map(|entries| format!("{entries} {}", plural(entries, "checkpoint", "checkpoints"))),
+        match (cache.resident_bytes, cache.memory_max_bytes) {
+            (Some(resident), Some(max)) => Some(format!(
+                "{} of {} in memory",
+                gibibytes(resident),
+                gibibytes(max)
+            )),
+            (None, Some(max)) => Some(format!("up to {} in memory", gibibytes(max))),
+            (_, None) => None,
+        },
+    ]);
+    if !figures.is_empty() {
+        let _ = writeln!(text, "prefix cache  {figures}");
     }
     text
 }
@@ -597,6 +638,36 @@ fn format_signal(signal: &Signal) -> (&'static str, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use server::PrefixCache;
+
+    #[test]
+    fn the_server_is_what_it_holds_and_its_prefix_cache_when_it_has_one() {
+        let mut server = ServerHealth {
+            base_url: "http://127.0.0.1:8095".to_owned(),
+            loaded_model: Some("qwen4".to_owned()),
+            effective_context_limit: Some(1_048_576),
+            loaded_tool_parser: Some("qwen3_coder".to_owned()),
+            apc: PrefixCache {
+                enabled: Some(true),
+                token_hit_rate: Some(0.789),
+                checkpoint_entries: Some(16),
+                memory_max_bytes: Some(24 << 30),
+                resident_bytes: Some(3 << 29),
+            },
+        };
+        assert_eq!(
+            render_server(&server),
+            "server  http://127.0.0.1:8095  qwen4 · context 1,048,576 · tool parser qwen3_coder\n\
+             prefix cache  on · 78.9% of tokens found, all clients · 16 checkpoints · \
+             1.5 GiB of 24.0 GiB in memory\n"
+        );
+        server.loaded_tool_parser = None;
+        server.apc = PrefixCache::default();
+        assert_eq!(
+            render_server(&server),
+            "server  http://127.0.0.1:8095  qwen4 · context 1,048,576 · no tool parser\n"
+        );
+    }
 
     fn step(number: u64, prompt: u64, cache_read: u64, duration_ms: u64) -> Step {
         Step {

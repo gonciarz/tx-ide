@@ -40,6 +40,9 @@ use super::{PLUGIN_ID, ui};
 
 /// How often the store and transcripts are re-read while idle.
 pub const TICK: Duration = Duration::from_secs(3);
+/// How often the event loop stats `<cache>/remotes/*.json` so pushed remote state updates render
+/// within ~200 ms instead of waiting for [`TICK`].
+const REMOTE_CACHE_POLL: Duration = Duration::from_millis(200);
 /// Terminals report several wheel events per physical notch: Ctrl+wheel zoom steps at most
 /// once per this interval.
 pub const WHEEL_ZOOM_INTERVAL: Duration = Duration::from_millis(150);
@@ -87,9 +90,9 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
         })
         .collect();
     let remote_tags: std::collections::HashMap<String, Vec<String>> = cached
-        .into_iter()
+        .iter()
         .filter(|entry| !entry.agent.tags.is_empty())
-        .map(|entry| (entry.target, entry.agent.tags))
+        .map(|entry| (entry.target.clone(), entry.agent.tags.clone()))
         .collect();
     for (host_name, _remote_tag, raw) in tx_client::remote::cached_timelines(core) {
         built.merge_remote_json(
@@ -100,6 +103,7 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
             &remote_tags,
         );
     }
+    built.apply_live_remote_states(&cached, now);
     let saved_order = super::model::load_group_order(&core.config().plugin_data_dir(PLUGIN_ID));
     if !saved_order.is_empty() {
         let position = |key: &str| {
@@ -236,12 +240,22 @@ fn event_loop(
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
+    let mut last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+    let mut dirty = true;
     while !app.quit {
-        terminal.draw(|frame| ui::render(app, frame))?;
+        if dirty {
+            terminal.draw(|frame| ui::render(app, frame))?;
+            dirty = false;
+        }
         let first_event = match pending_event.take() {
             Some(event) => Some(event),
             None => {
-                let wait = next_tick.saturating_duration_since(Instant::now());
+                let remaining = next_tick.saturating_duration_since(Instant::now());
+                let wait = if tx_client::remote::available(core) {
+                    remaining.min(REMOTE_CACHE_POLL)
+                } else {
+                    remaining
+                };
                 if event::poll(wait)? {
                     Some(event::read()?)
                 } else {
@@ -259,6 +273,7 @@ fn event_loop(
                 dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             }
             sync_focus(app, tmux, focus_key, &mut last_focus, operator);
+            dirty = true;
         }
         if let Some((sid, name, text)) = app.send_message.take() {
             let outcome = if tx_client::remote::split_target(&name).is_some() {
@@ -308,15 +323,23 @@ fn event_loop(
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
         }
-        if Instant::now() >= next_tick {
-            reload(app, store);
+        let tick_due = Instant::now() >= next_tick;
+        let current_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+        if tick_due || current_remote_fingerprint != last_remote_fingerprint {
+            if tick_due {
+                reload(app, store);
+            }
             let now = tx_core::events::now();
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
                 sync_focus(app, tmux, focus_key, &mut last_focus, false);
+                dirty = true;
             }
-            next_tick = Instant::now() + TICK;
+            last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
+            if tick_due {
+                next_tick = Instant::now() + TICK;
+            }
         }
         if app.quit
             && let Some(session) = resident
@@ -326,6 +349,7 @@ fn event_loop(
             pending_event = wait_while_detached(tmux, session)?;
             sync_focus(app, tmux, focus_key, &mut last_focus, true);
             next_tick = Instant::now();
+            dirty = true;
         }
     }
     Ok(())

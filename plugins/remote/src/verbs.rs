@@ -1,23 +1,19 @@
 //! `tx remote` and `tx _remote-proxy` CLI verbs.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader};
-use std::os::fd::AsRawFd;
+use std::collections::BTreeSet;
+use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
 use tx_client::remote::{
-    CachedRemoteAgent, FetchedRemoteArtifact, HostCache, REMOTE_ARTIFACT_FETCH_VERB,
-    REMOTE_ARTIFACT_WATCH_VERB, RemoteArtifactsMirrorState, artifacts_sync_lock_path,
-    cache_directory, copy_mirrored_revision_to_current, ensure_artifact_watcher, extension_of,
-    is_valid_artifact_id, parse_remote_artifact_bound, read_artifacts_mirror_state,
-    read_host_cache, remote_artifact_record_path, remote_artifacts_cache_directory,
-    remove_host_cache, remove_mirrored_artifact, scan_mirrored_artifacts_manifest,
-    stop_artifact_watcher, upsert_host_cache_agent, watch_connected_path, watch_lock_path,
-    watch_pid_path, write_artifacts_mirror_state, write_host_cache, write_host_timeline_cache,
-    write_mirrored_current, write_mirrored_record, write_mirrored_revision,
+    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_WATCH_VERB,
+    cache_directory, ensure_artifact_watcher, extension_of, is_valid_artifact_id,
+    parse_remote_artifact_bound, read_artifacts_mirror_state, read_host_cache,
+    remote_artifact_record_path, remote_artifacts_cache_directory, remove_host_cache,
+    scan_mirrored_artifacts_manifest, stop_artifact_watcher, watch_connected_path,
+    watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
 };
 use tx_client::show::Show;
@@ -29,7 +25,7 @@ use tx_client::views::{
 use tx_core::host::args::Global;
 use tx_core::{RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
-use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh};
+use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync};
 
 static WATCH_STOP: AtomicBool = AtomicBool::new(false);
 
@@ -171,49 +167,11 @@ impl Verb for RemoteSyncVerb {
                 }
             }
         }
-        let directory = cache_directory(core);
-        let mut had_error = false;
-        for (host_name, host) in &core.config().remotes {
-            if filter_host.is_some_and(|only| only != host_name) {
-                continue;
-            }
-            if !host.enabled {
-                stop_artifact_watcher(core, host_name);
-                remove_host_cache(&directory, host_name);
-                continue;
-            }
-            if artifacts_only {
-                if read_host_cache(core, host_name).is_none()
-                    && let Err(error) = refresh_host_agents(core, &directory, host_name, host)
-                {
-                    had_error = true;
-                    let _ = writeln!(io.stderr, "tx _remote-sync: {error}");
-                    continue;
-                }
-                if let Err(error) = sync_host_artifacts(core, host_name, host, filter_agent) {
-                    had_error = true;
-                    let _ = writeln!(io.stderr, "tx _remote-sync: {host_name}: {error}");
-                }
-                ensure_artifact_watcher(core, host_name);
-                continue;
-            }
-            match refresh_host_agents(core, &directory, host_name, host) {
-                Ok(()) => {
-                    // Best-effort: hosts without artifacts or timeline plugins keep working for
-                    // agent sync.
-                    let _ = sync_host_artifacts(core, host_name, host, filter_agent);
-                    ensure_artifact_watcher(core, host_name);
-                    if let Ok(timeline) = ssh::fetch_timeline_json(host_name, host, 14) {
-                        let _ = write_host_timeline_cache(&directory, host_name, &timeline);
-                    }
-                }
-                Err(error) => {
-                    had_error = true;
-                    let _ = writeln!(io.stderr, "tx _remote-sync: {error}");
-                }
-            }
+        let errors = sync::sync_enabled_hosts(core, filter_host, filter_agent, artifacts_only);
+        for message in &errors {
+            let _ = writeln!(io.stderr, "{message}");
         }
-        Ok(if had_error { 1 } else { 0 })
+        Ok(if errors.is_empty() { 0 } else { 1 })
     }
 }
 
@@ -235,7 +193,7 @@ impl Verb for RemoteArtifactWatchVerb {
         };
         let host = resolve_enabled_host(core, host_name)?;
         let lock_path = watch_lock_path(core, host_name);
-        let Some(_lock_guard) = acquire_flock(&lock_path, false)
+        let Some(_lock_guard) = sync::acquire_flock(&lock_path, false)
             .map_err(|error| VerbError::Failed(format!("watch lock: {error}")))?
         else {
             return Ok(0);
@@ -249,7 +207,7 @@ impl Verb for RemoteArtifactWatchVerb {
         let mut backoff_seconds: u64 = 1;
         while !WATCH_STOP.load(Ordering::Relaxed) && lock_path.exists() {
             if read_host_cache(core, host_name).is_none() {
-                let _ = refresh_host_agents(core, &cache_directory(core), host_name, &host);
+                let _ = sync::refresh_host_agents(core, &cache_directory(core), host_name, &host);
             }
             let manifest = scan_mirrored_artifacts_manifest(core, host_name);
             let mut child = match ssh::spawn_artifact_watcher(host_name, &host, &manifest) {
@@ -271,6 +229,7 @@ impl Verb for RemoteArtifactWatchVerb {
             let mut reader = BufReader::new(stdout);
             let mut state = read_artifacts_mirror_state(core, host_name).unwrap_or_default();
             let mut synced_once = false;
+            let mut initial_live_ids: Option<BTreeSet<String>> = None;
             loop {
                 if WATCH_STOP.load(Ordering::Relaxed) || !lock_path.exists() {
                     break;
@@ -279,12 +238,26 @@ impl Verb for RemoteArtifactWatchVerb {
                     Ok(Some(ssh::ArtifactSyncEvent::End)) | Ok(None) => break,
                     Ok(Some(event)) => {
                         let is_synced = matches!(event, ssh::ArtifactSyncEvent::Synced);
-                        apply_sync_event(core, host_name, &host, &mut state, event);
+                        if !synced_once
+                            && let ssh::ArtifactSyncEvent::LiveAgents(ref agents) = event
+                        {
+                            initial_live_ids =
+                                Some(agents.iter().map(|entry| entry.id.clone()).collect());
+                        }
+                        let agent_updated =
+                            sync::apply_sync_event(core, host_name, &host, &mut state, event);
+                        if synced_once && agent_updated {
+                            Ui::from_core(core).refresh_labels();
+                        }
                         if is_synced {
+                            if let Some(live_ids) = initial_live_ids.take() {
+                                let _ = sync::prune_cached_agents(core, host_name, &live_ids);
+                            }
                             state.full_synced = true;
                             state.synced_at = tx_core::events::now();
                             let _ = write_artifacts_mirror_state(core, host_name, &state);
                             let _ = atomic_write(&connected_path, b"1\n");
+                            Ui::from_core(core).refresh_labels();
                             synced_once = true;
                             backoff_seconds = 1;
                         }
@@ -363,151 +336,6 @@ fn should_keep_watching(core: &TxCore, host_name: &str, host: &RemoteHost) -> bo
                 .and_then(parse_remote_artifact_bound)
                 .is_some_and(|(bound_host, _)| bound_host == host_name)
     })
-}
-
-fn acquire_flock(path: &Path, blocking: bool) -> io::Result<Option<File>> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let operation = if blocking {
-        libc::LOCK_EX
-    } else {
-        libc::LOCK_EX | libc::LOCK_NB
-    };
-    // SAFETY: `flock` on an owned open file descriptor.
-    let result = unsafe { libc::flock(file.as_raw_fd(), operation) };
-    if result == 0 {
-        return Ok(Some(file));
-    }
-    let error = io::Error::last_os_error();
-    if !blocking && error.kind() == io::ErrorKind::WouldBlock {
-        return Ok(None);
-    }
-    Err(error)
-}
-
-fn refresh_host_agents(
-    _core: &TxCore,
-    directory: &Path,
-    host_name: &str,
-    host: &RemoteHost,
-) -> Result<(), String> {
-    let records = ssh::list_full_agents(host_name, host).map_err(|error| error.to_string())?;
-    let remote_tag = host.effective_tag(host_name);
-    let agents = records
-        .into_iter()
-        .map(|agent| CachedRemoteAgent {
-            host: host_name.to_owned(),
-            target: format!("{host_name}:{}", agent.name),
-            remote_tag: remote_tag.clone(),
-            agent,
-        })
-        .collect();
-    let cache = HostCache {
-        host: host_name.to_owned(),
-        ssh: host.ssh.clone(),
-        fetched_at: tx_core::events::now(),
-        agents,
-    };
-    write_host_cache(directory, &cache).map_err(|error| format!("{host_name}: {error}"))
-}
-
-fn sync_host_artifacts(
-    core: &TxCore,
-    host_name: &str,
-    host: &RemoteHost,
-    agent_filter: Option<&str>,
-) -> Result<(), String> {
-    let lock_path = artifacts_sync_lock_path(core, host_name);
-    let _lock = acquire_flock(&lock_path, true)
-        .map_err(|error| format!("artifacts sync lock: {error}"))?;
-    let manifest = scan_mirrored_artifacts_manifest(core, host_name);
-    let events = ssh::sync_artifacts(host_name, host, agent_filter, &manifest)
-        .map_err(|error| error.to_string())?;
-    let mut state = read_artifacts_mirror_state(core, host_name).unwrap_or_default();
-    for event in events {
-        apply_sync_event(core, host_name, host, &mut state, event);
-    }
-    state.synced_at = tx_core::events::now();
-    match agent_filter {
-        Some(agent) => {
-            state.synced_agents.insert(agent.to_owned());
-        }
-        None => {
-            state.full_synced = true;
-        }
-    }
-    write_artifacts_mirror_state(core, host_name, &state)
-        .map_err(|error| format!("write artifacts state: {error}"))
-}
-
-fn apply_sync_event(
-    core: &TxCore,
-    host_name: &str,
-    host: &RemoteHost,
-    state: &mut RemoteArtifactsMirrorState,
-    event: ssh::ArtifactSyncEvent,
-) {
-    match event {
-        ssh::ArtifactSyncEvent::LiveAgents(agents)
-        | ssh::ArtifactSyncEvent::EndedAgents(agents) => {
-            for entry in agents {
-                state.agent_names.insert(entry.id, entry.name);
-            }
-        }
-        ssh::ArtifactSyncEvent::AgentRecord(agent) => {
-            state
-                .agent_names
-                .insert(agent.id.to_string(), agent.name.clone());
-            let remote_tag = host.effective_tag(host_name);
-            let _ = upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent);
-            state.synced_at = tx_core::events::now();
-            let _ = write_artifacts_mirror_state(core, host_name, state);
-        }
-        ssh::ArtifactSyncEvent::Revision {
-            id,
-            revision,
-            filename,
-            bytes,
-        } => {
-            let _ = write_mirrored_revision(core, host_name, &id, revision, &filename, &bytes);
-        }
-        ssh::ArtifactSyncEvent::Current {
-            id,
-            filename,
-            stamp,
-            bytes,
-        } => {
-            let _ = write_mirrored_current(core, host_name, &id, &filename, &stamp, &bytes);
-        }
-        ssh::ArtifactSyncEvent::CurrentFromRevision {
-            id,
-            revision,
-            filename,
-            stamp,
-        } => {
-            let _ = copy_mirrored_revision_to_current(
-                core, host_name, &id, revision, &filename, &stamp,
-            );
-        }
-        ssh::ArtifactSyncEvent::Record {
-            id,
-            stamp,
-            raw_json,
-        } => {
-            let _ = write_mirrored_record(core, host_name, &id, &stamp, &raw_json);
-        }
-        ssh::ArtifactSyncEvent::Removed { id } => {
-            remove_mirrored_artifact(core, host_name, &id);
-        }
-        ssh::ArtifactSyncEvent::Synced | ssh::ArtifactSyncEvent::End => {}
-    }
 }
 
 pub struct RemoteArtifactFetchVerb;
@@ -1025,6 +853,9 @@ fn create_remote_agent(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
+    if output.status.success() {
+        ensure_artifact_watcher(core, host_name);
+    }
     Ok(output.status.code().unwrap_or(1))
 }
 
@@ -1149,6 +980,9 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
+    if output.status.success() {
+        ensure_artifact_watcher(core, host_name);
+    }
     Ok(output.status.code().unwrap_or(1))
 }
 
@@ -1168,6 +1002,9 @@ fn forward_single_target(
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);
+    if output.status.success() {
+        ensure_artifact_watcher(core, host_name);
+    }
     Ok(output.status.code().unwrap_or(1))
 }
 

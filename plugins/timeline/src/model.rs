@@ -545,6 +545,53 @@ impl Payload {
         }
     }
 
+    /// Overlays live agent state from `<host>.json` onto matching remote lanes so pushed
+    /// transitions appear immediately without waiting for the next remote timeline snapshot.
+    pub fn apply_live_remote_states(
+        &mut self,
+        cached: &[tx_client::remote::CachedRemoteAgent],
+        now: f64,
+    ) {
+        let by_sid: HashMap<String, &Agent> = cached
+            .iter()
+            .map(|entry| (format!("{}__{}", entry.host, entry.agent.id), &entry.agent))
+            .collect();
+        let by_target: HashMap<&str, &Agent> = cached
+            .iter()
+            .map(|entry| (entry.target.as_str(), &entry.agent))
+            .collect();
+        let epoch = self.epoch;
+        let now_minutes = round2((now - epoch) / 60.0);
+        for lane in &mut self.lanes {
+            let target = lane.target();
+            let Some(agent) = by_sid
+                .get(&lane.sid)
+                .or_else(|| lane.live.then(|| by_target.get(target.as_str())).flatten())
+                .copied()
+            else {
+                continue;
+            };
+            lane.live = agent.state != LlmEngineState::Ended;
+            lane.state = agent.state.as_str().to_owned();
+            lane.waiting = lane.live && agent.needs_operator();
+            lane.waiting_on = (agent.state == LlmEngineState::Waiting)
+                .then_some(agent.waiting_on)
+                .flatten();
+            if agent.state == LlmEngineState::Working {
+                let activity = agent.last_activity_at.unwrap_or(agent.last_modified_at);
+                let start = round2(((activity - epoch) / 60.0).max(0.0));
+                if now_minutes > start {
+                    match lane.work.last_mut() {
+                        Some(last) if start <= last.1 + 0.05 => last.1 = last.1.max(now_minutes),
+                        _ => lane.work.push((start, now_minutes)),
+                    }
+                    lane.b = lane.b.max(now_minutes);
+                    self.t1 = self.t1.max(now_minutes);
+                }
+            }
+        }
+    }
+
     /// Resolves unresolved peer-message sender tokens (`from == None`) across all local and
     /// merged remote lanes so cross-host peer messages draw lane-to-lane arrows.
     fn resolve_cross_host_edges(&mut self) {
@@ -1735,5 +1782,78 @@ mod tests {
         assert_eq!(merged.group, "sen");
         assert_eq!(merged.tags, vec!["sen", "service"]);
         assert!(merged.b >= merged.a, "merged remote b >= a: {:?}", (merged.a, merged.b));
+    }
+
+    #[test]
+    fn apply_live_remote_states_overrides_stale_timeline_state_and_extends_work() {
+        let epoch = 1_700_000_000.0;
+        let now = epoch + 600.0;
+        let mut payload = Payload {
+            epoch,
+            t1: 8.0,
+            days: Vec::new(),
+            groups: Vec::new(),
+            lanes: Vec::new(),
+            edges: Vec::new(),
+        };
+        let stale = json!({
+            "epoch_ms": (epoch * 1000.0) as i64,
+            "t1": 8.0,
+            "days": [],
+            "groups": [],
+            "sessions": [{
+                "sid": "a1",
+                "id": "worker",
+                "g": "dev",
+                "meta": "claude · idle · 4 msgs",
+                "blurb": "hi",
+                "state": "idle",
+                "sys": 0,
+                "live": 1,
+                "kill": null,
+                "a": 1.0,
+                "b": 5.0,
+                "segs": [[1.0, 5.0]],
+                "fsegs": [[1.0, 5.0]],
+                "work": [[1.0, 4.0]],
+                "ev": []
+            }],
+            "edges": []
+        });
+        payload.merge_remote_json(
+            "vps",
+            &stale,
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        let agent = Agent::from_json(
+            &json!({
+                "version": 2,
+                "id": "a1",
+                "name": "worker",
+                "engine": "claude",
+                "working_directory": "/srv/repo",
+                "roles": [],
+                "state": "working",
+                "created_at": epoch + 60.0,
+                "last_modified_at": epoch + 540.0,
+                "last_activity_at": epoch + 540.0,
+                "tags": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cached = vec![tx_client::remote::CachedRemoteAgent {
+            host: "vps".to_owned(),
+            target: "vps:worker".to_owned(),
+            remote_tag: "remote:vps".to_owned(),
+            agent,
+        }];
+        payload.apply_live_remote_states(&cached, now);
+
+        let worker = &payload.lanes[0];
+        assert_eq!(worker.state, "working");
+        assert_eq!(worker.work, vec![(1.0, 4.0), (9.0, 10.0)]);
     }
 }

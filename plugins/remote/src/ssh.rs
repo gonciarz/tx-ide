@@ -515,8 +515,8 @@ pub fn parse_agent_artifacts_output(
     })
 }
 
-/// Binary-safe incremental artifact sync event streamed by both one-shot [`sync_artifacts`] and
-/// persistent [`spawn_artifact_watcher`].
+/// Binary-safe incremental host sync event streamed by both one-shot [`sync_artifacts`] and
+/// persistent [`spawn_artifact_watcher`] (artifacts + live agent state/lifecycle events).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArtifactSyncEvent {
     LiveAgents(Vec<RemoteAgent>),
@@ -587,10 +587,12 @@ agent_filter={agent_quoted}
 watch_mode={watch_flag}
 manifest=$(mktemp "${{TMPDIR:-/tmp}}/tx-art-manifest.XXXXXX") || exit 1
 fifo=""
-tail_pid=""
+art_tail_pid=""
+core_tail_pid=""
 watchdog_pid=""
 cleanup() {{
-  [ -n "$tail_pid" ] && kill "$tail_pid" 2>/dev/null
+  [ -n "$art_tail_pid" ] && kill "$art_tail_pid" 2>/dev/null
+  [ -n "$core_tail_pid" ] && kill "$core_tail_pid" 2>/dev/null
   [ -n "$watchdog_pid" ] && kill "$watchdog_pid" 2>/dev/null
   [ -n "$fifo" ] && rm -f "$fifo"
   rm -f "$manifest" "${{manifest}}.new"
@@ -623,10 +625,16 @@ store_dir=$(discover_store_dir || true)
 
 log_file=""
 start_lines=0
+core_log=""
+core_start_lines=0
 if [ -n "$store_dir" ]; then
   log_file="$store_dir/.log.jsonl"
   if [ -f "$log_file" ]; then
     start_lines=$(wc -l < "$log_file" | tr -d ' \t\r\n')
+  fi
+  core_log="$(dirname "$(dirname "$store_dir")")/log.jsonl"
+  if [ -f "$core_log" ]; then
+    core_start_lines=$(wc -l < "$core_log" | tr -d ' \t\r\n')
   fi
 fi
 
@@ -636,6 +644,11 @@ emit_blob() {{
   blob_len=$(printf '%s' "$blob_body" | wc -c | tr -d ' \t\r\n')
   printf '%s\t%s\n' "$blob_tag" "$blob_len"
   printf '%s' "$blob_body"
+}}
+
+emit_agent_record() {{
+  agent_json=$("$tx_program" show "$1" 2>/dev/null || true)
+  [ -n "$agent_json" ] && emit_blob AGENT "$agent_json"
 }}
 
 update_manifest() {{
@@ -744,15 +757,18 @@ emit_blob LIVE_AGENTS "$live_json"
 emit_blob ENDED_AGENTS "$ended_json"
 
 seen_actors=","
-for lid in $("$tx_program" ls 2>/dev/null | cut -f1); do
-  [ -n "$lid" ] && seen_actors="${{seen_actors}}${{lid}},"
+live_ids=$("$tx_program" ls 2>/dev/null | cut -f1)
+for lid in $live_ids; do
+  [ -n "$lid" ] || continue
+  seen_actors="${{seen_actors}}${{lid}},"
+  [ "$watch_mode" = "1" ] && emit_agent_record "$lid"
 done
 
 active_short_ids=""
 if [ -n "$agent_filter" ]; then
   active_short_ids=$("$tx_program" artifact ls --session "$agent_filter" 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1}}')
 else
-  for lid in $("$tx_program" ls 2>/dev/null | cut -f1); do
+  for lid in $live_ids; do
     [ -n "$lid" ] || continue
     ids=$("$tx_program" artifact ls --session "$lid" 2>/dev/null | sed '1d' | awk '$1 != "(none)" && $1 != "" {{print $1}}')
     if [ -n "$ids" ]; then
@@ -794,53 +810,78 @@ fi
 parent_pid=$$
 exec 3<&0
 
-while [ -z "$store_dir" ] || [ ! -f "$log_file" ]; do
-  if [ -z "$store_dir" ]; then
-    store_dir=$(discover_store_dir || true)
-    if [ -n "$store_dir" ]; then
-      log_file="$store_dir/.log.jsonl"
-      start_lines=0
-      [ -f "$log_file" ] && break
-    fi
-  fi
-  sleep 0.25
-done
-
 fifo=$(mktemp -u "${{TMPDIR:-/tmp}}/tx-art-fifo.XXXXXX") || exit 1
 mkfifo "$fifo" || exit 1
-next_line=$((start_lines + 1))
-tail -F -n "+${{next_line}}" "$log_file" > "$fifo" 2>/dev/null &
-tail_pid=$!
-(cat <&3 >/dev/null 2>&1; kill -TERM "$tail_pid" "$parent_pid" 2>/dev/null) &
+exec 4<>"$fifo"
+
+tail_when_ready() {{
+  target_path="$1"
+  initial_lines="$2"
+  kind="$3"
+  while [ -z "$target_path" ] || [ ! -f "$target_path" ]; do
+    if [ -z "$target_path" ]; then
+      found=$(discover_store_dir || true)
+      if [ -n "$found" ]; then
+        if [ "$kind" = "core" ]; then
+          target_path="$(dirname "$(dirname "$found")")/log.jsonl"
+        else
+          target_path="$found/.log.jsonl"
+        fi
+        initial_lines=0
+      fi
+    fi
+    [ -f "$target_path" ] && break
+    sleep 0.25
+  done
+  exec tail -F -n "+$((initial_lines + 1))" "$target_path" 2>/dev/null
+}}
+
+tail_when_ready "$core_log" "$core_start_lines" core >&4 &
+core_tail_pid=$!
+tail_when_ready "$log_file" "$start_lines" art >&4 &
+art_tail_pid=$!
+
+(cat <&3 >/dev/null 2>&1; kill -TERM "$core_tail_pid" "$art_tail_pid" "$parent_pid" 2>/dev/null) &
 watchdog_pid=$!
 exec 3<&-
 
 while IFS= read -r log_line; do
-  event_type=$(printf '%s\n' "$log_line" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-  event_actor=$(printf '%s\n' "$log_line" | sed -n 's/.*"actor":"\([^"]*\)".*/\1/p')
-  event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
-  [ -n "$event_id" ] || continue
+  meta_part=${{log_line%%,\"msg\":*}}
+  event_type=$(printf '%s\n' "$meta_part" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
   case "$event_type" in
+    state-changed|created|forked|respawned|renamed|tagged|engine-data-changed|exited|stopped)
+      event_agent_id=$(printf '%s\n' "$meta_part" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      if [ -n "$event_agent_id" ]; then
+        emit_agent_record "$event_agent_id"
+        seen_actors="${{seen_actors}}${{event_agent_id}},"
+      fi
+      ;;
     artifact-create|artifact-modify|artifact-unarchive|artifact-group)
+      event_actor=$(printf '%s\n' "$meta_part" | sed -n 's/.*"actor":"\([^"]*\)".*/\1/p')
+      event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
+      [ -n "$event_id" ] || continue
+      [ -z "$store_dir" ] && store_dir=$(discover_store_dir || true)
+      [ -n "$store_dir" ] || continue
       if [ -n "$event_actor" ] && [ "$event_actor" != "user" ]; then
         case "$seen_actors" in
           *,"$event_actor",*) ;;
           *)
-            actor_json=$("$tx_program" show "$event_actor" 2>/dev/null || true)
-            if [ -n "$actor_json" ]; then
-              emit_blob AGENT "$actor_json"
-              seen_actors="${{seen_actors}}${{event_actor}},"
-            fi
+            emit_agent_record "$event_actor"
+            seen_actors="${{seen_actors}}${{event_actor}},"
             ;;
         esac
       fi
       sync_one_artifact "$event_id" 1
       ;;
     artifact-archive|artifact-purge)
+      event_id=$(printf '%s\n' "$log_line" | sed -n 's/.*"msg":"\([A-Za-z0-9_-]*\).*/\1/p')
+      [ -n "$event_id" ] || continue
+      [ -z "$store_dir" ] && store_dir=$(discover_store_dir || true)
+      [ -n "$store_dir" ] || continue
       sync_one_artifact "$event_id" 0
       ;;
   esac
-done < "$fifo"
+done <&4
 "#
     )
 }

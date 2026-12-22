@@ -5,6 +5,7 @@ pub mod config_edit;
 pub mod control;
 pub mod proxy;
 pub mod ssh;
+pub mod sync;
 pub mod verbs;
 
 use std::sync::Arc;

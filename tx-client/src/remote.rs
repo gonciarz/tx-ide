@@ -381,13 +381,9 @@ pub fn read_fresh_remote_agent_artifacts_cache(
 
 /// Atomically writes `<directory>/<host>.json`.
 pub fn write_host_cache(directory: &Path, cache: &HostCache) -> io::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let destination = host_cache_path(directory, &cache.host);
-    let temporary = directory.join(format!(".{}.{}.tmp", cache.host, std::process::id()));
     let encoded = serde_json::to_vec_pretty(cache)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    std::fs::write(&temporary, encoded)?;
-    std::fs::rename(&temporary, &destination)
+    atomic_write_bytes(&host_cache_path(directory, &cache.host), &encoded)
 }
 
 /// Atomically writes `<directory>/<host>-timeline.json`.
@@ -396,13 +392,9 @@ pub fn write_host_timeline_cache(
     host: &str,
     payload: &serde_json::Value,
 ) -> io::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let destination = host_timeline_cache_path(directory, host);
-    let temporary = directory.join(format!(".{host}-timeline.{}.tmp", std::process::id()));
     let encoded = serde_json::to_vec(payload)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    std::fs::write(&temporary, encoded)?;
-    std::fs::rename(&temporary, &destination)
+    atomic_write_bytes(&host_timeline_cache_path(directory, host), &encoded)
 }
 
 /// Removes `<directory>/<host>.json`, `<directory>/<host>-timeline.json`, and the per-host
@@ -997,6 +989,42 @@ pub fn cached_timelines(core: &TxCore) -> Vec<(String, String, serde_json::Value
     timelines
 }
 
+/// Cheap local `stat`-only fingerprint across enabled hosts' cached agent and timeline files.
+pub fn cache_fingerprint(core: &TxCore) -> u64 {
+    if !available(core) {
+        return 0;
+    }
+    let directory = cache_directory(core);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for (host_name, host) in &core.config().remotes {
+        if !host.enabled {
+            continue;
+        }
+        for path in [
+            host_cache_path(&directory, host_name),
+            host_timeline_cache_path(&directory, host_name),
+        ] {
+            let (nanos, size) = std::fs::metadata(&path)
+                .map(|metadata| {
+                    let nanos = metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map_or(0u64, |duration| duration.as_nanos() as u64);
+                    (nanos, metadata.len())
+                })
+                .unwrap_or((0, 0));
+            for value in [nanos, size] {
+                for byte in value.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+    }
+    hash
+}
+
 /// Triggers an asynchronous background refresh (`tx _remote-sync`) at most once every
 /// [`REFRESH_MIN_INTERVAL`]. Never blocks the caller, reaps any previously finished refresh child,
 /// skips spawning while a prior refresh is still running, and is a no-op when `remote` is disabled
@@ -1013,6 +1041,11 @@ pub fn trigger_refresh(core: &TxCore) {
     }
     if !available(core) || core.verb(REMOTE_SYNC_VERB).is_none() {
         return;
+    }
+    for (host_name, host) in &core.config().remotes {
+        if host.enabled {
+            ensure_artifact_watcher(core, host_name);
+        }
     }
     let directory = cache_directory(core);
     let stamp = directory.join(REFRESH_STAMP_FILE);

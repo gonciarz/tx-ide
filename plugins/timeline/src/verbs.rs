@@ -545,7 +545,11 @@ impl Verb for TimelineJson {
         } else {
             payload.to_json()
         };
-        let text = serde_json::to_string_pretty(&json_payload).map_err(failed)?;
+        let text = if options.extended {
+            serde_json::to_string(&json_payload).map_err(failed)?
+        } else {
+            serde_json::to_string_pretty(&json_payload).map_err(failed)?
+        };
         writeln!(io.stdout, "{text}").map_err(failed)?;
         Ok(0)
     }

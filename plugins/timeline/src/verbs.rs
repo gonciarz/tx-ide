@@ -33,10 +33,11 @@ const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
-       tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|open|attach-to|popup]]
+       tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]
        tx timeline health
 ";
-const PEEK_USAGE: &str = "usage: tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
+const PEEK_USAGE: &str =
+    "usage: tx timeline peek [--key NAME] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -155,7 +156,6 @@ pub fn parse_options(argv: &[String], allowed: &[&str]) -> Result<Options, Strin
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeekOptions {
     pub key: Option<String>,
-    pub interactive: bool,
     pub open: bool,
     pub detach: bool,
     pub show: Show,
@@ -164,7 +164,6 @@ pub struct PeekOptions {
 pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
     let mut options = PeekOptions {
         key: None,
-        interactive: false,
         open: false,
         detach: false,
         show: Show::Open,
@@ -173,7 +172,6 @@ pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
     let mut iter = argv.iter();
     while let Some(flag) = iter.next() {
         match flag.as_str() {
-            "--interactive" => options.interactive = true,
             "--open" => options.open = true,
             "--detach" => options.detach = true,
             "--key" => {
@@ -246,7 +244,6 @@ impl Verb for Timeline {
                 let printed = peek::open_session(
                     core,
                     options.key.as_deref(),
-                    options.interactive,
                     options.detach,
                     options.show,
                 )
@@ -256,7 +253,7 @@ impl Verb for Timeline {
                 }
                 return Ok(0);
             }
-            peek::run(core, options.key.as_deref(), options.interactive).map_err(failed)?;
+            peek::run(core, options.key.as_deref()).map_err(failed)?;
             return Ok(0);
         }
         let allowed = [

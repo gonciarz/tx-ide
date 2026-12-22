@@ -1,25 +1,26 @@
-//! Live companion session (`tx timeline peek [--key NAME] [--interactive] [--open]`): a
-//! separate `tx` process linked to the timeline's focused lane for both local agents and remote
-//! `<host>:<agent>` agents.
+//! Live companion session (`tx timeline peek [--key NAME] [--open]`): a separate `tx` process
+//! linked to the timeline's focused lane for both local agents and remote `<host>:<agent>` agents.
 //!
-//! By default it renders a clean, flicker-free live view of the focused session's conversation
-//! with the bottom Claude / Codex / Antigravity input box stripped, instant scrollback
-//! (`j`/`k`, `Ctrl-u`/`Ctrl-d`, mouse wheel, `G`), and `i`/`Enter` to drop into live interactive
-//! `tmux attach-session` whenever needed (`prefix d` returns to the stripped view). Passing
-//! `--interactive` keeps a nested `tmux attach-session` client attached at all times.
+//! Renders a clean, flicker-free stripped-text view of the focused session's conversation with
+//! the bottom Claude / Codex / Antigravity input box stripped and instant scrollback
+//! (`j`/`k`, `Ctrl-u`/`Ctrl-d`, `PageUp`/`PageDown`, mouse wheel, `g`/`G`).
+//!
+//! Focus observation and all tmux switching / sizing / capture work run off the UI thread behind
+//! a single-element latest-wins queue, so timeline navigation never waits on peek and rapid moves
+//! drop skipped lanes without building a backlog.
 
-use std::ffi::CStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
@@ -34,13 +35,17 @@ use tx_core::host::user_config::GlyphTier;
 use crate::focus::{self, FocusEntry};
 use crate::strip;
 
-const POLL_INTERVAL: Duration = Duration::from_millis(80);
-/// Brief settle delay when switching between local or already-proxied sessions during key-repeat.
-const LOCAL_DEBOUNCE: Duration = Duration::from_millis(80);
+/// How often the focus observer polls `@tx-timeline-focus`.
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How often the worker refreshes captured text for a settled live session.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(80);
+/// Main-thread UI event poll cadence for responsive scrolling and frame updates.
+const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Uniform settle window after any cursor move before switching targets, resizing `SizeHolder`,
+/// or updating `@tx-shows` (coalesces both key-repeat and rapid manual taps).
+const SETTLE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Longer dwell before opening a brand-new SSH remote proxy for an unproxied remote lane.
 const REMOTE_OPEN_DWELL: Duration = Duration::from_millis(350);
-const SWITCH_RETRY_DELAY: Duration = Duration::from_millis(30);
-const DETACH_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MOUSE_WHEEL_LINES: usize = 3;
 const FOCUS_IN_BYTES: &str = "1b 5b 49";
 
@@ -65,20 +70,8 @@ fn install_signal_handlers() {
     }
 }
 
-fn stdin_tty_path() -> Option<String> {
-    // SAFETY: `ttyname` returns a pointer to a static NUL-terminated path or null.
-    let pointer = unsafe { libc::ttyname(libc::STDIN_FILENO) };
-    if pointer.is_null() {
-        return None;
-    }
-    // SAFETY: non-null return from `ttyname` is a valid C string.
-    let text = unsafe { CStr::from_ptr(pointer) }.to_str().ok()?;
-    (!text.is_empty()).then(|| text.to_owned())
-}
-
-/// Terminal guard active ONLY while the follower itself owns the TTY (stripped viewer or status
-/// screens). Dropping it restores cooked mode and leaves the alternate screen cleanly before
-/// handing the TTY to a child `tmux attach-session`.
+/// Terminal guard active for the lifetime of the text viewer. Dropping it restores cooked mode
+/// and leaves the alternate screen cleanly.
 struct ViewerTerminal;
 
 impl ViewerTerminal {
@@ -156,14 +149,10 @@ impl Drop for PaneCleanup<'_> {
 
 /// Background proxy opener result for an unproxied `<host>:<agent>` lane.
 struct PendingProxy {
-    target: String,
+    generation: u64,
+    entry: FocusEntry,
+    changed_at: Instant,
     receiver: Receiver<Result<String, String>>,
-}
-
-/// Active child `tmux attach-session` running in the foreground of this pane's TTY.
-struct ActiveAttach {
-    child: Child,
-    session: String,
 }
 
 struct SizeHolder {
@@ -206,11 +195,209 @@ impl Drop for SizeHolder {
     }
 }
 
+fn focus_identity(entry: Option<&FocusEntry>) -> Option<(&str, &str)> {
+    entry.map(|item| (item.sid.as_str(), item.name.as_str()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingSelection {
+    generation: u64,
+    entry: Option<FocusEntry>,
+    changed_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewerViewport {
+    columns: usize,
+    rows: usize,
+    deep_scrollback: bool,
+    size_reclaim_generation: u64,
+}
+
+struct SelectionQueueState {
+    initialized: bool,
+    latest: Option<FocusEntry>,
+    generation: u64,
+    changed_at: Instant,
+    pending: Option<PendingSelection>,
+    viewport: ViewerViewport,
+    viewport_dirty: bool,
+    closed: bool,
+}
+
+/// Single-element latest-wins queue linking the focus observer and UI viewport to the async
+/// switcher worker. Queue depth is strictly <= 1: every newer selection overwrites any pending
+/// switch request and bumps `generation` so in-flight work for a skipped lane aborts immediately.
+struct SelectionQueue {
+    lock: Mutex<SelectionQueueState>,
+    signal: Condvar,
+}
+
+impl SelectionQueue {
+    fn new(columns: usize, rows: usize) -> Self {
+        Self {
+            lock: Mutex::new(SelectionQueueState {
+                initialized: false,
+                latest: None,
+                generation: 0,
+                changed_at: Instant::now(),
+                pending: None,
+                viewport: ViewerViewport {
+                    columns,
+                    rows,
+                    deep_scrollback: false,
+                    size_reclaim_generation: 0,
+                },
+                viewport_dirty: false,
+                closed: false,
+            }),
+            signal: Condvar::new(),
+        }
+    }
+
+    /// Records the latest observed focus. Overwrites any unstarted pending selection so skipped
+    /// lanes are dropped immediately rather than queued.
+    fn observe(&self, entry: Option<FocusEntry>, now: Instant) {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        if state.initialized && state.latest == entry {
+            return;
+        }
+        let identity_changed =
+            !state.initialized || focus_identity(entry.as_ref()) != focus_identity(state.latest.as_ref());
+        state.initialized = true;
+        if identity_changed {
+            state.generation += 1;
+            state.changed_at = now;
+        }
+        state.latest = entry.clone();
+        state.pending = Some(PendingSelection {
+            generation: state.generation,
+            entry,
+            changed_at: state.changed_at,
+        });
+        self.signal.notify_all();
+    }
+
+    #[cfg(test)]
+    fn current_generation(&self) -> u64 {
+        self.lock.lock().expect("selection queue lock").generation
+    }
+
+    fn is_superseded(&self, generation: u64) -> bool {
+        let state = self.lock.lock().expect("selection queue lock");
+        state.closed || state.generation != generation
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock.lock().expect("selection queue lock").closed
+    }
+
+    fn update_viewport(
+        &self,
+        columns: usize,
+        rows: usize,
+        deep_scrollback: bool,
+        reclaim_size: bool,
+    ) {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        let changed = state.viewport.columns != columns
+            || state.viewport.rows != rows
+            || state.viewport.deep_scrollback != deep_scrollback
+            || reclaim_size;
+        if !changed {
+            return;
+        }
+        state.viewport.columns = columns;
+        state.viewport.rows = rows;
+        state.viewport.deep_scrollback = deep_scrollback;
+        if reclaim_size {
+            state.viewport.size_reclaim_generation += 1;
+        }
+        state.viewport_dirty = true;
+        self.signal.notify_all();
+    }
+
+    fn viewport(&self) -> ViewerViewport {
+        self.lock.lock().expect("selection queue lock").viewport
+    }
+
+    fn take_viewport_dirty(&self) -> bool {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        std::mem::take(&mut state.viewport_dirty)
+    }
+
+    /// Takes the single pending selection if its settle window has elapsed (or immediately before
+    /// any target has been shown). Otherwise returns the remaining time until it becomes ready.
+    fn take_ready(
+        &self,
+        has_shown_once: bool,
+        now: Instant,
+    ) -> Result<PendingSelection, Option<Duration>> {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        let Some(pending) = state.pending.as_ref() else {
+            return Err(None);
+        };
+        if !has_shown_once {
+            return Ok(state.pending.take().expect("pending selection present"));
+        }
+        let elapsed = now.saturating_duration_since(pending.changed_at);
+        if elapsed >= SETTLE_DEBOUNCE {
+            return Ok(state.pending.take().expect("pending selection present"));
+        }
+        Err(Some(SETTLE_DEBOUNCE - elapsed))
+    }
+
+    /// Waits up to `duration` unless a new selection, viewport change, or close arrives first.
+    fn wait_for_change(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let state = self.lock.lock().expect("selection queue lock");
+        if state.closed || state.viewport_dirty {
+            return;
+        }
+        let _ = self
+            .signal
+            .wait_timeout(state, duration)
+            .expect("selection queue wait");
+    }
+
+    /// Sleeps the focus observer up to `duration`, waking immediately on `close()`.
+    fn wait_observer(&self, duration: Duration) -> bool {
+        let state = self.lock.lock().expect("selection queue lock");
+        if state.closed {
+            return false;
+        }
+        let (state, _) = self
+            .signal
+            .wait_timeout(state, duration)
+            .expect("selection queue observer wait");
+        !state.closed
+    }
+
+    fn close(&self) {
+        let mut state = self.lock.lock().expect("selection queue lock");
+        state.closed = true;
+        self.signal.notify_all();
+    }
+}
+
+enum ViewContent {
+    Lines {
+        session: String,
+        lines: Vec<String>,
+    },
+    Status {
+        title: String,
+        detail: String,
+        hint: String,
+    },
+}
+
 /// Creates (or reuses) the managed `timeline-peek[-<key>]` `tx` session and optionally shows it.
 pub fn open_session(
     core: &TxCore,
     key: Option<&str>,
-    interactive: bool,
     detach: bool,
     show: Show,
 ) -> Result<Option<String>, String> {
@@ -223,9 +410,6 @@ pub fn open_session(
         arguments.extend(["timeline".to_owned(), "peek".to_owned()]);
         if let Some(channel) = normalized_key {
             arguments.extend(["--key".to_owned(), channel.to_owned()]);
-        }
-        if interactive {
-            arguments.push("--interactive".to_owned());
         }
         let program = tx_core::sdk::tx_bin().to_string_lossy().into_owned();
         views::open(
@@ -269,15 +453,13 @@ pub fn open_session(
     Ok(Some(session_name))
 }
 
-/// Runs the foreground follower loop in the current pane/terminal.
-pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()> {
+/// Runs the foreground stripped-text follower loop in the current pane/terminal.
+pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
     install_signal_handlers();
 
     let ui = Ui::from_core(core);
     let own_pane = ui.current_pane_id();
     let own_session = ui.current_session_name();
-    let own_tty =
-        stdin_tty_path().or_else(|| ui.display_message("#{pane_tty}", own_pane.as_deref()));
 
     let tx_program = tx_core::sdk::tx_bin();
     let tx_arguments = core.config().cli_arguments();
@@ -314,298 +496,260 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
         owns_peek_session,
     };
 
-    let mut state = PeekState {
-        ui: &ui,
-        key,
-        always_interactive: interactive,
-        own_tty,
-        own_session,
-        owns_peek_session,
-        tx_program,
-        tx_arguments,
-        channel_label,
-        active: None,
-        viewer_terminal: None,
-        published_target: None,
-        last_seen_focus: None,
-        focus_changed_at: None,
-        has_shown_once: false,
-        detached_focus_key: None,
-        pending_proxy: None,
-        remote_error: None,
-        last_frame: None,
-        size_holder: None,
-        held_size: None,
+    let _viewer_terminal = ViewerTerminal::enter()?;
+    let (columns, rows) = terminal_dimensions();
+    let queue = Arc::new(SelectionQueue::new(columns, rows));
+    let (content_sender, content_receiver) = mpsc::channel();
+
+    let observer_queue = Arc::clone(&queue);
+    let observer_ui = ui.clone();
+    let observer_key = key.map(str::to_owned);
+    let observer_handle = thread::spawn(move || {
+        run_focus_observer(observer_ui, observer_key, observer_queue);
+    });
+
+    let worker_queue = Arc::clone(&queue);
+    let worker_ui = ui.clone();
+    let worker_handle = thread::spawn(move || {
+        let mut worker = PeekWorker {
+            ui: worker_ui,
+            queue: worker_queue,
+            sender: content_sender,
+            own_session,
+            owns_peek_session,
+            tx_program,
+            tx_arguments,
+            channel_label,
+            published_target: None,
+            has_shown_once: false,
+            pending_proxy: None,
+            remote_error: None,
+            waiting_remote: None,
+            size_holder: None,
+            held_size: None,
+            displayed_session: None,
+            displayed_generation: 0,
+        };
+        worker.run();
+    });
+
+    let mut viewer = PeekViewer {
+        queue: Arc::clone(&queue),
+        content_receiver,
+        current_content: None,
         displayed_session: None,
         scroll_offset: 0,
+        last_frame: None,
     };
 
-    while !STOP_REQUESTED.load(Ordering::SeqCst) {
-        if state.step()? {
+    let result = viewer.run();
+
+    queue.close();
+    let _ = observer_handle.join();
+    let _ = worker_handle.join();
+    result
+}
+
+fn run_focus_observer(ui: Ui, key: Option<String>, queue: Arc<SelectionQueue>) {
+    loop {
+        if STOP_REQUESTED.load(Ordering::SeqCst) || queue.is_closed() {
+            break;
+        }
+        let entry = focus::read(&ui, key.as_deref());
+        queue.observe(entry, Instant::now());
+        if !queue.wait_observer(FOCUS_POLL_INTERVAL) {
             break;
         }
     }
-
-    state.detach_active();
-    state.viewer_terminal = None;
-    Ok(())
 }
 
-struct PeekState<'a> {
-    ui: &'a Ui,
-    key: Option<&'a str>,
-    always_interactive: bool,
-    own_tty: Option<String>,
+struct WaitingRemote {
+    generation: u64,
+    entry: FocusEntry,
+    changed_at: Instant,
+}
+
+struct PeekWorker {
+    ui: Ui,
+    queue: Arc<SelectionQueue>,
+    sender: Sender<ViewContent>,
     own_session: Option<String>,
     owns_peek_session: bool,
     tx_program: PathBuf,
     tx_arguments: Vec<String>,
     channel_label: String,
-    active: Option<ActiveAttach>,
-    viewer_terminal: Option<ViewerTerminal>,
     published_target: Option<String>,
-    last_seen_focus: Option<FocusEntry>,
-    focus_changed_at: Option<Instant>,
     has_shown_once: bool,
-    /// Set when the operator detaches (`prefix d`) in `--interactive` mode so we don't loop back.
-    detached_focus_key: Option<(String, String)>,
     pending_proxy: Option<PendingProxy>,
     remote_error: Option<(String, String)>,
-    last_frame: Option<String>,
+    waiting_remote: Option<WaitingRemote>,
     size_holder: Option<SizeHolder>,
-    held_size: Option<(String, usize, usize)>,
+    held_size: Option<(String, usize, usize, u64)>,
     displayed_session: Option<String>,
-    scroll_offset: usize,
+    displayed_generation: u64,
 }
 
-impl PeekState<'_> {
-    /// One tick of the supervisor loop. Returns `Ok(true)` when the operator asked to quit.
-    fn step(&mut self) -> io::Result<bool> {
-        // 1. Check whether an active nested tmux client exited on its own.
-        if let Some(exited_session) = self.poll_active_exit()? {
-            if self.always_interactive {
-                self.clear_shows();
-                if self.ui.has_session(&exited_session)
-                    && let Some(focus) = &self.last_seen_focus
-                {
-                    self.detached_focus_key = Some((focus.sid.clone(), focus.name.clone()));
+impl PeekWorker {
+    fn run(&mut self) {
+        let mut next_capture = Instant::now();
+        while !STOP_REQUESTED.load(Ordering::SeqCst) && !self.queue.is_closed() {
+            if let Some(completed) = self.poll_pending_proxy()
+                && !self.queue.is_superseded(completed.generation)
+            {
+                self.apply_selection(completed);
+                next_capture = Instant::now() + CAPTURE_INTERVAL;
+                continue;
+            }
+
+            let now = Instant::now();
+            let pending_wait = match self.queue.take_ready(self.has_shown_once, now) {
+                Ok(selection) => {
+                    self.waiting_remote = None;
+                    self.pending_proxy = None;
+                    self.remote_error = None;
+                    self.apply_selection(selection);
+                    next_capture = Instant::now() + CAPTURE_INTERVAL;
+                    continue;
+                }
+                Err(remaining) => remaining,
+            };
+
+            let remote_wait = if let Some(waiting) = &self.waiting_remote {
+                if self.queue.is_superseded(waiting.generation) {
+                    self.waiting_remote = None;
+                    self.pending_proxy = None;
+                    None
+                } else {
+                    let elapsed = now.saturating_duration_since(waiting.changed_at);
+                    if elapsed >= REMOTE_OPEN_DWELL {
+                        let ready = self.waiting_remote.take().expect("waiting remote");
+                        self.apply_selection(PendingSelection {
+                            generation: ready.generation,
+                            entry: Some(ready.entry),
+                            changed_at: ready.changed_at,
+                        });
+                        next_capture = Instant::now() + CAPTURE_INTERVAL;
+                        continue;
+                    }
+                    Some(REMOTE_OPEN_DWELL - elapsed)
                 }
             } else {
-                // Returning from an on-demand interactive escape hatch (`i`/`Enter`) back into
-                // the clean stripped-text viewer.
-                self.last_frame = None;
+                None
+            };
+
+            let viewport_dirty = self.queue.take_viewport_dirty();
+            if let Some(session) = self.displayed_session.clone()
+                && pending_wait.is_none()
+                && self.waiting_remote.is_none()
+                && (viewport_dirty || now >= next_capture)
+            {
+                self.refresh_displayed(&session, self.displayed_generation);
+                next_capture = Instant::now() + CAPTURE_INTERVAL;
+                continue;
             }
-        }
 
-        // 2. Poll any in-flight background remote proxy creation.
-        self.poll_pending_proxy();
-
-        // 3. Read the shared focus key from tmux.
-        let current_focus = focus::read(self.ui, self.key);
-        if current_focus != self.last_seen_focus {
-            let previous_identity = self
-                .last_seen_focus
-                .as_ref()
-                .map(|entry| (entry.sid.clone(), entry.name.clone()));
-            let next_identity = current_focus
-                .as_ref()
-                .map(|entry| (entry.sid.clone(), entry.name.clone()));
-            if previous_identity != next_identity {
-                self.detached_focus_key = None;
-                self.pending_proxy = None;
-                self.remote_error = None;
-                self.scroll_offset = 0;
-                self.focus_changed_at = Some(Instant::now());
+            let mut wait = CAPTURE_INTERVAL;
+            if let Some(remaining) = pending_wait {
+                wait = wait.min(remaining);
             }
-            self.last_seen_focus = current_focus;
-        }
-
-        // 4. Reconcile active attachment / stripped capture view / status screen with focus.
-        self.reconcile()?;
-        if self.displayed_session.is_none() || self.active.is_some() {
-            self.size_holder = None;
-            self.held_size = None;
-        }
-
-        // 5. Wait for the next tick (handling viewer input only when no child tmux owns stdin).
-        if self.active.is_some() {
-            thread::sleep(POLL_INTERVAL);
-            return Ok(false);
-        }
-
-        self.ensure_viewer_terminal()?;
-        if event::poll(POLL_INTERVAL)? {
-            if self.handle_viewer_event(event::read()?)? {
-                return Ok(true);
+            if let Some(remaining) = remote_wait {
+                wait = wait.min(remaining);
             }
-            while self.active.is_none() && event::poll(Duration::ZERO)? {
-                if self.handle_viewer_event(event::read()?)? {
-                    return Ok(true);
-                }
+            if self.displayed_session.is_some() && self.waiting_remote.is_none() {
+                wait = wait.min(next_capture.saturating_duration_since(Instant::now()));
             }
+            self.queue.wait_for_change(wait);
         }
-        Ok(false)
+        self.release_size_holder();
     }
 
-    fn handle_viewer_event(&mut self, incoming: Event) -> io::Result<bool> {
-        let (_, rows) = terminal_dimensions();
-        let half_page = (rows / 2).max(1);
-        if incoming != Event::FocusLost {
-            self.held_size = None;
-        }
-        match incoming {
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Char('q') => return Ok(true),
-                    KeyCode::Char('c') if control => return Ok(true),
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(1);
-                    }
-                    KeyCode::Char('d') if control => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
-                    }
-                    KeyCode::Char('u') if control => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
-                    }
-                    KeyCode::PageDown => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
-                    }
-                    KeyCode::PageUp => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
-                    }
-                    KeyCode::Char('G') => self.scroll_offset = 0,
-                    KeyCode::Char('g') => self.scroll_offset = usize::MAX / 2,
-                    KeyCode::Char('i') | KeyCode::Enter => {
-                        if self.always_interactive && self.detached_focus_key.is_some() {
-                            self.detached_focus_key = None;
-                            self.focus_changed_at = None;
-                        } else if let Some(target) = self.displayed_session.clone()
-                            && self.ui.has_session(&target)
-                        {
-                            self.attach_or_switch(&target)?;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => {
-                    self.scroll_offset = self.scroll_offset.saturating_add(MOUSE_WHEEL_LINES);
-                }
-                MouseEventKind::ScrollDown => {
-                    self.scroll_offset = self.scroll_offset.saturating_sub(MOUSE_WHEEL_LINES);
-                }
-                _ => {}
-            },
-            Event::Resize(_, _) => {
-                self.last_frame = None;
-            }
-            _ => {}
-        }
-        Ok(false)
-    }
-
-    fn ensure_viewer_terminal(&mut self) -> io::Result<()> {
-        if self.viewer_terminal.is_none() {
-            self.viewer_terminal = ViewerTerminal::enter()?;
-            self.last_frame = None;
-        }
-        Ok(())
-    }
-
-    fn poll_active_exit(&mut self) -> io::Result<Option<String>> {
-        let Some(active) = self.active.as_mut() else {
-            return Ok(None);
-        };
-        match active.child.try_wait()? {
-            Some(_) => {
-                let session = active.session.clone();
-                self.active = None;
-                self.last_frame = None;
-                Ok(Some(session))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn poll_pending_proxy(&mut self) {
-        let Some(pending) = &self.pending_proxy else {
-            return;
-        };
+    fn poll_pending_proxy(&mut self) -> Option<PendingSelection> {
+        let pending = self.pending_proxy.as_ref()?;
         match pending.receiver.try_recv() {
             Ok(Ok(_session)) => {
-                self.pending_proxy = None;
+                let completed = self.pending_proxy.take().expect("pending proxy");
                 self.remote_error = None;
+                Some(PendingSelection {
+                    generation: completed.generation,
+                    entry: Some(completed.entry),
+                    changed_at: completed.changed_at,
+                })
             }
             Ok(Err(error)) => {
-                let target = pending.target.clone();
-                self.pending_proxy = None;
-                self.remote_error = Some((target, error));
+                let completed = self.pending_proxy.take().expect("pending proxy");
+                self.remote_error = Some((completed.entry.name.clone(), error));
+                Some(PendingSelection {
+                    generation: completed.generation,
+                    entry: Some(completed.entry),
+                    changed_at: completed.changed_at,
+                })
             }
-            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                let target = pending.target.clone();
-                self.pending_proxy = None;
-                self.remote_error = Some((target, "remote proxy opener aborted".to_owned()));
+                let completed = self.pending_proxy.take().expect("pending proxy");
+                self.remote_error = Some((
+                    completed.entry.name.clone(),
+                    "remote proxy opener aborted".to_owned(),
+                ));
+                Some(PendingSelection {
+                    generation: completed.generation,
+                    entry: Some(completed.entry),
+                    changed_at: completed.changed_at,
+                })
             }
         }
     }
 
-    fn reconcile(&mut self) -> io::Result<()> {
-        let Some(entry) = self.last_seen_focus.clone() else {
-            self.detach_active();
-            self.displayed_session = None;
-            self.clear_shows();
-            self.draw_status(
-                &self.channel_label.clone(),
-                "waiting for timeline focus",
-                "move cursor in tx timeline (or prefix+T)  ·  q quit",
-            )?;
-            return Ok(());
-        };
-
-        let focus_identity = (entry.sid.clone(), entry.name.clone());
-        if self.always_interactive && self.detached_focus_key.as_ref() == Some(&focus_identity) {
-            self.detach_active();
-            self.displayed_session = None;
-            self.publish_shows_entry(&entry);
-            self.draw_status(
-                &entry.name,
-                "detached",
-                "Enter re-attach  ·  move cursor in timeline  ·  q quit",
-            )?;
-            return Ok(());
+    fn apply_selection(&mut self, selection: PendingSelection) {
+        let generation = selection.generation;
+        if self.queue.is_superseded(generation) {
+            return;
         }
 
-        if !entry.live {
-            self.detach_active();
+        let Some(entry) = selection.entry else {
             self.displayed_session = None;
-            self.publish_shows_entry(&entry);
+            self.release_size_holder();
+            self.send_status(
+                self.channel_label.clone(),
+                "waiting for timeline focus".to_owned(),
+                "move cursor in tx timeline (or prefix+T)  ·  q quit".to_owned(),
+            );
+            if !self.queue.is_superseded(generation) {
+                self.clear_shows();
+            }
+            return;
+        };
+
+        if !entry.live {
+            self.displayed_session = None;
+            self.has_shown_once = true;
+            self.release_size_holder();
             let detail = if entry.meta.is_empty() {
                 "ended".to_owned()
             } else {
                 format!("ended  ·  {}", entry.meta)
             };
-            self.draw_status(
-                &entry.name,
-                &detail,
-                "j/k in timeline  ·  A artifacts  ·  q quit",
-            )?;
-            return Ok(());
+            self.send_status(
+                entry.name.clone(),
+                detail,
+                "j/k in timeline  ·  A artifacts  ·  q quit".to_owned(),
+            );
+            if !self.queue.is_superseded(generation) {
+                self.publish_shows_entry(&entry);
+            }
+            return;
         }
 
-        // Resolve local vs remote session uniformly.
         if let Some((host, agent)) = tx_client::remote::split_target(&entry.name) {
             let proxy_session = tx_client::remote::proxy_session_name(host, agent);
             if self.ui.has_session(&proxy_session) {
-                if self.ready_for_local_switch() {
-                    self.show_target(&proxy_session)?;
+                if !self.queue.is_superseded(generation) {
+                    self.show_live_session(&proxy_session, generation);
                 }
-                return Ok(());
+                return;
+            }
+            if self.queue.is_superseded(generation) {
+                return;
             }
 
             if let Some(reason) = self
@@ -614,101 +758,132 @@ impl PeekState<'_> {
                 .filter(|(failed_target, _)| failed_target == &entry.name)
                 .map(|(_, reason)| reason.clone())
             {
-                self.detach_active();
                 self.displayed_session = None;
-                self.publish_shows_entry(&entry);
-                self.draw_status(&entry.name, &reason, "move cursor in timeline  ·  q quit")?;
-                return Ok(());
+                self.has_shown_once = true;
+                self.release_size_holder();
+                self.send_status(
+                    entry.name.clone(),
+                    reason,
+                    "move cursor in timeline  ·  q quit".to_owned(),
+                );
+                if !self.queue.is_superseded(generation) {
+                    self.publish_shows_entry(&entry);
+                }
+                return;
             }
 
-            let elapsed = self
-                .focus_changed_at
-                .map_or(REMOTE_OPEN_DWELL, |since| since.elapsed());
+            let elapsed = Instant::now().saturating_duration_since(selection.changed_at);
             if elapsed < REMOTE_OPEN_DWELL {
-                return Ok(());
+                self.waiting_remote = Some(WaitingRemote {
+                    generation,
+                    entry,
+                    changed_at: selection.changed_at,
+                });
+                return;
             }
 
-            self.detach_active();
             self.displayed_session = None;
+            self.has_shown_once = true;
+            self.release_size_holder();
+            self.send_status(
+                entry.name.clone(),
+                "connecting remote proxy...".to_owned(),
+                "move cursor in timeline to cancel  ·  q quit".to_owned(),
+            );
+            if self.queue.is_superseded(generation) {
+                return;
+            }
             self.publish_shows_entry(&entry);
-            self.draw_status(
-                &entry.name,
-                "connecting remote proxy...",
-                "move cursor in timeline to cancel  ·  q quit",
-            )?;
-
+            if self.queue.is_superseded(generation) {
+                return;
+            }
             if self
                 .pending_proxy
                 .as_ref()
-                .is_none_or(|pending| pending.target != entry.name)
+                .is_none_or(|pending| pending.entry.name != entry.name)
             {
-                self.start_remote_proxy(&entry.name);
+                self.start_remote_proxy(generation, entry, selection.changed_at);
             }
-            return Ok(());
+            return;
         }
 
         // Local agent session.
         if !self.ui.has_session(&entry.name) {
-            self.detach_active();
+            if self.queue.is_superseded(generation) {
+                return;
+            }
             self.displayed_session = None;
-            self.publish_shows_entry(&entry);
-            self.draw_status(
-                &entry.name,
-                "session not running",
-                "move cursor in timeline  ·  q quit",
-            )?;
-            return Ok(());
+            self.has_shown_once = true;
+            self.release_size_holder();
+            self.send_status(
+                entry.name.clone(),
+                "session not running".to_owned(),
+                "move cursor in timeline  ·  q quit".to_owned(),
+            );
+            if !self.queue.is_superseded(generation) {
+                self.publish_shows_entry(&entry);
+            }
+            return;
         }
 
-        if self.ready_for_local_switch() {
-            self.show_target(&entry.name)?;
+        if !self.queue.is_superseded(generation) {
+            self.show_live_session(&entry.name, generation);
         }
-        Ok(())
     }
 
-    fn show_target(&mut self, target_session: &str) -> io::Result<()> {
+    fn show_live_session(&mut self, target_session: &str, generation: u64) {
         if self.own_session.as_deref() == Some(target_session) {
-            self.detach_active();
             self.displayed_session = None;
-            self.clear_shows();
-            self.draw_status(
-                target_session,
-                "cannot peek own session",
-                "move cursor in timeline  ·  q quit",
-            )?;
-            return Ok(());
+            self.has_shown_once = true;
+            self.release_size_holder();
+            self.send_status(
+                target_session.to_owned(),
+                "cannot peek own session".to_owned(),
+                "move cursor in timeline  ·  q quit".to_owned(),
+            );
+            if !self.queue.is_superseded(generation) {
+                self.clear_shows();
+            }
+            return;
         }
 
-        if self.always_interactive || self.active.is_some() {
-            return self.attach_or_switch(target_session);
-        }
-
-        self.render_stripped_target(target_session)
-    }
-
-    fn render_stripped_target(&mut self, target_session: &str) -> io::Result<()> {
-        self.ensure_viewer_terminal()?;
-        if self.displayed_session.as_deref() != Some(target_session) {
-            self.displayed_session = Some(target_session.to_owned());
-            self.scroll_offset = 0;
-            self.last_frame = None;
-        }
-        self.publish_shows(target_session);
+        self.displayed_session = Some(target_session.to_owned());
+        self.displayed_generation = generation;
         self.has_shown_once = true;
 
-        let (columns, rows) = terminal_dimensions();
-        if columns == 0 || rows == 0 {
-            return Ok(());
+        self.refresh_displayed(target_session, generation);
+
+        if !self.queue.is_superseded(generation) {
+            self.publish_shows(target_session);
+        }
+    }
+
+    fn refresh_displayed(&mut self, target_session: &str, generation: u64) {
+        if self.queue.is_superseded(generation) {
+            return;
+        }
+        let viewport = self.queue.viewport();
+        if viewport.columns == 0 || viewport.rows == 0 {
+            return;
         }
 
-        self.hold_size(target_session, columns, rows);
+        self.hold_size(
+            target_session,
+            viewport.columns,
+            viewport.rows,
+            viewport.size_reclaim_generation,
+        );
 
-        let scrollback_start = if self.scroll_offset > 0 {
+        if self.queue.is_superseded(generation) {
+            return;
+        }
+
+        let scrollback_start = if viewport.deep_scrollback {
             "-2000"
         } else {
             "-300"
         };
-        let Ok(captured) = self.ui.run(&[
+        let captured = match self.ui.run(&[
             "capture-pane",
             "-p",
             "-e",
@@ -717,58 +892,46 @@ impl PeekState<'_> {
             scrollback_start,
             "-t",
             &format!("={target_session}:"),
-        ]) else {
-            return Ok(());
+        ]) {
+            Ok(output) => output,
+            Err(_) => {
+                if !self.queue.is_superseded(generation) && !self.ui.has_session(target_session) {
+                    self.displayed_session = None;
+                    self.release_size_holder();
+                    self.send_status(
+                        target_session.to_owned(),
+                        "session not running".to_owned(),
+                        "move cursor in timeline  ·  q quit".to_owned(),
+                    );
+                }
+                return;
+            }
         };
 
+        if self.queue.is_superseded(generation) {
+            return;
+        }
+
         let lines = strip::prepare_lines(&captured);
-        let max_scroll = lines.len().saturating_sub(rows);
-        if self.scroll_offset > max_scroll {
-            self.scroll_offset = max_scroll;
-        }
-
-        let mut frame = String::with_capacity(columns * rows + 256);
-        frame.push_str("\x1b[H");
-        if self.scroll_offset == 0 {
-            let start = lines.len().saturating_sub(rows);
-            for row_index in 0..rows {
-                if let Some(line) = lines.get(start + row_index) {
-                    frame.push_str(&strip::clip_ansi(line, columns));
-                }
-                frame.push_str("\x1b[0m\x1b[K");
-                if row_index + 1 < rows {
-                    frame.push_str("\r\n");
-                }
-            }
-        } else {
-            let content_rows = rows.saturating_sub(1);
-            let end = lines.len().saturating_sub(self.scroll_offset);
-            let start = end.saturating_sub(content_rows);
-            for row_index in 0..content_rows {
-                if let Some(line) = lines.get(start + row_index) {
-                    frame.push_str(&strip::clip_ansi(line, columns));
-                }
-                frame.push_str("\x1b[0m\x1b[K\r\n");
-            }
-            let bar = format!(
-                "  ↑ {} lines  ·  G live  ·  i interact  ·  q quit",
-                self.scroll_offset
-            );
-            frame.push_str("\x1b[2m");
-            frame.push_str(&strip::clip_ansi(&bar, columns));
-            frame.push_str("\x1b[0m\x1b[K");
-        }
-
-        self.write_frame(frame)
+        let _ = self.sender.send(ViewContent::Lines {
+            session: target_session.to_owned(),
+            lines,
+        });
     }
 
-    fn hold_size(&mut self, session: &str, columns: usize, rows: usize) {
-        let size = (session.to_owned(), columns, rows);
+    fn hold_size(
+        &mut self,
+        session: &str,
+        columns: usize,
+        rows: usize,
+        reclaim_generation: u64,
+    ) {
+        let size = (session.to_owned(), columns, rows, reclaim_generation);
         if self.held_size.as_ref() == Some(&size) {
             return;
         }
         if self.size_holder.is_none() {
-            self.size_holder = SizeHolder::attach(self.ui, session).ok();
+            self.size_holder = SizeHolder::attach(&self.ui, session).ok();
         }
         let held = self
             .size_holder
@@ -781,20 +944,17 @@ impl PeekState<'_> {
         }
     }
 
-    fn ready_for_local_switch(&self) -> bool {
-        if !self.has_shown_once {
-            return true;
-        }
-        self.focus_changed_at
-            .is_none_or(|since| since.elapsed() >= LOCAL_DEBOUNCE)
+    fn release_size_holder(&mut self) {
+        self.size_holder = None;
+        self.held_size = None;
     }
 
-    fn start_remote_proxy(&mut self, target: &str) {
+    fn start_remote_proxy(&mut self, generation: u64, entry: FocusEntry, changed_at: Instant) {
         let (sender, receiver) = mpsc::channel();
         let worker_ui = self.ui.clone();
         let tx_program = self.tx_program.clone();
         let tx_arguments = self.tx_arguments.clone();
-        let target_owned = target.to_owned();
+        let target_owned = entry.name.clone();
         thread::spawn(move || {
             let result = tx_client::remote::ensure_proxy_via(
                 &worker_ui,
@@ -805,85 +965,11 @@ impl PeekState<'_> {
             let _ = sender.send(result);
         });
         self.pending_proxy = Some(PendingProxy {
-            target: target.to_owned(),
+            generation,
+            entry,
+            changed_at,
             receiver,
         });
-    }
-
-    fn attach_or_switch(&mut self, target_session: &str) -> io::Result<()> {
-        if let Some(active) = &self.active
-            && active.session == target_session
-        {
-            return Ok(());
-        }
-
-        if self.active.is_some()
-            && let Some(tty) = self.own_tty.clone()
-        {
-            let target_flag = format!("={target_session}");
-            let switched = self
-                .ui
-                .run(&["switch-client", "-c", &tty, "-t", &target_flag])
-                .is_ok()
-                || {
-                    thread::sleep(SWITCH_RETRY_DELAY);
-                    self.ui
-                        .run(&["switch-client", "-c", &tty, "-t", &target_flag])
-                        .is_ok()
-                };
-            if switched {
-                if let Some(active) = self.active.as_mut() {
-                    active.session = target_session.to_owned();
-                }
-                self.displayed_session = Some(target_session.to_owned());
-                self.publish_shows(target_session);
-                return Ok(());
-            }
-            self.detach_active();
-        }
-
-        // Restore cooked terminal mode and leave alt-screen before handing the TTY to tmux.
-        self.viewer_terminal = None;
-        self.last_frame = None;
-        let child = self
-            .ui
-            .command(&["attach-session", "-t", &format!("={target_session}")])
-            .env_remove("TMUX")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-
-        self.active = Some(ActiveAttach {
-            child,
-            session: target_session.to_owned(),
-        });
-        self.displayed_session = Some(target_session.to_owned());
-        self.has_shown_once = true;
-        self.publish_shows(target_session);
-        Ok(())
-    }
-
-    fn detach_active(&mut self) {
-        let Some(mut active) = self.active.take() else {
-            return;
-        };
-        if let Some(tty) = self.own_tty.as_deref() {
-            self.ui.quiet(&["detach-client", "-t", tty]);
-        }
-        let deadline = Instant::now() + DETACH_WAIT_TIMEOUT;
-        loop {
-            match active.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = active.child.kill();
-                    let _ = active.child.wait();
-                    break;
-                }
-                Ok(None) => thread::sleep(Duration::from_millis(15)),
-            }
-        }
-        self.last_frame = None;
     }
 
     fn publish_shows_entry(&mut self, entry: &FocusEntry) {
@@ -917,16 +1003,189 @@ impl PeekState<'_> {
         if self.owns_peek_session
             && let Some(session) = self.own_session.as_deref()
         {
-            unset_session_option(self.ui, session, SHOWS_OPTION);
+            unset_session_option(&self.ui, session, SHOWS_OPTION);
         }
         self.ui.refresh_labels();
     }
 
-    fn draw_status(&mut self, title: &str, detail: &str, hint: &str) -> io::Result<()> {
-        self.ensure_viewer_terminal()?;
-        let frame = format!(
-            "\x1b[0m\x1b[2J\x1b[H\r\n  \x1b[1m{title}\x1b[0m\r\n  \x1b[2m{detail}\x1b[0m\r\n\r\n  \x1b[2m{hint}\x1b[0m\r\n"
+    fn send_status(&self, title: String, detail: String, hint: String) {
+        let _ = self.sender.send(ViewContent::Status {
+            title,
+            detail,
+            hint,
+        });
+    }
+}
+
+struct PeekViewer {
+    queue: Arc<SelectionQueue>,
+    content_receiver: Receiver<ViewContent>,
+    current_content: Option<ViewContent>,
+    displayed_session: Option<String>,
+    scroll_offset: usize,
+    last_frame: Option<String>,
+}
+
+impl PeekViewer {
+    fn run(&mut self) -> io::Result<()> {
+        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            let mut content_updated = false;
+            while let Ok(content) = self.content_receiver.try_recv() {
+                match &content {
+                    ViewContent::Lines { session, .. } => {
+                        if self.displayed_session.as_deref() != Some(session.as_str()) {
+                            self.displayed_session = Some(session.clone());
+                            self.scroll_offset = 0;
+                            self.last_frame = None;
+                        }
+                    }
+                    ViewContent::Status { .. } => {
+                        self.displayed_session = None;
+                        self.scroll_offset = 0;
+                    }
+                }
+                self.current_content = Some(content);
+                content_updated = true;
+            }
+
+            if content_updated {
+                self.render()?;
+            }
+
+            if event::poll(UI_POLL_INTERVAL)? {
+                let mut should_render = false;
+                if self.handle_event(event::read()?, &mut should_render) {
+                    break;
+                }
+                while event::poll(Duration::ZERO)? {
+                    if self.handle_event(event::read()?, &mut should_render) {
+                        return Ok(());
+                    }
+                }
+                if should_render {
+                    self.render()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_event(&mut self, incoming: Event, should_render: &mut bool) -> bool {
+        let (columns, rows) = terminal_dimensions();
+        let half_page = (rows / 2).max(1);
+        let reclaim_size = incoming != Event::FocusLost;
+        let previous_scroll = self.scroll_offset;
+
+        match incoming {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::Char('q') => return true,
+                    KeyCode::Char('c') if control => return true,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(1);
+                    }
+                    KeyCode::Char('d') if control => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                    }
+                    KeyCode::Char('u') if control => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                    }
+                    KeyCode::PageDown => {
+                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                    }
+                    KeyCode::PageUp => {
+                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                    }
+                    KeyCode::Char('G') => self.scroll_offset = 0,
+                    KeyCode::Char('g') => self.scroll_offset = usize::MAX / 2,
+                    _ => {}
+                }
+            }
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.scroll_offset = self.scroll_offset.saturating_add(MOUSE_WHEEL_LINES);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(MOUSE_WHEEL_LINES);
+                }
+                _ => {}
+            },
+            Event::Resize(_, _) => {
+                self.last_frame = None;
+                *should_render = true;
+            }
+            _ => {}
+        }
+
+        if self.scroll_offset != previous_scroll {
+            *should_render = true;
+        }
+        self.queue.update_viewport(
+            columns,
+            rows,
+            self.scroll_offset > 0,
+            reclaim_size,
         );
+        false
+    }
+
+    fn render(&mut self) -> io::Result<()> {
+        let Some(content) = self.current_content.as_ref() else {
+            return Ok(());
+        };
+        let frame = match content {
+            ViewContent::Status {
+                title,
+                detail,
+                hint,
+            } => format!(
+                "\x1b[0m\x1b[2J\x1b[H\r\n  \x1b[1m{title}\x1b[0m\r\n  \x1b[2m{detail}\x1b[0m\r\n\r\n  \x1b[2m{hint}\x1b[0m\r\n"
+            ),
+            ViewContent::Lines { lines, .. } => {
+                let (columns, rows) = terminal_dimensions();
+                if columns == 0 || rows == 0 {
+                    return Ok(());
+                }
+                let max_scroll = lines.len().saturating_sub(rows);
+                if self.scroll_offset > max_scroll {
+                    self.scroll_offset = max_scroll;
+                }
+
+                let mut frame = String::with_capacity(columns * rows + 256);
+                frame.push_str("\x1b[H");
+                if self.scroll_offset == 0 {
+                    let start = lines.len().saturating_sub(rows);
+                    for row_index in 0..rows {
+                        if let Some(line) = lines.get(start + row_index) {
+                            frame.push_str(&strip::clip_ansi(line, columns));
+                        }
+                        frame.push_str("\x1b[0m\x1b[K");
+                        if row_index + 1 < rows {
+                            frame.push_str("\r\n");
+                        }
+                    }
+                } else {
+                    let content_rows = rows.saturating_sub(1);
+                    let end = lines.len().saturating_sub(self.scroll_offset);
+                    let start = end.saturating_sub(content_rows);
+                    for row_index in 0..content_rows {
+                        if let Some(line) = lines.get(start + row_index) {
+                            frame.push_str(&strip::clip_ansi(line, columns));
+                        }
+                        frame.push_str("\x1b[0m\x1b[K\r\n");
+                    }
+                    let bar = format!("  ↑ {} lines  ·  G live  ·  q quit", self.scroll_offset);
+                    frame.push_str("\x1b[2m");
+                    frame.push_str(&strip::clip_ansi(&bar, columns));
+                    frame.push_str("\x1b[0m\x1b[K");
+                }
+                frame
+            }
+        };
         self.write_frame(frame)
     }
 
@@ -946,5 +1205,130 @@ fn terminal_dimensions() -> (usize, usize) {
     match terminal::size() {
         Ok((columns, rows)) if columns > 0 && rows > 0 => (usize::from(columns), usize::from(rows)),
         _ => (80, 24),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn focus_entry(name: &str, live: bool) -> FocusEntry {
+        FocusEntry {
+            name: name.to_owned(),
+            sid: name.to_owned(),
+            live,
+            state: if live { "idle" } else { "ended" }.to_owned(),
+            meta: String::new(),
+        }
+    }
+
+    #[test]
+    fn queue_delivers_first_selection_immediately() {
+        let queue = SelectionQueue::new(100, 30);
+        let start = Instant::now();
+        queue.observe(Some(focus_entry("agent-1", true)), start);
+
+        let selection = queue
+            .take_ready(false, start)
+            .expect("initial selection should be ready without debounce");
+        assert_eq!(
+            selection.entry.as_ref().map(|entry| entry.name.as_str()),
+            Some("agent-1")
+        );
+        assert!(queue.take_ready(true, start).is_err());
+    }
+
+    #[test]
+    fn queue_drops_skipped_selections_and_keeps_only_latest() {
+        let queue = SelectionQueue::new(100, 30);
+        let start = Instant::now();
+        queue.observe(Some(focus_entry("agent-1", true)), start);
+        let _ = queue.take_ready(false, start).expect("initial");
+
+        // Rapid burst across live and ended lanes before settle expires.
+        let first_move = start + Duration::from_millis(30);
+        let second_move = start + Duration::from_millis(60);
+        let third_move = start + Duration::from_millis(120);
+        let fourth_move = start + Duration::from_millis(200);
+        queue.observe(Some(focus_entry("agent-2", true)), first_move);
+        queue.observe(Some(focus_entry("ended-1", false)), second_move);
+        queue.observe(Some(focus_entry("agent-3", true)), third_move);
+        queue.observe(Some(focus_entry("agent-4", true)), fourth_move);
+
+        // Before settle window expires after fourth_move, nothing is taken (no backlog!).
+        assert!(
+            queue
+                .take_ready(true, fourth_move + Duration::from_millis(100))
+                .is_err()
+        );
+
+        // Once settled after fourth_move, ONLY agent-4 is delivered; earlier moves are gone.
+        let settled = queue
+            .take_ready(true, fourth_move + SETTLE_DEBOUNCE)
+            .expect("settled selection");
+        assert_eq!(
+            settled.entry.as_ref().map(|entry| entry.name.as_str()),
+            Some("agent-4")
+        );
+        assert_eq!(
+            queue.take_ready(true, fourth_move + SETTLE_DEBOUNCE),
+            Err(None)
+        );
+    }
+
+    #[test]
+    fn queue_applies_uniform_settle_debounce_to_ended_lanes() {
+        let queue = SelectionQueue::new(100, 30);
+        let start = Instant::now();
+        queue.observe(Some(focus_entry("agent-1", true)), start);
+        let _ = queue.take_ready(false, start).expect("initial");
+
+        let moved_at = start + Duration::from_millis(50);
+        queue.observe(Some(focus_entry("ended-1", false)), moved_at);
+
+        // Ended lane must wait for the same SETTLE_DEBOUNCE instead of flashing immediately.
+        assert!(matches!(
+            queue.take_ready(true, moved_at + Duration::from_millis(40)),
+            Err(Some(_))
+        ));
+        let settled = queue
+            .take_ready(true, moved_at + SETTLE_DEBOUNCE)
+            .expect("ended lane ready after settle");
+        assert_eq!(
+            settled.entry.as_ref().map(|entry| entry.name.as_str()),
+            Some("ended-1")
+        );
+    }
+
+    #[test]
+    fn queue_marks_in_flight_generation_superseded_immediately() {
+        let queue = SelectionQueue::new(100, 30);
+        let start = Instant::now();
+        queue.observe(Some(focus_entry("agent-1", true)), start);
+        let first = queue.take_ready(false, start).expect("initial");
+        assert!(!queue.is_superseded(first.generation));
+
+        queue.observe(
+            Some(focus_entry("agent-2", true)),
+            start + Duration::from_millis(10),
+        );
+        assert!(queue.is_superseded(first.generation));
+        assert!(!queue.is_superseded(queue.current_generation()));
+    }
+
+    #[test]
+    fn queue_delivers_same_lane_status_change_without_resetting_debounce() {
+        let queue = SelectionQueue::new(100, 30);
+        let start = Instant::now();
+        queue.observe(Some(focus_entry("agent-1", true)), start);
+        let _ = queue.take_ready(false, start).expect("initial");
+
+        let later = start + SETTLE_DEBOUNCE + Duration::from_secs(1);
+        queue.observe(Some(focus_entry("agent-1", false)), later);
+
+        let update = queue
+            .take_ready(true, later)
+            .expect("same-lane transition should apply immediately");
+        assert_eq!(update.entry.as_ref().map(|entry| entry.live), Some(false));
     }
 }

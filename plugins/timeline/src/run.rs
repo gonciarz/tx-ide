@@ -33,7 +33,7 @@ use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
 use super::app::App;
-use super::focus::{self, FocusEntry};
+use super::focus::{self, FocusEntry, FocusPublisher};
 use super::model::{Builder, Payload, load_sessions, transcripts};
 use super::settings::{Settings, declarations};
 use super::{PLUGIN_ID, ui};
@@ -191,27 +191,13 @@ struct Context<'a> {
     focus_key: Option<&'a str>,
 }
 
-/// Publishes the cursor lane on the focus channel. `operator`: a key or the mouse asked, which
-/// takes the channel over from any other timeline on it.
-fn sync_focus(
-    app: &App,
-    tmux: &Ui,
-    focus_key: Option<&str>,
-    last_focus: &mut Option<FocusEntry>,
-    operator: bool,
-) {
+/// Enqueues the cursor lane on the background focus publisher without blocking the UI thread.
+/// `operator`: a key or the mouse asked, which takes the channel over from any other timeline.
+fn publish_cursor(app: &App, publisher: &FocusPublisher, operator: bool) {
     let Some(lane) = app.cursor_lane() else {
         return;
     };
-    let entry = FocusEntry::from_lane(lane);
-    if !operator && last_focus.as_ref() == Some(&entry) {
-        return;
-    }
-    let published = focus::read(tmux, focus_key);
-    if focus::publishes(&entry, last_focus.as_ref(), published.as_ref(), operator) {
-        focus::publish(tmux, focus_key, &entry);
-    }
-    *last_focus = Some(entry);
+    publisher.send(FocusEntry::from_lane(lane), operator);
 }
 
 fn event_loop(
@@ -230,13 +216,13 @@ fn event_loop(
     } = context;
     terminal.draw(|frame| ui::render(app, frame))?;
     app.fit_initial();
-    let mut last_focus: Option<FocusEntry> = None;
+    let publisher = FocusPublisher::spawn(tmux.clone(), focus_key.map(str::to_owned));
     // The resident starts because its popup is opening.
     let shown = resident.is_some()
         || tmux
             .current_session_name()
             .is_some_and(|session| tmux.session_attached(&session));
-    sync_focus(app, tmux, focus_key, &mut last_focus, shown);
+    publish_cursor(app, &publisher, shown);
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
@@ -272,7 +258,7 @@ fn event_loop(
                 operator |= is_input(&event);
                 dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             }
-            sync_focus(app, tmux, focus_key, &mut last_focus, operator);
+            publish_cursor(app, &publisher, operator);
             dirty = true;
         }
         if let Some((sid, name, text)) = app.send_message.take() {
@@ -333,7 +319,7 @@ fn event_loop(
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
-                sync_focus(app, tmux, focus_key, &mut last_focus, false);
+                publish_cursor(app, &publisher, false);
                 dirty = true;
             }
             last_remote_fingerprint = tx_client::remote::cache_fingerprint(core);
@@ -347,7 +333,7 @@ fn event_loop(
             detach_session(tmux, session)?;
             app.quit = false;
             pending_event = wait_while_detached(tmux, session)?;
-            sync_focus(app, tmux, focus_key, &mut last_focus, true);
+            publish_cursor(app, &publisher, true);
             next_tick = Instant::now();
             dirty = true;
         }

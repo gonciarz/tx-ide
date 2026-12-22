@@ -4,6 +4,9 @@
 //! `@tx-timeline-focus-<key>` for named channels), so focus state stays scoped to the `tx`
 //! server instance with zero disk I/O and sub-millisecond reads/writes.
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
 use serde_json::{Value, json};
 use tx_client::tmux::Ui;
 
@@ -149,6 +152,110 @@ pub fn read(ui: &Ui, key: Option<&str>) -> Option<FocusEntry> {
     FocusEntry::from_json_str(trimmed)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPublish {
+    entry: FocusEntry,
+    operator: bool,
+}
+
+#[derive(Default)]
+struct PublishSlot {
+    pending: Option<PendingPublish>,
+    closed: bool,
+}
+
+/// Asynchronous, single-element latest-wins focus publisher so the timeline UI thread never
+/// waits on tmux subprocesses before drawing a cursor move.
+pub struct FocusPublisher {
+    shared: Arc<(Mutex<PublishSlot>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FocusPublisher {
+    pub fn spawn(tmux: Ui, key: Option<String>) -> Self {
+        let read_tmux = tmux.clone();
+        let read_key = key.clone();
+        Self::spawn_with(
+            move || read(&read_tmux, read_key.as_deref()),
+            move |entry| publish(&tmux, key.as_deref(), entry),
+        )
+    }
+
+    fn spawn_with<FRead, FWrite>(read_channel: FRead, write_channel: FWrite) -> Self
+    where
+        FRead: Fn() -> Option<FocusEntry> + Send + 'static,
+        FWrite: Fn(&FocusEntry) + Send + 'static,
+    {
+        let shared = Arc::new((Mutex::new(PublishSlot::default()), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            let (lock, signal) = &*worker_shared;
+            let mut last_published: Option<FocusEntry> = None;
+            loop {
+                let pending = {
+                    let mut slot = lock.lock().expect("focus publisher lock");
+                    while slot.pending.is_none() && !slot.closed {
+                        slot = signal.wait(slot).expect("focus publisher wait");
+                    }
+                    match slot.pending.take() {
+                        Some(pending) => pending,
+                        None => break,
+                    }
+                };
+                if !pending.operator && last_published.as_ref() == Some(&pending.entry) {
+                    continue;
+                }
+                let should_write =
+                    if pending.operator && last_published.as_ref() != Some(&pending.entry) {
+                        true
+                    } else {
+                        let published = read_channel();
+                        publishes(
+                            &pending.entry,
+                            last_published.as_ref(),
+                            published.as_ref(),
+                            pending.operator,
+                        )
+                    };
+                if should_write {
+                    write_channel(&pending.entry);
+                }
+                last_published = Some(pending.entry);
+            }
+        });
+        Self {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    /// Overwrites the single pending slot with `entry`, dropping any superseded earlier move.
+    pub fn send(&self, entry: FocusEntry, operator: bool) {
+        let (lock, signal) = &*self.shared;
+        let mut slot = lock.lock().expect("focus publisher lock");
+        let preserved_operator = slot.pending.as_ref().is_some_and(|queued| queued.operator);
+        slot.pending = Some(PendingPublish {
+            entry,
+            operator: operator || preserved_operator,
+        });
+        signal.notify_one();
+    }
+}
+
+impl Drop for FocusPublisher {
+    fn drop(&mut self) {
+        let (lock, signal) = &*self.shared;
+        {
+            let mut slot = lock.lock().expect("focus publisher lock");
+            slot.closed = true;
+            signal.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +313,124 @@ mod tests {
         assert_eq!(FocusEntry::from_json_str(&encoded), Some(entry));
         assert_eq!(FocusEntry::from_json_str("not json"), None);
         assert_eq!(FocusEntry::from_json_str(r#"{"name":""}"#), None);
+    }
+
+    fn sample_entry(name: &str, state: &str) -> FocusEntry {
+        FocusEntry {
+            name: name.to_owned(),
+            sid: name.to_owned(),
+            live: true,
+            state: state.to_owned(),
+            meta: String::new(),
+        }
+    }
+
+    #[test]
+    fn publisher_coalesces_rapid_moves_to_latest_selection() {
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let release_receiver = Arc::new(Mutex::new(release_receiver));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let write_log = Arc::clone(&written);
+        let publisher = FocusPublisher::spawn_with(
+            || None,
+            move |entry| {
+                let mut list = write_log.lock().expect("write log");
+                let first = list.is_empty();
+                list.push(entry.name.clone());
+                drop(list);
+                if first {
+                    let _ = started_sender.send(());
+                    let _ = release_receiver.lock().expect("release lock").recv();
+                }
+            },
+        );
+
+        publisher.send(sample_entry("lane-1", "idle"), true);
+        started_receiver.recv().expect("first write started");
+
+        // While lane-1 is in flight, overwrite the single slot rapidly.
+        publisher.send(sample_entry("lane-2", "idle"), true);
+        publisher.send(sample_entry("lane-3", "idle"), true);
+        publisher.send(sample_entry("lane-4", "idle"), true);
+        publisher.send(sample_entry("lane-5", "idle"), true);
+
+        release_sender.send(()).expect("release worker");
+        drop(publisher);
+
+        let recorded = written.lock().expect("write log").clone();
+        assert_eq!(recorded, vec!["lane-1", "lane-5"]);
+    }
+
+    #[test]
+    fn publisher_preserves_operator_flag_across_refresh_coalescing() {
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let release_receiver = Arc::new(Mutex::new(release_receiver));
+        let channel_state = Arc::new(Mutex::new(Some(sample_entry("other-timeline", "idle"))));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let read_state = Arc::clone(&channel_state);
+        let write_state = Arc::clone(&channel_state);
+        let write_log = Arc::clone(&written);
+        let publisher = FocusPublisher::spawn_with(
+            move || read_state.lock().expect("channel").clone(),
+            move |entry| {
+                *write_state.lock().expect("channel") = Some(entry.clone());
+                let mut list = write_log.lock().expect("write log");
+                let first = list.is_empty();
+                list.push(entry.name.clone());
+                drop(list);
+                if first {
+                    let _ = started_sender.send(());
+                    let _ = release_receiver.lock().expect("release lock").recv();
+                }
+            },
+        );
+
+        publisher.send(sample_entry("lane-1", "idle"), true);
+        started_receiver.recv().expect("first write started");
+
+        // Simulate another timeline stealing the channel, then an operator move followed by a
+        // background refresh tick before the worker drains the slot.
+        *channel_state.lock().expect("channel") = Some(sample_entry("other-timeline", "idle"));
+        publisher.send(sample_entry("lane-2", "idle"), true);
+        publisher.send(sample_entry("lane-2", "working"), false);
+
+        release_sender.send(()).expect("release worker");
+        drop(publisher);
+
+        let recorded = written.lock().expect("write log").clone();
+        assert_eq!(recorded, vec!["lane-1", "lane-2"]);
+        assert_eq!(
+            channel_state
+                .lock()
+                .expect("channel")
+                .as_ref()
+                .map(|entry| entry.state.as_str()),
+            Some("working")
+        );
+    }
+
+    #[test]
+    fn publisher_respects_other_timeline_on_background_refresh() {
+        let channel_state = Arc::new(Mutex::new(Some(sample_entry("other-timeline", "idle"))));
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let read_state = Arc::clone(&channel_state);
+        let write_log = Arc::clone(&written);
+        let publisher = FocusPublisher::spawn_with(
+            move || read_state.lock().expect("channel").clone(),
+            move |entry| {
+                write_log.lock().expect("write log").push(entry.name.clone());
+            },
+        );
+
+        publisher.send(sample_entry("lane-1", "idle"), false);
+        publisher.send(sample_entry("lane-1", "working"), false);
+        drop(publisher);
+
+        assert!(written.lock().expect("write log").is_empty());
     }
 }

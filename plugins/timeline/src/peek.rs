@@ -646,14 +646,21 @@ impl PeekState<'_> {
         if self.last_resized.as_ref() != Some(&resize_key)
             && !self.ui.session_attached(target_session)
         {
+            let window = format!("={target_session}:");
             self.ui.quiet(&[
                 "resize-window",
                 "-t",
-                &format!("={target_session}:"),
+                &window,
                 "-x",
                 &columns.to_string(),
                 "-y",
                 &rows.to_string(),
+                ";",
+                "set-window-option",
+                "-u",
+                "-t",
+                &window,
+                "window-size",
             ]);
             self.last_resized = Some(resize_key);
         }

@@ -5,7 +5,7 @@
 //!   engine: claude
 //!   roles: []                    # empty: the definition's `roles`; any --role replaces the whole list
 //!   definition: developer        # the agent definition without --agent; null: roles alone
-//!   model: claude-opus-5-5       # null: the engine's own default
+//!   model: opus                  # null: the engine's own default
 //!   effort: 3                    # 1-5 (or the engine's word); null: the engine's own default
 //! worktree:
 //!   build_outputs: [target, node_modules, .venv, dist, .next]  # paths in an agent's worktree `tx gc` may delete

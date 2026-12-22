@@ -150,7 +150,7 @@ a default tx changes later reaches you:
     engine: claude              an engine kind (see `engines`)
     roles: []                   empty: the definition's `roles`; any --role replaces the list
     definition: developer       the agent definition without --agent (null: roles alone)
-    model: claude-opus-5-5      null: the engine's own default
+    model: opus                 null: the engine's own default
     effort: 3                   1-5 (or the engine's own word); null: the engine's own default
   worktree:
     build_outputs: [target, node_modules, .venv, dist, .next]

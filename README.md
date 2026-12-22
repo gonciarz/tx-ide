@@ -344,7 +344,7 @@ agent:                         # defaults for `tx create`; CLI flags override
   engine: claude               # claude | codex | cursor | antigravity
   roles: []                    # empty: the definition's own `roles`
   definition: developer        # default without --agent; null: roles alone
-  model: claude-opus-5-5       # null: the engine's own default
+  model: opus                  # null: the engine's own default
   effort: 3                    # 1–5 (low..max) or the engine's word; null: engine default
 
 worktree:

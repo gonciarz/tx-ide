@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn minimizing_drops_todays_defaults_and_names_what_an_older_install_wrote() {
         let defaults = json!({
-            "agent": {"engine": "claude", "roles": [], "effort": 3, "model": "claude-opus-5-5"},
+            "agent": {"engine": "claude", "roles": [], "effort": 3, "model": "opus"},
             "plugins": {
                 "assistant": {"enabled": true, "settings": {"effort": 3}},
                 "attention": {"enabled": true, "settings": {"command": null}},
@@ -734,8 +734,8 @@ mod tests {
                  is []; delete the line to follow tx",
                 "agent.effort: high — an older install wrote this; today's default is 3; delete \
                  the line to follow tx",
-                "agent.model: null — an older install wrote this; today's default is \
-                 claude-opus-5-5; delete the line to follow tx",
+                "agent.model: null — an older install wrote this; today's default is opus; delete \
+                 the line to follow tx",
                 "plugins.kill.enabled: true — an older install wrote this; tx has no default for \
                  it today; delete the line to follow tx",
             ]
@@ -755,7 +755,7 @@ mod tests {
     /// user's own, and is not named.
     #[test]
     fn a_seeded_value_that_breaks_something_says_so() {
-        let defaults = json!({"agent": {"roles": [], "effort": 3, "model": "claude-opus-5-5"}});
+        let defaults = json!({"agent": {"roles": [], "effort": 3, "model": "opus"}});
         let config = json!({
             "agent": {"roles": ["COMMON", "DEVELOPER"], "effort": "high", "model": "mine"},
         });

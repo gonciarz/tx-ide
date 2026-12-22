@@ -760,7 +760,7 @@ fn claude_defaults_and_effort_scale_mapping() {
     assert_eq!(bare["engine"], "claude");
     assert_eq!(bare["roles"], json!([]));
     assert_eq!(bare["definition"]["agent"], "developer");
-    assert_eq!(bare["ext"]["claude"]["model"], "claude-opus-5-5");
+    assert_eq!(bare["ext"]["claude"]["model"], "opus");
     assert_eq!(bare["ext"]["claude"]["effort"], "high");
 
     cli.write_yaml("agent:\n  roles: [COMMON]\n  model: sonnet\n  effort: low\n");

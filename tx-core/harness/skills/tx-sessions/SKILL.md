@@ -55,7 +55,7 @@ tx create <name> --tag <scope> --cwd <project-root> --parent "$(tx whoami)" \
   passing `--agent` explicitly: without it the worker gets the operator's `agent.definition`,
   which need not be the one the task wants.
 - `--model` and `--effort` are placeholders, not recommendations. Omit either one and it comes
-  from the operator's `agent.model` / `agent.effort` in `config.yaml` (default Opus 5.5, effort
+  from the operator's `agent.model` / `agent.effort` in `config.yaml` (default opus, effort
   3; `null` there leaves it to the engine) — which is what you want unless the operator named a
   tier. With `--engine codex`, pass both: the defaults name a Claude model. Pass them only when the operator asked for a
   specific model or effort. Effort is 1–5 (or the engine's own word): `1` low, `2` medium,

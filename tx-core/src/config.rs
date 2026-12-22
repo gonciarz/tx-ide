@@ -111,7 +111,7 @@ impl Directories {
 ///   engine: claude
 ///   roles: []                    # empty: the definition's `roles`
 ///   definition: developer        # null: roles alone, with the engine's base tools
-///   model: claude-opus-5-5       # null: the engine's own default
+///   model: opus                  # null: the engine's own default
 ///   effort: 3                    # 1-5 or the engine's word; null: the engine's own default
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -136,7 +136,7 @@ impl Default for AgentDefaults {
             engine: EngineKind::CLAUDE,
             roles: Vec::new(),
             definition: Some("developer".to_owned()),
-            model: Some("claude-opus-5-5".to_owned()),
+            model: Some("opus".to_owned()),
             effort: Some("3".to_owned()),
         }
     }
@@ -812,7 +812,7 @@ mod tests {
         let parsed: AgentDefaults = serde_norway::from_str("{}").unwrap();
         assert_eq!(parsed, AgentDefaults::default());
         assert_eq!(parsed.definition.as_deref(), Some("developer"));
-        assert_eq!(parsed.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(parsed.model.as_deref(), Some("opus"));
         assert_eq!(parsed.effort.as_deref(), Some("3"));
         assert_ne!(parsed, AgentDefaults::none());
     }

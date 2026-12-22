@@ -917,7 +917,7 @@ pub struct PickVerb {
     pub editor: Arc<str>,
 }
 
-/// `_artifact-go <session> <client> focus|attach-to|popup artifact|session|view <id>`.
+/// `_artifact-go <session> <client> focus|open|attach-to|popup artifact|session|view <id>`.
 pub struct GoVerb {
     pub editor: Arc<str>,
 }
@@ -1015,7 +1015,7 @@ impl Verb for GoVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_artifact-go <session> <client> focus|attach-to|popup artifact|session|view <id>   show a view (internal)"
+        "_artifact-go <session> <client> focus|open|attach-to|popup artifact|session|view <id>   show a view (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -1023,7 +1023,7 @@ impl Verb for GoVerb {
         let usage = |io: &mut VerbIo<'_>| {
             let _ = writeln!(
                 io.stderr,
-                "usage: tx {GO_VERB} <session> <client> focus|attach-to|popup artifact|session|view <id> [<pane>]"
+                "usage: tx {GO_VERB} <session> <client> focus|open|attach-to|popup artifact|session|view <id> [<pane>]"
             );
             Ok(2)
         };

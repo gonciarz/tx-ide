@@ -1,16 +1,17 @@
 //! Showing a session on the operator's terminal, for any plugin and the same in every list of
-//! agents (Enter, a, p): focus it — the pane already showing it, else a nested attach in the
-//! caller's pane when that is a host view's shell, else the terminal switched to it —, let the
-//! operator pick a pane to attach it into (attach-to), or nest-attach it in a full-screen popup.
-//! [`Ui::show_session`] is safe to call from inside the caller's own popup: focus and attach-to
-//! act at once (attach-to's key table outlives the popup), and the popup is opened from a
+//! agents (f, a, p): focus the pane already showing it, let the operator pick a pane to attach it
+//! into (attach-to), or nest-attach it in a full-screen popup. Open, a list's Enter, focuses it
+//! too, but a session no pane shows is nested in the caller's pane when that is a host view's
+//! shell, else the terminal is switched to it.
+//! [`Ui::show_session`] is safe to call from inside the caller's own popup: focus, open and
+//! attach-to act at once (attach-to's key table outlives the popup), and the popup is opened from a
 //! background `run-shell` that first closes the caller's popup: a client shows one popup at a
 //! time, and tmux silently drops a popup asked for while another is up.
 //!
 //! Attach-to is the key table [`TABLE`] (`plugins/ui/keys/ui.tmux`): h/j/k/l, the arrows, and a click
 //! pick a pane, Enter or a pane number attaches there; Esc / q leave.
 
-use crate::tmux::{Location, OuterClient, Ui, popup_args, shell_quote};
+use crate::tmux::{OuterClient, Ui, popup_args, shell_quote};
 use crate::views::HOME_FLOOR_OPTION;
 
 /// Foreground commands of a pane that may be replaced by a nested attach.
@@ -29,9 +30,11 @@ const POPUP_SIZE: &str = "100%";
 /// How a session is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Show {
-    /// Move the terminal to the pane already showing it, else open it from the caller's pane
-    /// ([`Ui::open_session`]).
+    /// Move the terminal to the pane already showing it ([`Ui::focus_session`]). With no such
+    /// pane nothing moves, and the reason is the error.
     Focus,
+    /// Focus it, else open it from the caller's pane ([`Ui::open_session`]).
+    Open,
     /// The operator picks a pane, the session is attached there.
     AttachTo,
     /// Nest-attach it in a popup over the terminal.
@@ -42,6 +45,7 @@ impl Show {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "focus" => Some(Self::Focus),
+            "open" => Some(Self::Open),
             "attach-to" => Some(Self::AttachTo),
             "popup" => Some(Self::Popup),
             _ => None,
@@ -51,6 +55,7 @@ impl Show {
     pub fn name(self) -> &'static str {
         match self {
             Self::Focus => "focus",
+            Self::Open => "open",
             Self::AttachTo => "attach-to",
             Self::Popup => "popup",
         }
@@ -66,7 +71,7 @@ struct ViewTarget {
 
 impl Ui {
     /// Show `session` on the terminal `client` (possibly a nested client) is shown on. `pane` is
-    /// where the caller was opened: the pane focus may nest into, and attach-to starts on (else
+    /// where the caller was opened: the pane open may nest into, and attach-to starts on (else
     /// the terminal's current one). `Err` is the reason, for the user.
     pub fn show_session(
         &self,
@@ -76,7 +81,8 @@ impl Ui {
         pane: Option<&str>,
     ) -> Result<(), String> {
         match show {
-            Show::Focus => self
+            Show::Focus => self.focus_session(client, session),
+            Show::Open => self
                 .focus_session(client, session)
                 .or_else(|_| self.open_session(client, session, pane)),
             Show::AttachTo => self.start_attach_to(client, session, pane),
@@ -144,24 +150,22 @@ impl Ui {
         }
     }
 
-    /// Walks nested attachments from `inner_session` upward until a pane belonging to
-    /// `outer_session` is reached.
-    fn hosting_pane_in(&self, outer_session: &str, inner_session: &str) -> Option<String> {
+    /// The pane of `outer_session` that shows `inner_session`, directly or through sessions nested
+    /// in each other.
+    pub(crate) fn hosting_pane_in(&self, outer_session: &str, inner_session: &str) -> Option<String> {
         let attachments = self.attachment_join();
-        let mut current = inner_session;
-        for _ in 0..16 {
-            let candidates: Vec<&Location> = attachments
-                .iter()
-                .filter(|(inner, _)| inner == current)
-                .map(|(_, location)| location)
-                .collect();
-            if let Some(location) = candidates
-                .iter()
-                .find(|location| location.host == outer_session)
-            {
-                return Some(location.pane_id.clone());
+        let mut sessions = vec![inner_session];
+        let mut index = 0;
+        while let Some(&current) = sessions.get(index) {
+            for (_, location) in attachments.iter().filter(|(inner, _)| inner == current) {
+                if location.host == outer_session {
+                    return Some(location.pane_id.clone());
+                }
+                if !sessions.contains(&location.host.as_str()) {
+                    sessions.push(&location.host);
+                }
             }
-            current = candidates.first()?.host.as_str();
+            index += 1;
         }
         None
     }
@@ -234,7 +238,17 @@ impl Ui {
             self.run(&["switch-client", "-c", &outer.client, "-T", TABLE])
         })
         .and_then(|_| {
-            self.run(&["display-message", "-c", &outer.client, "-d", "0", MESSAGE])
+            // Without a target the format reads the caller's session, not the terminal's.
+            self.run(&[
+                "display-message",
+                "-c",
+                &outer.client,
+                "-t",
+                &format!("={}:", outer.session),
+                "-d",
+                "0",
+                MESSAGE,
+            ])
         })
         .map(drop)
         .map_err(|error| error.to_string())
@@ -331,7 +345,7 @@ mod tests {
 
     #[test]
     fn modes_round_trip() {
-        for show in [Show::Focus, Show::AttachTo, Show::Popup] {
+        for show in [Show::Focus, Show::Open, Show::AttachTo, Show::Popup] {
             assert_eq!(Show::parse(show.name()), Some(show));
         }
         assert_eq!(Show::parse("attach"), None);

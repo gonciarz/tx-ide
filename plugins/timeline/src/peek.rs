@@ -49,12 +49,14 @@ extern "C" fn handle_stop_signal(_signal: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// Not SIGHUP: it means the terminal is gone, so its default (the process ends) is right.
+/// crossterm's `poll` never returns on a dead terminal, so a flag would never be read.
 fn install_signal_handlers() {
     STOP_REQUESTED.store(false, Ordering::SeqCst);
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handle_stop_signal as *const () as usize;
     action.sa_flags = 0;
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: async-signal-safe handler writing an AtomicBool.
         unsafe {
             let _ = libc::sigaction(signal, &action, std::ptr::null_mut());

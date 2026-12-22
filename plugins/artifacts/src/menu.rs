@@ -811,6 +811,7 @@ impl Nav<'_> {
         };
         let shown = match self.live_view(artifact_id)? {
             Some(shown) => shown,
+            None if show == Show::Focus => return Ok(self.not_open(client, artifact_id)),
             None => {
                 let artifact = self.artifacts.require(artifact_id).map_err(failed)?;
                 if let Kind::Other { kind, .. } = &artifact.kind {
@@ -858,6 +859,7 @@ impl Nav<'_> {
                 tx_client::remote::trigger_artifacts_refresh(self.core, host, Some(agent));
                 shown
             }
+            None if show == Show::Focus => return Ok(self.not_open(client, artifact_id)),
             None => {
                 let fetched =
                     match tx_client::remote::read_mirrored_artifact(self.core, host, artifact_id) {
@@ -966,6 +968,11 @@ impl Nav<'_> {
     ) -> Result<i32, VerbError> {
         if let Some((host, _)) = tx_client::remote::split_target(session) {
             let qualified = format!("{host}:{target_id}");
+            if show == Show::Focus
+                && let Err(reason) = self.ui.check_focus(client, &qualified)
+            {
+                return Ok(self.reported(client, &qualified, Err(reason)));
+            }
             let proxy = match tx_client::remote::ensure_proxy(self.core, &self.ui, &qualified) {
                 Ok(proxy) => proxy,
                 Err(error) => {
@@ -1111,7 +1118,7 @@ impl Nav<'_> {
                 let title = popup_title(target, owner_name);
                 self.ui.show_popup(client, &target.name, &title)
             }
-            Show::Focus | Show::AttachTo => {
+            Show::Focus | Show::Open | Show::AttachTo => {
                 let pane = pane
                     .map(str::to_owned)
                     .or_else(|| tm::pane_hosting_client(&self.ui, client));
@@ -1120,6 +1127,11 @@ impl Nav<'_> {
             }
         };
         Ok(self.reported(client, &target.name, outcome))
+    }
+
+    /// Focus never starts the artifact's view: says there is none.
+    fn not_open(&self, client: &str, artifact_id: &str) -> i32 {
+        self.reported(client, artifact_id, Err("not open (Enter opens it)".to_owned()))
     }
 
     /// 0, else the reason on `client`'s status line and 1.

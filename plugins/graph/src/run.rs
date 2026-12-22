@@ -6,7 +6,7 @@
 //! pulse is in flight and at [`FRAME`] otherwise, enough for the breathing and the spinner.
 //!
 //! Keys ask for [`Request`]s. Send, fork, stop and respawn run as `tx` verbs in the background
-//! ([`crate::actions`]). Enter (focus the agent's pane) needs the operator's terminal: run in a
+//! ([`crate::actions`]). Enter and f (show the agent) need the operator's terminal: run in a
 //! pane, the loop does it itself, while the resident (viewed through a popup) leaves the request
 //! in [`AFTER_OPTION`] on its own tmux session and detaches so `tx _graph-open` carries it out
 //! once the popup has closed. `A` opens the shared `tx ui artifacts --overlay` modal right over
@@ -39,7 +39,7 @@ pub const FAST_FRAME: Duration = Duration::from_millis(33);
 /// How often the records, the log and the transcripts are read again.
 pub const REFRESH: Duration = Duration::from_secs(1);
 /// Session option on the resident's tmux session: what to do once the popup closed,
-/// `focus <agent name>` or `artifacts <agent id>`.
+/// `<mode> <agent name>` (a [`Show`]) or `artifacts <agent id>`.
 pub const AFTER_OPTION: &str = "@tx_graph_after";
 /// Session option on the resident's tmux session: the outer tmux client viewing the popup.
 pub const CLIENT_OPTION: &str = "@tx_graph_client";
@@ -285,7 +285,15 @@ fn perform(
         return open_artifacts(app, target, name, place, terminal);
     }
     let (after, name) = match request {
-        Request::Focus { name } => (format!("focus {name}"), name),
+        Request::Show { show, name } => {
+            if *show == Show::Focus
+                && let Err(reason) = check_focus(place, name)
+            {
+                app.notice = Some(format!("{name}: {reason}"));
+                return Ok(());
+            }
+            (format!("{} {name}", show.name()), name)
+        }
         _ => unreachable!("every other request is handled above"),
     };
     let outcome = match place.resident {
@@ -306,6 +314,23 @@ fn perform(
     Ok(())
 }
 
+/// The client the graph is viewed on: for a resident, the one its popup covers.
+fn viewing_client(place: &Place<'_>) -> Option<String> {
+    place
+        .resident
+        .and_then(|session| place.tmux.session_option(session, CLIENT_OPTION))
+        .or_else(|| place.tmux.display_message("#{client_name}", None))
+}
+
+/// Why a focus on agent `name` would find no pane to go to, with the key that shows it anyway.
+fn check_focus(place: &Place<'_>, name: &str) -> Result<(), String> {
+    let client = viewing_client(place).ok_or_else(|| "not inside tmux".to_owned())?;
+    place
+        .tmux
+        .check_focus(&client, name)
+        .map_err(|reason| format!("{reason} (enter opens it)"))
+}
+
 /// Opens the selected agent's artifact list as a centered modal over the graph. Esc/q returns
 /// straight back to the graph; picking a row detaches a resident popup so `_artifact-go` acts
 /// cleanly on the outer terminal.
@@ -316,14 +341,7 @@ fn open_artifacts(
     place: &Place<'_>,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> io::Result<()> {
-    let client = match place.resident {
-        Some(session) => place
-            .tmux
-            .session_option(session, CLIENT_OPTION)
-            .or_else(|| place.tmux.display_message("#{client_name}", None)),
-        None => place.tmux.display_message("#{client_name}", None),
-    };
-    let Some(client) = client else {
+    let Some(client) = viewing_client(place) else {
         app.notice = Some(format!("{name}: not inside tmux"));
         return Ok(());
     };
@@ -395,7 +413,9 @@ pub fn perform_after(
     after: &str,
 ) -> Result<(), String> {
     match after.split_once(' ') {
-        Some(("focus", name)) => {
+        Some(("artifacts", id)) => artifact_menu(tx, id, client, pane),
+        Some((mode, name)) => {
+            let show = Show::parse(mode).ok_or_else(|| format!("unknown request {after:?}"))?;
             let session = if tx_client::remote::split_target(name).is_some() {
                 tx_client::remote::ensure_proxy_via(
                     tmux,
@@ -406,10 +426,9 @@ pub fn perform_after(
             } else {
                 name.to_owned()
             };
-            tmux.show_session(client, Show::Focus, &session, pane)
+            tmux.show_session(client, show, &session, pane)
         }
-        Some(("artifacts", id)) => artifact_menu(tx, id, client, pane),
-        _ => Err(format!("unknown request {after:?}")),
+        None => Err(format!("unknown request {after:?}")),
     }
 }
 

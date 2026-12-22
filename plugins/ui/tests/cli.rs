@@ -477,12 +477,24 @@ fn show_session_from_nested_remote_proxy_keeps_home_view_intact() {
         "Escape never left tx-attach-to"
     );
 
-    // 2. focus (unattached target) with nested client + inner pane must nest into `hosting_pane`
+    // 2. focus of a target no pane shows is refused and moves nothing.
+    let client_sessions = || {
+        cli.tmux_out(&["list-clients", "-F", "#{client_name} #{client_session} #{pane_id}"])
+    };
+    let before = client_sessions();
+    let refused = cli.fails(
+        &["_show-session", &nested_client, "focus", "target@vps", &inner_pane],
+        1,
+    );
+    assert!(refused.contains("not attached to any pane"), "{refused}");
+    assert_eq!(client_sessions(), before);
+
+    // 3. open (unattached target) with nested client + inner pane must nest into `hosting_pane`
     //    and keep `outer_client` on `home`.
     cli.ok(&[
         "_show-session",
         &nested_client,
-        "focus",
+        "open",
         "target@vps",
         &inner_pane,
     ]);

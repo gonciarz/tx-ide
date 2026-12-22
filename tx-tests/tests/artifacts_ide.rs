@@ -554,7 +554,7 @@ fn prefix_a_in_a_short_pane_opens_a_clamped_scrolling_picker() {
 
 /// Gate: an attach-to pick hands the terminal's keys to the `tx-attach-to` table, starting on
 /// the pane the firing client paints into; a session or view that is gone is reported, exit 1;
-/// focus (Enter) is a pick too.
+/// focus (f) of a view no pane shows is refused, open (Enter) is a pick too.
 #[test]
 fn artifact_go_attach_to_starts_on_the_firing_pane() {
     tx_tests::require_tmux!();
@@ -613,7 +613,12 @@ fn artifact_go_attach_to_starts_on_the_firing_pane() {
         String::from_utf8_lossy(&output.stderr).contains("gone has ended"),
         "{output:?}"
     );
-    cli.ok(&["_artifact-go", "a", &client, "focus", "artifact", &artifact]);
+    let refused = cli.fails(
+        &["_artifact-go", "a", &client, "focus", "artifact", &artifact],
+        1,
+    );
+    assert!(refused.contains("not attached to any pane"), "{refused}");
+    cli.ok(&["_artifact-go", "a", &client, "open", "artifact", &artifact]);
 }
 
 /// Gate: a popup pick nest-attaches the view in a popup over the outer terminal; the

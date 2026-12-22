@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use tx_client::message::{MessageAction, MessageBox};
+use tx_client::show::Show;
 use tx_core::{Agent, AgentId};
 
 use crate::layout::{self, Placement};
@@ -22,8 +23,9 @@ const PULSE_STAGGER: f64 = 0.3;
 /// What the operator asked for; the event loop carries it out through `tx`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    /// Show the agent's pane.
-    Focus {
+    /// Show the agent that way.
+    Show {
+        show: Show,
         name: String,
     },
     Send {
@@ -233,14 +235,24 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Enter if self.running("jump to") => {
                 let name = self.graph.nodes[self.selected].name.clone();
-                self.request = Some(Request::Focus { name });
+                self.request = Some(Request::Show {
+                    show: Show::Open,
+                    name,
+                });
+            }
+            KeyCode::Char('f') if self.running("focus") => {
+                let name = self.graph.nodes[self.selected].name.clone();
+                self.request = Some(Request::Show {
+                    show: Show::Focus,
+                    name,
+                });
             }
             KeyCode::Char('m') if self.running("message") => {
                 let name = self.graph.nodes[self.selected].name.clone();
                 self.mode = Mode::Message(MessageBox::new(name));
             }
             KeyCode::Char('x') if self.running("stop") => self.mode = Mode::ConfirmStop,
-            KeyCode::Char('f') if self.agent("fork") => {
+            KeyCode::Char('F') if self.agent("fork") => {
                 self.mode = Mode::Prompt {
                     purpose: Purpose::Fork,
                     text: String::new(),

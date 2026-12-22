@@ -6,11 +6,10 @@
 //! change that can't be saved (a read-only config) is reported with the YAML to add by hand.
 //!
 //! f, a and p show the cursor lane's session through tx-client ([`Ui::show_session`]):
-//! f focuses it (the pane already showing it, else opened from the pane the timeline was
-//! opened in), a lets the operator pick a pane to attach it into (attach-to), p nest-attaches it
-//! in a full-screen popup. Enter focuses the linked `timeline-peek` pane if one is attached
-//! (otherwise it does nothing). Run in a pane, the loop does it itself. The
-//! resident (viewed through a popup) cannot reach the outer client, so it leaves `<mode> <name>`
+//! f focuses the pane already showing it (with none, the timeline stays and says so), a lets the
+//! operator pick a pane to attach it into (attach-to), p nest-attaches it in a full-screen popup.
+//! Enter focuses the linked `timeline-peek` pane (or says there is none). Viewed in a pane, the
+//! loop does it itself. The resident viewed through the popup cannot reach the outer client, so it leaves `<mode> <name>`
 //! in [`GOTO_OPTION`] on its own tmux session and detaches; `tx _timeline-attach`, which runs
 //! on the outer client, picks it up. Every tmux call goes through `tx-client` against the core's
 //! own server.
@@ -172,20 +171,27 @@ struct Context<'a> {
     focus_key: Option<&'a str>,
 }
 
+/// Publishes the cursor lane on the focus channel. `operator`: a key or the mouse asked, which
+/// takes the channel over from any other timeline on it.
 fn sync_focus(
     app: &App,
     tmux: &Ui,
     focus_key: Option<&str>,
     last_focus: &mut Option<FocusEntry>,
+    operator: bool,
 ) {
     let Some(lane) = app.cursor_lane() else {
         return;
     };
     let entry = FocusEntry::from_lane(lane);
-    if last_focus.as_ref() != Some(&entry) {
-        focus::publish(tmux, focus_key, &entry);
-        *last_focus = Some(entry);
+    if !operator && last_focus.as_ref() == Some(&entry) {
+        return;
     }
+    let published = focus::read(tmux, focus_key);
+    if focus::publishes(&entry, last_focus.as_ref(), published.as_ref(), operator) {
+        focus::publish(tmux, focus_key, &entry);
+    }
+    *last_focus = Some(entry);
 }
 
 fn event_loop(
@@ -205,7 +211,12 @@ fn event_loop(
     terminal.draw(|frame| ui::render(app, frame))?;
     app.fit_initial();
     let mut last_focus: Option<FocusEntry> = None;
-    sync_focus(app, tmux, focus_key, &mut last_focus);
+    // The resident starts because its popup is opening.
+    let shown = resident.is_some()
+        || tmux
+            .current_session_name()
+            .is_some_and(|session| tmux.session_attached(&session));
+    sync_focus(app, tmux, focus_key, &mut last_focus, shown);
     let mut next_tick = Instant::now() + TICK;
     let mut last_wheel_zoom: Option<Instant> = None;
     let mut pending_event: Option<Event> = None;
@@ -223,12 +234,15 @@ fn event_loop(
             }
         };
         if let Some(event) = first_event {
+            let mut operator = is_input(&event);
             dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             // drain what arrived in the same burst (wheel notches, drag moves)
             while event::poll(Duration::ZERO)? {
-                dispatch(app, terminal, event::read()?, &mut last_wheel_zoom)?;
+                let event = event::read()?;
+                operator |= is_input(&event);
+                dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             }
-            sync_focus(app, tmux, focus_key, &mut last_focus);
+            sync_focus(app, tmux, focus_key, &mut last_focus, operator);
         }
         if let Some((sid, name, text)) = app.send_message.take() {
             let outcome = if tx_client::remote::split_target(&name).is_some() {
@@ -269,11 +283,11 @@ fn event_loop(
             }
         }
         if let Some(pick) = app.goto.take() {
-            jump(app, pick, core, tmux, resident)?;
+            jump(app, pick, core, tmux, resident);
         }
         if app.goto_peek {
             app.goto_peek = false;
-            focus_peek(tmux, resident, focus_key)?;
+            focus_peek(app, core, tmux, resident, focus_key);
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
@@ -284,7 +298,7 @@ fn event_loop(
             // A store hiccup keeps the last frame; the next tick retries.
             if let Ok(payload) = payload(core, builder, days_for(days, app.window()), now) {
                 app.refresh(payload, now);
-                sync_focus(app, tmux, focus_key, &mut last_focus);
+                sync_focus(app, tmux, focus_key, &mut last_focus, false);
             }
             next_tick = Instant::now() + TICK;
         }
@@ -294,8 +308,7 @@ fn event_loop(
             detach_session(tmux, session)?;
             app.quit = false;
             pending_event = wait_while_detached(tmux, session)?;
-            last_focus = None;
-            sync_focus(app, tmux, focus_key, &mut last_focus);
+            sync_focus(app, tmux, focus_key, &mut last_focus, true);
             next_tick = Instant::now();
         }
     }
@@ -347,6 +360,49 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
     status.map(drop)
 }
 
+/// Where the operator pressed the key.
+struct Viewer<'a> {
+    client: String,
+    pane: Option<String>,
+    /// The resident's session when it is viewed through prefix+T's popup: `_timeline-attach`
+    /// waits there to show a pick once the popup lets go. A resident attached into a pane, or on
+    /// a whole terminal, has nobody waiting, so the pick is shown from here.
+    popup: Option<&'a str>,
+}
+
+fn viewer<'a>(tmux: &Ui, resident: Option<&'a str>) -> Result<Viewer<'a>, String> {
+    let outside = || "not inside tmux".to_owned();
+    let Some(session) = resident else {
+        return Ok(Viewer {
+            client: tmux
+                .display_message("#{client_name}", None)
+                .ok_or_else(outside)?,
+            pane: tmux.current_pane_id(),
+            popup: None,
+        });
+    };
+    let client = tmux
+        .client_for_pane(&format!("={session}:"))
+        .ok_or_else(outside)?;
+    let hosting_pane = tmux
+        .resolve_outer_client(&client)
+        .and_then(|outer| outer.hosting_pane);
+    if hosting_pane.is_none()
+        && let Some(covered) = tmux.session_option(session, CLIENT_OPTION)
+    {
+        return Ok(Viewer {
+            client: covered,
+            pane: tmux.session_option(session, PANE_OPTION),
+            popup: Some(session),
+        });
+    }
+    Ok(Viewer {
+        client,
+        pane: hosting_pane,
+        popup: None,
+    })
+}
+
 /// A pick on lane `index`: show its session that way, or tell the user why not. A focus on a
 /// session no pane shows is declined here, with the timeline still open.
 fn jump(
@@ -355,79 +411,64 @@ fn jump(
     core: &TxCore,
     tmux: &Ui,
     resident: Option<&str>,
-) -> io::Result<()> {
+) {
     let lane = &app.payload.lanes[index];
     let outcome = if !lane.live {
         Err("not running".to_owned())
     } else {
-        match resident {
-            Some(session) => tmux
-                .set_session_option(
-                    session,
-                    GOTO_OPTION,
-                    &format!("{} {}", show.name(), lane.name),
-                )
-                .map_err(|error| error.to_string())
-                .and_then(|()| detach_session(tmux, session).map_err(|e| e.to_string())),
-            None => show_here(core, tmux, show, &lane.name),
-        }
+        show_from(core, tmux, resident, show, &lane.name).map_err(|reason| match show {
+            Show::Focus => format!("{reason} (a attach, p popup)"),
+            _ => reason,
+        })
     };
     if let Err(reason) = outcome {
         app.notice = Some(format!("{}: {reason}", lane.name));
     }
-    Ok(())
 }
 
-/// Focuses the linked `timeline-peek[-<key>]` pane if it exists and is attached; otherwise
-/// does nothing (leaving the timeline right where it is).
-fn focus_peek(tmux: &Ui, resident: Option<&str>, focus_key: Option<&str>) -> io::Result<()> {
+/// Focuses the linked `timeline-peek[-<key>]` pane, or tells the user why not.
+fn focus_peek(
+    app: &mut App,
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    focus_key: Option<&str>,
+) {
     let peek_session = focus::peek_session_name(focus_key);
-    if !tmux.has_session(&peek_session) {
-        return Ok(());
+    if let Err(reason) = show_from(core, tmux, resident, Show::Focus, &peek_session) {
+        let key = focus::normalize_key(focus_key)
+            .map(|key| format!(" --key {key}"))
+            .unwrap_or_default();
+        app.notice = Some(format!(
+            "{peek_session}: {reason} (tx timeline peek{key} --open shows it)"
+        ));
     }
-    match resident {
-        Some(session) => {
-            let client = tmux
-                .session_option(session, CLIENT_OPTION)
-                .or_else(|| tmux.display_message("#{client_name}", None));
-            let Some(client) = client else {
-                return Ok(());
-            };
-            let Some((_, outer_session)) = tmux.outer_client(&client) else {
-                return Ok(());
-            };
-            if tmux.pane_for_session(&peek_session, &outer_session).is_none() {
-                return Ok(());
-            }
-            if tmux
-                .set_session_option(session, GOTO_OPTION, &format!("focus {peek_session}"))
-                .is_ok()
-            {
-                detach_session(tmux, session)?;
-            }
-        }
-        None => {
-            let Some(client) = tmux.display_message("#{client_name}", None) else {
-                return Ok(());
-            };
-            let _ = tmux.focus_session(&client, &peek_session);
-        }
-    }
-    Ok(())
 }
 
-/// Shows session `name` from the pane this timeline runs in.
-fn show_here(core: &TxCore, tmux: &Ui, show: Show, name: &str) -> Result<(), String> {
+/// Shows session `name` from where the timeline is viewed. A popup lets go first, unless a focus
+/// has no pane to go to.
+fn show_from(
+    core: &TxCore,
+    tmux: &Ui,
+    resident: Option<&str>,
+    show: Show,
+    name: &str,
+) -> Result<(), String> {
+    let viewer = viewer(tmux, resident)?;
+    if show == Show::Focus {
+        tmux.check_focus(&viewer.client, name)?;
+    }
+    if let Some(session) = viewer.popup {
+        tmux.set_session_option(session, GOTO_OPTION, &format!("{} {name}", show.name()))
+            .map_err(|error| error.to_string())?;
+        return detach_session(tmux, session).map_err(|error| error.to_string());
+    }
     let session = if tx_client::remote::split_target(name).is_some() {
         tx_client::remote::ensure_proxy(core, tmux, name)?
     } else {
         name.to_owned()
     };
-    let client = tmux
-        .display_message("#{client_name}", None)
-        .ok_or_else(|| "not inside tmux".to_owned())?;
-    let pane = tmux.current_pane_id();
-    tmux.show_session(&client, show, &session, pane.as_deref())
+    tmux.show_session(&viewer.client, show, &session, viewer.pane.as_deref())
 }
 
 /// Opens the highlighted lane's artifact list as a centered modal over the timeline (works for
@@ -442,19 +483,16 @@ fn open_artifacts(
     terminal: &mut ratatui::DefaultTerminal,
 ) -> io::Result<()> {
     let lane = &app.payload.lanes[index];
-    let client = match resident {
-        Some(session) => tmux
-            .session_option(session, CLIENT_OPTION)
-            .or_else(|| tmux.display_message("#{client_name}", None)),
-        None => tmux.display_message("#{client_name}", None),
-    };
-    let Some(client) = client else {
-        app.notice = Some(format!("{}: not inside tmux", lane.name));
-        return Ok(());
-    };
-    let pane = match resident {
-        Some(session) => tmux.session_option(session, PANE_OPTION),
-        None => tmux.current_pane_id(),
+    let Viewer {
+        client,
+        pane,
+        popup,
+    } = match viewer(tmux, resident) {
+        Ok(viewer) => viewer,
+        Err(reason) => {
+            app.notice = Some(format!("{}: {reason}", lane.name));
+            return Ok(());
+        }
     };
     execute!(io::stdout(), DisableMouseCapture)?;
     let mut command = Command::new(tx_core::sdk::tx_bin());
@@ -464,7 +502,7 @@ fn open_artifacts(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
-    if resident.is_some() {
+    if popup.is_some() {
         command.arg("--after-popup");
     }
     command.args(["--client", &client]);
@@ -496,7 +534,7 @@ fn open_artifacts(
     terminal.clear()?;
     match outcome {
         Ok(true) => {
-            if let Some(session) = resident {
+            if let Some(session) = popup {
                 detach_session(tmux, session)?;
             }
         }
@@ -504,6 +542,11 @@ fn open_artifacts(
         Err(reason) => app.notice = Some(format!("{}: {reason}", lane.name)),
     }
     Ok(())
+}
+
+/// The operator's own doing, unlike a resize.
+fn is_input(event: &Event) -> bool {
+    matches!(event, Event::Key(_) | Event::Mouse(_))
 }
 
 fn is_wheel_zoom(mouse: &ratatui::crossterm::event::MouseEvent) -> bool {

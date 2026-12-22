@@ -367,13 +367,7 @@ fn open_artifacts(
     resident: Option<&str>,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> io::Result<()> {
-    let client = match resident {
-        Some(session) => tmux
-            .session_option(session, CLIENT_OPTION)
-            .or_else(|| tmux.display_message("#{client_name}", None)),
-        None => tmux.display_message("#{client_name}", None),
-    };
-    let Some(client) = client else {
+    let Some(client) = viewing_client(tmux, resident) else {
         app.notice = Some(format!("{name}: not inside tmux"));
         return Ok(());
     };
@@ -429,9 +423,21 @@ fn open_artifacts(
     Ok(())
 }
 
+/// The client the board is viewed on: for a resident, the one its popup covers.
+fn viewing_client(tmux: &Ui, resident: Option<&str>) -> Option<String> {
+    resident
+        .and_then(|session| tmux.session_option(session, CLIENT_OPTION))
+        .or_else(|| tmux.display_message("#{client_name}", None))
+}
+
 /// Shows agent `name` that way: through the popup's goto option when resident, else from the
-/// pane this board runs in.
+/// pane this board runs in. A focus with no pane to go to is declined, the board still open.
 fn show_agent(tmux: &Ui, resident: Option<&str>, show: Show, name: &str) -> Result<(), String> {
+    let client = viewing_client(tmux, resident).ok_or_else(|| "not inside tmux".to_owned())?;
+    if show == Show::Focus {
+        tmux.check_focus(&client, name)
+            .map_err(|reason| format!("{name}: {reason} (a attach, p popup)"))?;
+    }
     match resident {
         Some(session) => {
             tmux.set_session_option(session, GOTO_OPTION, &format!("{} {name}", show.name()))
@@ -439,9 +445,6 @@ fn show_agent(tmux: &Ui, resident: Option<&str>, show: Show, name: &str) -> Resu
             detach_session(tmux, session).map_err(|error| error.to_string())
         }
         None => {
-            let client = tmux
-                .display_message("#{client_name}", None)
-                .ok_or_else(|| "not inside tmux".to_owned())?;
             let pane = tmux.current_pane_id();
             tmux.show_session(&client, show, name, pane.as_deref())
         }

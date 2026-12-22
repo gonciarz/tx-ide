@@ -86,7 +86,7 @@ pub fn words(request: &Request) -> Option<Vec<String>> {
             }
         }
         Request::Respawn { id, .. } => vec!["respawn", id.as_str()],
-        Request::Focus { .. } | Request::Artifacts { .. } => return None,
+        Request::Show { .. } | Request::Artifacts { .. } => return None,
     };
     Some(words.into_iter().map(str::to_owned).collect())
 }
@@ -100,7 +100,7 @@ fn lines(request: &Request) -> (String, String) {
         Request::Respawn { name, .. } => {
             (format!("respawning {name}…"), format!("respawned {name}"))
         }
-        Request::Focus { name } | Request::Artifacts { name, .. } => (name.clone(), name.clone()),
+        Request::Show { name, .. } | Request::Artifacts { name, .. } => (name.clone(), name.clone()),
     }
 }
 

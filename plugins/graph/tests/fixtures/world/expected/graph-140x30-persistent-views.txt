@@ -27,4 +27,4 @@
                                                                                                         │                                  │
                                                                                                         ╰──────────────────────────────────╯
   ╭╮ selected   ╭╮ working   ╭╮ needs you   ╭╮ idle   ⠉⠒⠤ messages   ⠁⠂⠄ lineage only
-  enter jump · m message · f fork · A artifacts · x stop · g group: persistent-views · ? keys
+  ⏎ open · f focus · m message · F fork · A artifacts · x stop · g: persistent-views · ? keys

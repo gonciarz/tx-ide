@@ -26,7 +26,7 @@ verbs:
     bin: tx-artifacts
     args: [_artifact-pick]
   - name: _artifact-go
-    usage: "_artifact-go <session> <client> focus|attach-to|popup artifact|session|view <id>   show a view (internal)"
+    usage: "_artifact-go <session> <client> focus|open|attach-to|popup artifact|session|view <id>   show a view (internal)"
     bin: tx-artifacts
     args: [_artifact-go]
 

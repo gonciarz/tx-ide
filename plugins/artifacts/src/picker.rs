@@ -4,8 +4,9 @@
 //! Pure list logic ([`Picker`]), keys in and the chosen action out, around tx-client's editor
 //! terminal layer. A row's key (`1`…`9`, then choose-tree's `M-a`…`M-z`, `M-A`…`M-Z`) moves the
 //! cursor to that row, as j/k and the arrows move it by one. Then, as on a timeline lane, the
-//! picks are tx-client's ways of showing a session ([`Show`]): Enter focuses the cursor's row, a
-//! attaches it into a pane the operator picks next (attach-to), p opens it in a popup. Esc, q or
+//! picks are tx-client's ways of showing a session ([`Show`]): Enter opens the cursor's row, f
+//! focuses the pane showing it, a attaches it into a pane the operator picks next (attach-to), p
+//! opens it in a popup. Esc, q or
 //! Ctrl-C close. A list taller than the popup scrolls with the cursor.
 
 use std::io;
@@ -15,7 +16,7 @@ use tx_client::render::{BOLD, RESET};
 use tx_client::show::Show;
 use tx_client::theme::{MARK, Role, active};
 
-pub const HINT: &str = "key go to row   ⏎ focus   a attach to a pane   p popup   Esc close";
+pub const HINT: &str = "key go to row   ⏎ open   f focus   a attach   p popup   Esc close";
 /// Screen lines that are not list: the header, a blank line and the hint.
 pub const CHROME_ROWS: usize = 3;
 
@@ -98,8 +99,9 @@ impl<'a> Picker<'a> {
                 self.cursor = (self.cursor + 1).min(self.rows.saturating_sub(1));
             }
             Key::Enter | Key::Char('\r') | Key::Char('\n') => {
-                return Some(self.row().map(|index| (Show::Focus, index)));
+                return Some(self.row().map(|index| (Show::Open, index)));
             }
+            Key::Char('f') => return Some(self.row().map(|index| (Show::Focus, index))),
             Key::Char('a') => return Some(self.row().map(|index| (Show::AttachTo, index))),
             Key::Char('p') => return Some(self.row().map(|index| (Show::Popup, index))),
             Key::Char('1'..='9') | Key::Alt(_) => {
@@ -381,7 +383,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_go_to_a_row_enter_focuses_a_attaches_to_p_pops_up() {
+    fn keys_go_to_a_row_enter_opens_f_focuses_a_attaches_to_p_pops_up() {
         let items = vec![
             Item::Section("X".to_owned()),
             Item::Row("a".to_owned()),
@@ -391,7 +393,8 @@ mod tests {
         ];
         let mut picker = Picker::new("H", &items);
         assert_eq!(picker.handle(Key::Down), None);
-        assert_eq!(picker.handle(Key::Enter), Some(Some((Show::Focus, 1))));
+        assert_eq!(picker.handle(Key::Enter), Some(Some((Show::Open, 1))));
+        assert_eq!(picker.handle(Key::Char('f')), Some(Some((Show::Focus, 1))));
         assert_eq!(picker.handle(Key::Char('3')), None);
         assert_eq!(
             picker.handle(Key::Char('a')),
@@ -401,7 +404,6 @@ mod tests {
         assert_eq!(picker.handle(Key::Char('p')), Some(Some((Show::Popup, 0))));
         assert_eq!(picker.handle(Key::Char('0')), None);
         assert_eq!(picker.handle(Key::Char('7')), None);
-        assert_eq!(picker.handle(Key::Char('f')), None);
         assert_eq!(picker.handle(Key::Char('l')), None);
         assert_eq!(picker.handle(Key::Char('q')), Some(None));
     }

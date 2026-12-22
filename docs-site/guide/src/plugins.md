@@ -209,9 +209,10 @@ Tier `ui` (it requires `ui`); its program is `tx-nuke`.
 
 **`picker`**: `pick` is the fzf process picker on prefix+t. It lists running agents and other programs,
 newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
-tag. A pick is shown as a timeline lane is: Enter focuses it (the pane already showing it, else
-nested into the launching view's pane, else the terminal switched to it), a picks a pane to attach
-it into, p opens it in a full-screen popup (alt-a and alt-p while searching).
+tag. Enter attaches the pick where the picker was opened (nested into the launching view's pane,
+else the terminal switched to it). As on a timeline lane, f focuses the pane already showing it, a
+picks a pane to attach it into, p opens it in a full-screen popup (alt-f, alt-a and alt-p while
+searching).
 Tier `ui` (it requires `ui` and needs `fzf`); its program is `tx-picker`. The picker's own verbs that fzf runs as children (the reload once a
 second, the Esc handler, the roles) run `tx-picker` directly, one process each, not through `tx`;
 `kill` and `_edit-tag` start with `tx`.
@@ -253,8 +254,8 @@ another editor, it opens the saved patch as text. Any other kind is opened by th
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
 session's effort group. prefix+A lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup
-over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then, as on a timeline
-lane, Enter focuses its editor, a picks a pane to attach it into (attach-to, starting on that pane)
+over the terminal). A row's key (`1`…`9`, `M-a`…) moves the cursor to it; then
+Enter opens its editor, and as on a timeline lane f focuses the pane already showing it, a picks a pane to attach it into (attach-to, starting on that pane)
 and p opens it in a full-screen popup titled with its tags and owner. Tier `core`. Its verbs run as the program `tx-artifacts` (`plugins/artifacts/plugin.yaml`).
 
 **`nvim`** supplies the Neovim runtime for editor processes and harness previews. It has no
@@ -273,10 +274,12 @@ rendering. Use `:TourClear` to clear the current walkthrough. The older JSON loa
 
 **`timeline`**: `timeline` draws swimlanes of session activity from the transcripts' turn
 markers; `timeline health` prints, per agent record, what the timeline can read for it; prefix+T opens a resident timeline view in a popup
-(q detaches, it stays warm). On a lane, as in prefix+A: Enter focuses its agent,
-a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
+(q detaches, it stays warm). On a lane, f focuses the pane showing its
+agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
+`timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup.
+popup. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
+session attached into a pane. The peek follows the timeline you last used a key or the mouse in.
 `C` opens its settings panel: the window, whether inactive live agents outside the window hide
 (`hide_inactive`), whether lanes whose agents have all ended
 hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
@@ -309,7 +312,7 @@ as you type to the issues in hand (`label:bug -label:wip assignee:sok no:assigne
 milestone:0.2 is:open "free text"`; Enter keeps the filter, Esc clears it; the header counts
 what it hides). `L` opens the issue's labels, the repository's list ticked where the issue has
 them: space ticks, Enter applies. `s` starts a `developer` agent on the issue in that checkout,
-tagged and prompted with it; Enter, a and p show the agent working on it as the timeline shows a
+tagged and prompted with it; Enter opens the agent working on it, f, a and p show it as the timeline shows a
 lane, and `A` opens its artifacts; `o` opens the issue in the browser, `c` comments and `n` files an issue (`gh` opens your
 editor in the view), `x` closes or reopens, `m` assigns you or unassigns you, `r` fetches now
 (every 60 s otherwise), `?` lists the keys. prefix+b opens the resident board of the pane's checkout in a popup (q detaches, it
@@ -362,8 +365,8 @@ window (`--last`, default 1h), brighter the busier, with the count on the edge. 
 agents active in the window and the ancestors that connect them are shown; `--tag` and `--group`
 narrow it, and `g` cycles the group. It is live: each new message travels its edge as a pulse.
 From 130 columns a sidebar shows the selected agent. Keys act through `tx`: `s` sends a line as
-you, `f` forks, `x` stops (after `y`), `r` respawns an ended agent, `A` opens its artifacts, Enter
-jumps to its pane; `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
+you, `F` forks, `x` stops (after `y`), `r` respawns an ended agent, `A` opens its artifacts, `f`
+focuses the pane showing it, Enter opens it (that pane, else here); `?` lists them. prefix+g opens a resident graph in a popup (q detaches, it
 stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bundle
 (`plugins/graph/plugin.yaml`): its verbs run as the program `tx-graph`.
 

@@ -41,8 +41,8 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
   YAML (`tx layout save`), or press `w` then `n` in the home and let `layout-author` write one from
   a one-line description.
 - **Unified lists**: the process picker (`prefix+t`), timeline (`prefix+T`), board (`prefix+b`)
-  and artifacts menu (`prefix+A`) share one set of keys — `Enter` focuses, `a` attaches into a pane
-  you pick, `p` opens in a full-screen popup.
+  and artifacts menu (`prefix+A`) share one set of keys — `f` focuses the pane showing an agent,
+  `a` attaches it into a pane you pick, `p` opens it in a full-screen popup.
 
 <p align="center">
   <img src="docs/media/layout-open.gif" alt="Opening a saved pane layout with tx layout open: a developer agent on the left, nvim on its worktree top-right, and a shell bottom-right" width="880">
@@ -77,8 +77,8 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
 ### Watching the swarm
 
 - **The agent graph** (`prefix+g`): agents arranged by lineage depth with live pulsing edges for
-  every message between them and you. Send (`s`), fork (`f`), stop (`x`), respawn (`r`), open
-  artifacts (`A`) or jump (`Enter`) straight from the graph.
+  every message between them and you. Send (`s`), fork (`F`), stop (`x`), respawn (`r`), open
+  artifacts (`A`), focus (`f`) or open (`Enter`) straight from the graph.
 
 <p align="center">
   <img src="docs/media/swarm-graph.gif" alt="The live agent graph (prefix+g) showing messages pulsing between the operator and agents" width="880">

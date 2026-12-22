@@ -33,10 +33,10 @@ const POPUP_ROWS: &str = "30";
 
 const USAGE: &str = "\
 usage: tx timeline [--days N] [--last DURATION] [--key NAME] [--snapshot [--cols N] [--rows N]] [--now EPOCH]
-       tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]
+       tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|open|attach-to|popup]]
        tx timeline health
 ";
-const PEEK_USAGE: &str = "usage: tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|attach-to|popup]]\n";
+const PEEK_USAGE: &str = "usage: tx timeline peek [--key NAME] [--interactive] [--open [--detach] [--show focus|open|attach-to|popup]]\n";
 const JSON_USAGE: &str = "usage: tx _timeline-json [--days N] [--now EPOCH] [--extended]\n";
 
 pub fn verbs() -> Vec<Arc<dyn Verb>> {
@@ -167,7 +167,7 @@ pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
         interactive: false,
         open: false,
         detach: false,
-        show: Show::Focus,
+        show: Show::Open,
     };
     let mut show_given = false;
     let mut iter = argv.iter();
@@ -188,7 +188,7 @@ pub fn parse_peek_options(argv: &[String]) -> Result<PeekOptions, String> {
                     .next()
                     .ok_or_else(|| "argument --show: expected a value".to_owned())?;
                 options.show = Show::parse(value).ok_or_else(|| {
-                    format!("argument --show: expected focus, attach-to or popup, got '{value}'")
+                    format!("argument --show: expected focus, open, attach-to or popup, got '{value}'")
                 })?;
                 show_given = true;
             }
@@ -414,7 +414,7 @@ impl Verb for TimelineOpen {
 }
 
 /// The popup is a client of a persistent resident timeline, so closing it keeps the cache warm.
-/// A pick in the resident (Enter / a / p) is shown once the attach returns, through tx-client
+/// A pick in the resident (f / a / p) is shown once the attach returns, through tx-client
 /// ([`Ui::show_session`], safe from inside this popup). `<pane> <client>` are where prefix+T
 /// was pressed. Without them (the home TUI's popup) the client is the caller's and attach-to
 /// starts on whatever pane is active: from inside a popup tmux cannot tell which pane it covers.
@@ -484,6 +484,10 @@ impl Verb for TimelineAttach {
             .env_remove("TMUX")
             .status()
             .map_err(failed)?;
+        // The popup is gone: a resident viewed elsewhere shows its picks itself.
+        for option in [run::CLIENT_OPTION, run::PANE_OPTION] {
+            ui.quiet(&["set-option", "-u", "-t", &target_session, option]);
+        }
         // A pick in the resident left `<mode> <name>` behind and detached us.
         if let Some(pick) = ui.session_option(POPUP_SESSION, run::GOTO_OPTION) {
             ui.quiet(&["set-option", "-u", "-t", &target_session, run::GOTO_OPTION]);

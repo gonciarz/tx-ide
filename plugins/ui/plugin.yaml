@@ -40,7 +40,7 @@ verbs:
     bin: tx-ui
     args: [_theme-apply]
   - name: _show-session
-    usage: "_show-session <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+    usage: "_show-session <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
     bin: tx-ui
     args: [_show-session]
   - name: _attach-to-pane
@@ -57,7 +57,7 @@ verbs:
     args: [_focus-adjacent-screen]
   # Older running servers still have these commands in their bindings.
   - name: _show
-    usage: "_show <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+    usage: "_show <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
     bin: tx-ui
     args: [_show]
   - name: _attach-into

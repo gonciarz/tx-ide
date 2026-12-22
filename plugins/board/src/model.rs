@@ -217,7 +217,7 @@ pub struct Card {
 }
 
 impl Card {
-    /// The agent Enter / a / p show: the first running one.
+    /// The agent Enter / f / a / p show: the first running one.
     pub fn live_agent(&self) -> Option<&CardAgent> {
         self.agents.iter().find(|agent| agent.running())
     }

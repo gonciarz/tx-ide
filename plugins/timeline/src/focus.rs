@@ -114,6 +114,23 @@ impl FocusEntry {
     }
 }
 
+/// Whether a timeline whose cursor is on `entry` writes it to the channel. An operator's key
+/// always does; a refresh only while the channel still holds what this timeline had there
+/// (`last`), so a timeline in the background never takes it from the one in use.
+pub fn publishes(
+    entry: &FocusEntry,
+    last: Option<&FocusEntry>,
+    published: Option<&FocusEntry>,
+    operator: bool,
+) -> bool {
+    let Some(published) = published else {
+        return true;
+    };
+    let ours =
+        last.is_some_and(|last| (&last.sid, &last.name) == (&published.sid, &published.name));
+    (operator || ours) && published != entry
+}
+
 /// Writes `entry` to the tmux server's global focus option (best effort when no server runs).
 pub fn publish(ui: &Ui, key: Option<&str>, entry: &FocusEntry) {
     let option = focus_option(key);
@@ -152,6 +169,28 @@ mod tests {
         assert_eq!(peek_session_name(None), "timeline-peek");
         assert_eq!(peek_session_name(Some("default")), "timeline-peek");
         assert_eq!(peek_session_name(Some("left")), "timeline-peek-left");
+    }
+
+    #[test]
+    fn a_background_timeline_leaves_the_channel_alone() {
+        let entry = |name: &str, state: &str| FocusEntry {
+            name: name.to_owned(),
+            sid: name.to_owned(),
+            live: true,
+            state: state.to_owned(),
+            meta: String::new(),
+        };
+        let (idle, working, other) = (
+            entry("a", "idle"),
+            entry("a", "working"),
+            entry("b", "idle"),
+        );
+        assert!(publishes(&idle, None, None, false), "a free channel");
+        assert!(!publishes(&idle, None, Some(&other), false), "just started");
+        assert!(publishes(&working, Some(&idle), Some(&idle), false));
+        assert!(!publishes(&working, Some(&idle), Some(&other), false));
+        assert!(publishes(&idle, Some(&idle), Some(&other), true), "a key");
+        assert!(!publishes(&idle, Some(&idle), Some(&idle), true));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! `tx _show-session <client> focus|attach-to|popup <session> [<pane>]` ([`Ui::show_session`]) and
+//! `tx _show-session <client> focus|open|attach-to|popup <session> [<pane>]` ([`Ui::show_session`]) and
 //! `tx _attach-to-pane <client> <session> <pane>` (attach-to's Enter, [`Ui::attach_into`]): showing
 //! a session for plugins and key binds that go through `tx`. A failure goes to `client`'s status
 //! line as well.
@@ -9,7 +9,7 @@ use tx_client::show::Show;
 use tx_client::tmux::Ui;
 
 const SHOW_USAGE: &str =
-    "usage: tx _show-session <client> focus|attach-to|popup <session> [<pane>]\n";
+    "usage: tx _show-session <client> focus|open|attach-to|popup <session> [<pane>]\n";
 const ATTACH_TO_PANE_USAGE: &str = "usage: tx _attach-to-pane <client> <session> <pane>\n";
 
 fn usage(io: &mut VerbIo<'_>, text: &str) -> Result<i32, VerbError> {
@@ -40,10 +40,10 @@ impl Verb for ShowSession {
     fn usage(&self) -> &'static str {
         match self.0 {
             "_show" => {
-                "_show <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+                "_show <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
             }
             _ => {
-                "_show-session <client> focus|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
+                "_show-session <client> focus|open|attach-to|popup <session> [<pane>]   show a session on the terminal (internal)"
             }
         }
     }

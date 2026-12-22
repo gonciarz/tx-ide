@@ -3,7 +3,7 @@
 //! TAB panel hides. `_list` is its feed (fzf re-runs it to reload), `pick` is the interactive
 //! loop with its vim normal and search modes. Enter attaches the pick where the picker was opened
 //! ([`Ui::open_session`]); the other keys show it as other lists of agents do
-//! ([`Ui::show_session`]): `f` focuses it, `a` attaches it to a pane, `p` opens it in a popup.
+//! ([`Ui::show_session`]): `f` focuses the pane showing it, `a` attaches it to a pane, `p` opens it in a popup.
 //! `_picker-key`, `_roles`, `_toggle-hide` and `_roles-panel` serve the fzf binds. Port of main's `tx attach` without `--host`/`--all` and without the digit
 //! picks. Publishes `keys/picker.tmux`.
 
@@ -435,15 +435,6 @@ impl Verb for Pick {
         let mut start_in_search = !query.is_empty();
         let mut focus_target: Option<String> = None;
         let mut status_banner: Option<String> = None;
-        let header_cols = format!(
-            "{:<width$}   {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
-            "NAME",
-            "LOCATION",
-            "STARTED",
-            "IDLE",
-            "ROLE",
-            width = namew.max(0) as usize,
-        );
         loop {
             let listing = match initial_listing.take() {
                 Some(listing) => listing,
@@ -470,10 +461,13 @@ impl Verb for Pick {
             }
             if let Some(banner) = status_banner.take() {
                 load_actions.push("unbind(load)".to_owned());
-                load_actions.push(format!(
-                    "change-header:{banner}\n{}\n{header_cols}",
-                    chips_line(hidden)
-                ));
+                // In the footer: the cursor landing on its row redraws the header.
+                let keys = if start_in_search {
+                    search_footer()
+                } else {
+                    normal_footer()
+                };
+                load_actions.push(format!("change-footer:{banner}\n{keys}"));
             } else if !load_actions.is_empty() {
                 load_actions.push("unbind(load)".to_owned());
             }
@@ -557,6 +551,20 @@ impl Verb for Pick {
                         continue;
                     }
                 }
+            }
+            if choice == Choice::Show(Show::Focus)
+                && ui.inside()
+                && let Err(reason) = ui.check_focus(&client, name)
+            {
+                query = returned_query.to_owned();
+                start_in_search = !query.is_empty();
+                focus_target = Some(name.to_owned());
+                status_banner = Some(format!(
+                    "{}{BOLD} {}  {name}: {reason} (enter opens it here){RESET}",
+                    active().ansi_fg(Role::Signal),
+                    active().glyphs.needs_you
+                ));
+                continue;
             }
             let session_name = if tx_client::remote::split_target(name).is_some() {
                 match tx_client::remote::ensure_proxy(core, &ui, name) {

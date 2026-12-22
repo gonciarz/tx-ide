@@ -57,7 +57,7 @@ tx remote open <host>:<name> --detach
 ## Open, message, stop, and disconnect
 
 ```bash
-tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]
+tx remote open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]
 tx remote attach <host>:<agent>                   # open and attach directly outside tmux
 tx remote send [--via <label>] <host>:<agent> -- "<message>"
 tx remote interrupt <host>:<agent>

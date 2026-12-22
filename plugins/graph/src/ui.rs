@@ -32,16 +32,17 @@ const STUB_LENGTH: f64 = 12.0;
 /// The sidebar shows from this terminal width up, when the graph keeps full boxes beside it.
 const SIDEBAR_FROM: u16 = 130;
 const SIDEBAR_WIDTH: u16 = 36;
-const KEYS: [(&str, &str); 14] = [
+const KEYS: [(&str, &str); 15] = [
     ("tab / ⇧tab", "next / previous agent, column by column"),
     (
         "h j k l",
         "the nearest agent left, below, above, right; past the edge, scroll",
     ),
     ("wheel", "scroll"),
-    ("enter", "jump to the agent's pane"),
+    ("enter", "open the agent: jump to its pane, else show it here"),
+    ("f", "focus the agent's pane, if one shows it"),
     ("m", "message the agent, as you"),
-    ("f", "fork the agent (asks for a name; blank: <name>-fork)"),
+    ("F", "fork the agent (asks for a name; blank: <name>-fork)"),
     ("A", "the agent's artifacts"),
     ("x", "stop the agent, after y"),
     ("r", "respawn an ended agent"),
@@ -297,7 +298,7 @@ fn footer_line(app: &App) -> Line<'static> {
             let group = app.group().unwrap_or("all");
             Line::styled(
                 format!(
-                    "  enter jump · m message · f fork · A artifacts · x stop · g group: {group} · ? keys"
+                    "  ⏎ open · f focus · m message · F fork · A artifacts · x stop · g: {group} · ? keys"
                 ),
                 dim(),
             )

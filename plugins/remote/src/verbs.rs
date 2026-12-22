@@ -45,7 +45,7 @@ subcommands:
   enable <host> | disable <host> | toggle <host> switch a remote host on or off in config.yaml
   agents [<host>] [--ended] [--json]             list agents on enabled remote host(s)
   artifacts <host>:<agent> [--json]              list artifacts touched by a remote agent
-  open <host>:<agent> [--show focus|attach-to|popup] [--detach]
+  open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]
                                                  open or focus local tmux proxy for a remote agent
   attach <host>:<agent>                          open and attach terminal to a remote agent
   create <host>:<name> [tx create flags...]      create an agent on <host> using its own harness
@@ -899,19 +899,19 @@ fn open_remote_agent(
     direct_attach: bool,
 ) -> Result<i32, VerbError> {
     let mut target_token: Option<&str> = None;
-    let mut show_mode = Show::Focus;
+    let mut show_mode = Show::Open;
     let mut detach = false;
     let mut index = 0;
     while index < argv.len() {
         match argv[index].as_str() {
             "--show" => {
                 let Some(value) = argv.get(index + 1) else {
-                    let _ = writeln!(io.stderr, "tx remote open: --show requires focus|attach-to|popup");
+                    let _ = writeln!(io.stderr, "tx remote open: --show requires focus|open|attach-to|popup");
                     return Ok(2);
                 };
                 show_mode = Show::parse(value).ok_or_else(|| {
                     VerbError::Failed(format!(
-                        "unknown --show mode {value:?} (expected focus, attach-to or popup)"
+                        "unknown --show mode {value:?} (expected focus, open, attach-to or popup)"
                     ))
                 })?;
                 index += 2;
@@ -928,7 +928,7 @@ fn open_remote_agent(
                 if target_token.replace(value).is_some() {
                     let _ = writeln!(
                         io.stderr,
-                        "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]"
+                        "usage: tx remote open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]"
                     );
                     return Ok(2);
                 }
@@ -939,7 +939,7 @@ fn open_remote_agent(
     let Some(target_token) = target_token else {
         let _ = writeln!(
             io.stderr,
-            "usage: tx remote open <host>:<agent> [--show focus|attach-to|popup] [--detach]"
+            "usage: tx remote open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]"
         );
         return Ok(2);
     };

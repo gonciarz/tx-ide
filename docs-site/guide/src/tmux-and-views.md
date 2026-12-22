@@ -182,23 +182,27 @@ tmux-nav calls `tx _focus-adjacent-screen`. Older tmux bindings can continue to 
 
 A plugin that lets the operator pick a session shows it through tx-client, either with
 `Ui::show_session(client, show, session, pane)` in-process or with
-`tx _show-session <client> focus|attach-to|popup <session> [<pane>]`. Every list of agents does, with
-the same keys: Enter focuses, a attaches to, p pops up, in the timeline (prefix+T), the board
-(prefix+b) and prefix+A; the graph's Enter focuses too. The picker (prefix+t) differs on Enter:
-it always attaches where the picker was opened (`Ui::open_session`: a nested attach into that
-pane when it is a host view's shell, else the terminal switched to the session), and f focuses.
-prefix+A titles its popup with `Ui::show_popup`.
+`tx _show-session <client> focus|open|attach-to|popup <session> [<pane>]`. Every list of agents does, with
+the same keys: f focuses, a attaches to, p pops up, in the picker (prefix+t), the timeline
+(prefix+T), the board (prefix+b) and prefix+A; the graph (prefix+g) has f. The home does not have
+these keys yet. Enter is each list's main action: open in the board, the graph and prefix+A, the
+linked `timeline-peek` pane in the timeline, and in the picker always an attach where the picker
+was opened (`Ui::open_session`, the second half of open). prefix+A titles its popup with
+`Ui::show_popup`.
 
 - **focus** moves the terminal to the pane already showing the session. When no pane it can
-  reach shows it, the session is nest-attached into `pane` if that is a shell of a view built to
-  host nested attaches (the home base, the tutor), else the terminal is switched to it.
+  reach shows it, nothing moves and the reason is shown. A list in a popup asks
+  `Ui::check_focus` first, so it can stay open and say so.
+- **open** focuses the session, and when that finds no pane, nest-attaches it into `pane` if that
+  is a shell of a view built to host nested attaches (the home base, the tutor), else switches the
+  terminal to it.
 - **attach-to** lets the operator pick the pane. The `tx-attach-to` key table (in `keys/ui.tmux`)
   takes over the terminal's keys with the window's active border turned gold. h/j/k/l, the
   arrows, a pane number or a click select a pane, starting on `pane`. Enter attaches the session
   there (`tx _attach-to-pane`, which never replaces an agent's own pane), and Esc or q cancel.
 - **popup** nest-attaches the session in a popup covering the whole terminal.
 
-`client` may be a nested client: the terminal it is shown on is the one that moves. All three are
+`client` may be a nested client: the terminal it is shown on is the one that moves. All of them are
 safe to call from inside the caller's own popup. The popup is opened from a background
 `run-shell` that first closes the caller's popup, because a client shows one popup at a time and
 tmux silently drops a popup asked for while another is up.

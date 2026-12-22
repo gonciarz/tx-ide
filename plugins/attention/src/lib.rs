@@ -280,8 +280,7 @@ impl Attention {
         } else {
             mark.name.clone()
         };
-        // Only the pane already showing it: focus's fallback would switch the whole terminal.
-        ui.focus_session(client, &target_session)
+        ui.show_session(client, Show::Focus, &target_session, None)
             .or_else(|_| ui.show_session(client, Show::Popup, &target_session, None))
             .map_err(failed)?;
         Ok(0)

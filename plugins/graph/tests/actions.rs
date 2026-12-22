@@ -1,6 +1,7 @@
 mod world;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tx_client::show::Show;
 use tx_graph::actions;
 use tx_graph::app::{App, Mode, Request, Source};
 use tx_graph::model::Filter;
@@ -94,7 +95,7 @@ fn an_empty_send_and_escape_send_nothing() {
 fn fork_takes_a_name_or_the_default() {
     let mut app = app();
     select(&mut app, "pv-pr5");
-    key(&mut app, KeyCode::Char('f'));
+    key(&mut app, KeyCode::Char('F'));
     key(&mut app, KeyCode::Enter);
     let request = app.request.take().unwrap();
     assert!(matches!(
@@ -113,11 +114,27 @@ fn fork_takes_a_name_or_the_default() {
             "You are a fork of pv-pr5. Introduce yourself.".to_owned()
         ]
     );
-    key(&mut app, KeyCode::Char('f'));
+    key(&mut app, KeyCode::Char('F'));
     type_text(&mut app, "pr5-b");
     key(&mut app, KeyCode::Enter);
     let words = actions::words(&app.request.take().unwrap()).unwrap();
     assert_eq!(words[4..], ["--name".to_owned(), "pr5-b".to_owned()]);
+}
+
+#[test]
+fn enter_opens_and_f_focuses() {
+    let mut app = app();
+    select(&mut app, "pv-pr6");
+    for (code, show) in [(KeyCode::Enter, Show::Open), (KeyCode::Char('f'), Show::Focus)] {
+        key(&mut app, code);
+        assert_eq!(
+            app.request.take(),
+            Some(Request::Show {
+                show,
+                name: "pv-pr6".to_owned()
+            })
+        );
+    }
 }
 
 #[test]
@@ -141,7 +158,7 @@ fn stop_waits_for_y() {
 fn refusals_say_why() {
     let mut app = app();
     select(&mut app, "you");
-    for code in ['m', 'f', 'A', 'x', 'r'] {
+    for code in ['m', 'f', 'F', 'A', 'x', 'r'] {
         key(&mut app, KeyCode::Char(code));
         assert_eq!(app.request, None);
         assert!(
@@ -168,18 +185,19 @@ fn refusals_say_why() {
 }
 
 #[test]
-fn focus_and_artifacts_need_the_terminal() {
+fn show_and_artifacts_need_the_terminal() {
     let mut app = app();
     select(&mut app, "pv-pr4");
     key(&mut app, KeyCode::Enter);
-    let focus = app.request.take().unwrap();
+    let show = app.request.take().unwrap();
     assert_eq!(
-        focus,
-        Request::Focus {
+        show,
+        Request::Show {
+            show: Show::Open,
             name: "pv-pr4".into()
         }
     );
-    assert_eq!(actions::words(&focus), None);
+    assert_eq!(actions::words(&show), None);
     key(&mut app, KeyCode::Char('a'));
     assert_eq!(app.request, None);
     key(&mut app, KeyCode::Char('A'));

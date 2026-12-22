@@ -13,7 +13,7 @@ use super::model::{Board, Card, ColumnKind, Query};
 pub enum Request {
     /// `s`: a developer agent on the issue, tagged `issue-<n>`.
     StartAgent(u64),
-    /// Enter / a / p: show the agent working on the card.
+    /// Enter / f / a / p: show the agent working on the card.
     ShowAgent(Show, String),
     /// `A`: open the card's agent's artifacts overlay.
     Artifacts { id: String, name: String },
@@ -367,7 +367,8 @@ impl App {
                     }
                 });
             }
-            KeyCode::Enter => self.show(Show::Focus),
+            KeyCode::Enter => self.show(Show::Open),
+            KeyCode::Char('f') => self.show(Show::Focus),
             KeyCode::Char('a') => self.show(Show::AttachTo),
             KeyCode::Char('p') => self.show(Show::Popup),
             KeyCode::Char('A') => self.artifacts(),
@@ -476,6 +477,8 @@ mod tests {
         app.handle_key(key(KeyCode::Char('x')));
         assert_eq!(app.request, Some(Request::Reopen(3)));
         app.handle_key(key(KeyCode::Enter));
+        assert!(app.notice.as_deref().unwrap().starts_with("#3: no agent"));
+        app.handle_key(key(KeyCode::Char('f')));
         assert!(app.notice.as_deref().unwrap().starts_with("#3: no agent"));
         app.handle_key(key(KeyCode::Char('q')));
         assert!(app.quit);

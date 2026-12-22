@@ -1,4 +1,4 @@
-//! Enter's focus ([`Show::Focus`]) of an agent no pane shows, on a private tmux server: nested
+//! Enter's open ([`Show::Open`]) of an agent no pane shows, on a private tmux server: nested
 //! into the launching pane only where it is a host view's shell.
 
 use std::path::PathBuf;
@@ -96,7 +96,7 @@ fn an_agent_no_pane_shows_nests_into_a_home_shell_pane() {
         assert!(Instant::now() < deadline, "the home pane never ran a shell");
         std::thread::sleep(Duration::from_millis(50));
     }
-    ui.show_session("no-client", Show::Focus, "worker", Some(&home))
+    ui.show_session("no-client", Show::Open, "worker", Some(&home))
         .unwrap();
     let command = server.start_command(&home);
     assert!(
@@ -113,7 +113,7 @@ fn elsewhere_it_switches_the_client_and_leaves_the_pane_alone() {
     let before = server.start_command(&plain);
     // No client is attached in the test, so the switch itself fails, saying why.
     let error = ui
-        .show_session("no-client", Show::Focus, "worker", Some(&plain))
+        .show_session("no-client", Show::Open, "worker", Some(&plain))
         .unwrap_err();
     assert_eq!(error, "no terminal client");
     assert_eq!(server.start_command(&plain), before);

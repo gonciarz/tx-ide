@@ -440,7 +440,7 @@ impl Verb for BoardOpen {
 }
 
 /// The popup is a client of a persistent resident board, so closing it keeps it warm. A show
-/// in the resident (Enter / a / p) is done once the attach returns, through tx-client
+/// in the resident (Enter / f / a / p) is done once the attach returns, through tx-client
 /// ([`Ui::show_session`], safe from inside this popup). `<pane> <client>` are where prefix+b
 /// was pressed; `<path>` the pane's directory, which names the repository.
 struct BoardAttach {

@@ -11,7 +11,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::Rect;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use tx_client::message::{MessageAction, MessageBox};
+use tx_client::message::{MessageAction, MessageBox, Messenger};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
@@ -85,8 +85,10 @@ pub struct App {
     pub status: Option<String>,
     /// The `C` settings panel, while open.
     pub panel: Option<Panel>,
-    /// The `m` message drawer for `(lane_index, box)`, while open.
+    /// The message drawer for `(lane_index, box)`, while open.
     pub message_box: Option<(usize, MessageBox)>,
+    /// Shared message drawer entry point.
+    pub messenger: Messenger,
     /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
     pub send_message: Option<(String, String, String)>,
     /// A change made in the panel: `Some(value)` saves it to `config.yaml` and calls
@@ -134,6 +136,7 @@ impl App {
             status: None,
             panel: None,
             message_box: None,
+            messenger: Messenger::text_only(),
             send_message: None,
             save: None,
             edit_config: false,
@@ -559,11 +562,14 @@ impl App {
             KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
             KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
             KeyCode::Char('A') => self.artifacts = self.cursor,
-            KeyCode::Char('m') => {
+            KeyCode::Char(code) if Messenger::accepts_key(code) => {
                 if let Some(index) = self.cursor {
                     let lane = &self.payload.lanes[index];
                     if lane.live {
-                        self.message_box = Some((index, MessageBox::new(lane.target())));
+                        match self.messenger.open_for_key(code, lane.target()) {
+                            Ok(message_box) => self.message_box = Some((index, message_box)),
+                            Err(reason) => self.notice = Some(reason),
+                        }
                     } else {
                         self.notice = Some(format!("{}: not running", lane.target()));
                     }
@@ -590,6 +596,29 @@ impl App {
             _ => {}
         }
         self.keep_cursor_visible();
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        if let Some((_, message_box)) = &mut self.message_box {
+            message_box.handle_paste(text);
+        }
+    }
+
+    pub fn message_timeout(&self) -> Option<std::time::Duration> {
+        self.message_box
+            .as_ref()
+            .and_then(|(_, message_box)| message_box.pending_timeout())
+    }
+
+    pub fn poll_message_submit(&mut self) {
+        if let Some((lane_index, mut message_box)) = self.message_box.take() {
+            if let Some(text) = message_box.poll_submit() {
+                let lane = &self.payload.lanes[lane_index];
+                self.send_message = Some((lane.sid.clone(), lane.target(), text));
+            } else {
+                self.message_box = Some((lane_index, message_box));
+            }
+        }
     }
 
     fn keep_cursor_visible(&mut self) {
@@ -921,8 +950,9 @@ impl App {
         } else {
             "  r host"
         };
+        let message_hint = self.messenger.key_hint();
         format!(
-            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  m message  A artifacts  tab msg  / search{host_hint}  s/i  n now  C cfg  q   {zoom} {}",
+            "h/l pan  [] zoom  j/k lane  ⏎ peek  f focus  a/p attach  {message_hint}  A artifacts  tab msg  / search{host_hint}  s/i  n now  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -1290,6 +1320,44 @@ mod tests {
 
         app.payload.lanes[0].live = false;
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(app.message_box.is_none());
+        assert_eq!(app.notice.as_deref(), Some("one: not running"));
+    }
+
+    #[test]
+    fn shift_m_starts_finishes_and_sends_on_paste_for_live_lane() {
+        let mut app = app();
+        assert!(app.hint_line().contains("m message"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
+        assert!(app.message_box.is_none());
+        assert!(app.notice.as_deref().unwrap().contains("disabled"));
+
+        app.messenger = Messenger::with_voice(tx_client::message::VoiceConfig::Command(vec![
+            "sh".into(),
+            "-c".into(),
+            ":".into(),
+        ]));
+        assert!(app.hint_line().contains("m/M message"));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
+        assert!(app.message_box.is_some());
+
+        // Second M stops recording; paste arms the grace window so Handy's trailing Enter is
+        // consumed inside the drawer (never leaking into timeline's Enter -> goto_peek).
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
+        app.handle_paste("hello\nworld");
+        assert!(app.message_box.is_some());
+        assert!(app.message_timeout().is_some());
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.message_box.is_none());
+        assert!(!app.goto_peek);
+        assert_eq!(
+            app.send_message.take(),
+            Some(("sid-one".into(), "one".into(), "hello world".into()))
+        );
+
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('M')));
         assert!(app.message_box.is_none());
         assert_eq!(app.notice.as_deref(), Some("one: not running"));
     }

@@ -411,17 +411,20 @@ fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     Ok(2)
 }
 
-/// `plugins.ui.settings`: `default_view`, the home view `ui attach` lands on without a name.
+/// `plugins.ui.settings`: `default_view`, the home view `ui attach` lands on without a name, and
+/// `voice`, the optional dictation command for `M` in the shared message drawer.
 #[derive(Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub default_view: String,
+    pub voice: tx_client::message::VoiceConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             default_view: HOME_SESSION.to_owned(),
+            voice: tx_client::message::VoiceConfig::Auto,
         }
     }
 }

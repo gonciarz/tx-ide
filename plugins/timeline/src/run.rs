@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 
-use tx_client::message::{resolve_via, send_as_operator, sent_confirmation};
+use tx_client::message::{Messenger, resolve_via, send_as_operator, sent_confirmation};
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -161,8 +161,9 @@ pub fn run(
     let now = tx_core::events::now();
     let first = days_for(days, initial_window(&saved, &run));
     let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
+    app.messenger = Messenger::from_core(core);
     let mut terminal = ratatui::try_init()?;
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let result = event_loop(
         &mut terminal,
         &mut app,
@@ -176,7 +177,7 @@ pub fn run(
             focus_key,
         },
     );
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     result
 }
@@ -237,11 +238,14 @@ fn event_loop(
             Some(event) => Some(event),
             None => {
                 let remaining = next_tick.saturating_duration_since(Instant::now());
-                let wait = if tx_client::remote::available(core) {
+                let mut wait = if tx_client::remote::available(core) {
                     remaining.min(REMOTE_CACHE_POLL)
                 } else {
                     remaining
                 };
+                if let Some(message_wait) = app.message_timeout() {
+                    wait = wait.min(message_wait);
+                }
                 if event::poll(wait)? {
                     Some(event::read()?)
                 } else {
@@ -261,6 +265,7 @@ fn event_loop(
             publish_cursor(app, &publisher, operator);
             dirty = true;
         }
+        app.poll_message_submit();
         if let Some((sid, name, text)) = app.send_message.take() {
             let outcome = if tx_client::remote::split_target(&name).is_some() {
                 tx_client::remote::send_message(core, &name, &text)
@@ -274,6 +279,7 @@ fn event_loop(
                 Ok(()) => app.status = Some(sent_confirmation(&name)),
                 Err(error) => app.notice = Some(error),
             }
+            dirty = true;
         }
         if let Some((key, value)) = app.save.take() {
             let outcome = match &value {
@@ -371,7 +377,7 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "nvim".to_owned());
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture)?;
     ratatui::restore();
     // through the shell, so an editor given with its flags (`code -w`) runs as written
     let status = std::process::Command::new("sh")
@@ -381,7 +387,7 @@ fn edit_config(terminal: &mut ratatui::DefaultTerminal, path: &std::path::Path) 
         .arg(path)
         .status();
     *terminal = ratatui::try_init()?;
-    execute!(io::stdout(), EnableMouseCapture)?;
+    execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     terminal.clear()?;
     status.map(drop)
 }
@@ -521,7 +527,7 @@ fn open_artifacts(
             return Ok(());
         }
     };
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture)?;
     let mut command = Command::new(tx_core::sdk::tx_bin());
     command
         .args(core.config().cli_arguments())
@@ -557,7 +563,7 @@ fn open_artifacts(
         }
         Err(error) => Err(error.to_string()),
     };
-    let _ = execute!(io::stdout(), EnableMouseCapture);
+    let _ = execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     terminal.clear()?;
     match outcome {
         Ok(true) => {
@@ -591,6 +597,7 @@ fn dispatch(
 ) -> io::Result<()> {
     match event {
         Event::Key(key) if key.kind != KeyEventKind::Release => app.handle_key(key),
+        Event::Paste(text) => app.handle_paste(&text),
         Event::Mouse(mouse) if is_wheel_zoom(&mouse) => {
             let now = Instant::now();
             let throttled =

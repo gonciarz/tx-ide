@@ -8,9 +8,13 @@
 
 use std::io::{self, Write};
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, read as read_event};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, poll as poll_event, read as read_event,
+};
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Color as CrosstermColor, Print, ResetColor, SetAttribute, SetBackgroundColor,
@@ -27,11 +31,82 @@ use tx_core::{AgentId, CoreError, DeliveryReceipt, LlmEngineState, SendOptions, 
 use crate::editor::char_width;
 use crate::theme::{Role, active};
 use crate::tmux::Ui;
+pub use crate::voice::VoiceConfig;
 
 /// Minimum rows the bottom drawer takes inside a surface (1 input row + 2 rules + footer).
 pub const DRAWER_HEIGHT: u16 = 4;
 const MAX_INPUT_ROWS: u16 = 8;
 const FOOTER_HINT: &str = "enter send · esc cancel";
+const RECORDING_FOOTER_HINT: &str = "M finish & send · enter send · esc cancel";
+const TRANSCRIBING_FOOTER_HINT: &str = "transcribing… · enter send · esc cancel";
+const SENDING_FOOTER_HINT: &str = "sending… · esc cancel";
+/// Grace window after a voice transcription paste arrives before auto-submitting.
+/// When Handy has `auto_submit: true` (default `paste_delay_after_ms: 60`), its trailing Enter
+/// lands inside this window and submits immediately instead of leaking into the parent view.
+/// When Handy has `auto_submit: false`, the box submits automatically once the window elapses.
+const VOICE_AUTO_SUBMIT_DELAY: Duration = Duration::from_millis(350);
+
+/// How the operator opened the message drawer: typed (`m`) or voice-dictated (`M`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageMode {
+    Text,
+    Voice,
+}
+
+/// Opaque messaging handle held by embedded surfaces (`timeline`) so they stay agnostic to voice
+/// configuration and input modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Messenger {
+    voice: VoiceConfig,
+}
+
+impl Messenger {
+    /// Text-only messenger (used by default in unit tests so snapshots stay deterministic).
+    pub fn text_only() -> Self {
+        Self {
+            voice: VoiceConfig::Disabled,
+        }
+    }
+
+    /// Load messaging configuration from `core` (`plugins.ui.settings.voice`).
+    pub fn from_core(core: &TxCore) -> Self {
+        Self {
+            voice: crate::voice::from_core(core),
+        }
+    }
+
+    /// Build a messenger with an explicit [`VoiceConfig`] (for tests).
+    pub fn with_voice(voice: VoiceConfig) -> Self {
+        Self { voice }
+    }
+
+    /// Whether `character` opens the message drawer (`m` or `M`).
+    pub fn accepts_key(character: char) -> bool {
+        matches!(character, 'm' | 'M')
+    }
+
+    /// Open a [`MessageBox`] for `target_name` from a key accepted by [`Self::accepts_key`].
+    pub fn open_for_key(
+        &self,
+        character: char,
+        target_name: impl Into<String>,
+    ) -> Result<MessageBox, String> {
+        let mode = match character {
+            'M' => MessageMode::Voice,
+            _ => MessageMode::Text,
+        };
+        MessageBox::open(target_name, mode, &self.voice)
+    }
+
+    /// Footer key hint (`"m/M message"` when voice is available, else `"m message"`).
+    pub fn key_hint(&self) -> &'static str {
+        if crate::voice::available(&self.voice) {
+            "m/M message"
+        } else {
+            "m message"
+        }
+    }
+}
 
 /// Outcome of handling one key event in [`MessageBox`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +114,14 @@ pub enum MessageAction {
     Stay,
     Cancel,
     Submit(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceState {
+    Idle,
+    Recording,
+    Transcribing,
+    PendingSubmit(Instant),
 }
 
 /// Pure state and themed `ratatui-core` renderer for the shared message drawer.
@@ -49,6 +132,8 @@ pub struct MessageBox {
     cursor: usize,
     scroll_row: usize,
     last_content_width: usize,
+    voice_state: VoiceState,
+    voice_config: Option<VoiceConfig>,
 }
 
 impl MessageBox {
@@ -59,6 +144,26 @@ impl MessageBox {
             cursor: 0,
             scroll_row: 0,
             last_content_width: 0,
+            voice_state: VoiceState::Idle,
+            voice_config: None,
+        }
+    }
+
+    fn open(
+        target_name: impl Into<String>,
+        mode: MessageMode,
+        voice: &VoiceConfig,
+    ) -> Result<Self, String> {
+        match mode {
+            MessageMode::Text => Ok(Self::new(target_name)),
+            MessageMode::Voice => {
+                crate::voice::trigger(voice)?;
+                Ok(Self {
+                    voice_state: VoiceState::Recording,
+                    voice_config: Some(voice.clone()),
+                    ..Self::new(target_name)
+                })
+            }
         }
     }
 
@@ -74,18 +179,33 @@ impl MessageBox {
         self.cursor
     }
 
-    /// Handle one key press: typing, navigation, editing, Enter to submit, Esc / Ctrl-C to cancel.
+    /// Handle one key press: typing, navigation, editing, `M` to finish voice recording,
+    /// Enter to submit, Esc / Ctrl-C to cancel.
     pub fn handle_key(&mut self, key: KeyEvent) -> MessageAction {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match (key.code, control) {
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => return MessageAction::Cancel,
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
+                self.cancel_active_voice();
+                return MessageAction::Cancel;
+            }
+            (KeyCode::Char('M'), false)
+                if !alt && self.voice_state == VoiceState::Recording =>
+            {
+                self.voice_state = VoiceState::Transcribing;
+                if let Some(config) = &self.voice_config {
+                    let _ = crate::voice::trigger(config);
+                }
+                return MessageAction::Stay;
+            }
             (KeyCode::Enter, _) => {
                 let text = self.text();
-                return if text.trim().is_empty() {
-                    MessageAction::Cancel
-                } else {
-                    MessageAction::Submit(text)
-                };
+                if text.trim().is_empty() {
+                    self.cancel_active_voice();
+                    return MessageAction::Cancel;
+                }
+                self.voice_state = VoiceState::Idle;
+                return MessageAction::Submit(text);
             }
             _ => {}
         }
@@ -135,12 +255,100 @@ impl MessageBox {
             (KeyCode::Char(character), false)
                 if !key.modifiers.contains(KeyModifiers::ALT) && !character.is_control() =>
             {
+                if matches!(
+                    self.voice_state,
+                    VoiceState::Recording | VoiceState::PendingSubmit(_)
+                ) {
+                    self.voice_state = VoiceState::Idle;
+                }
                 self.characters.insert(self.cursor, character);
                 self.cursor += 1;
             }
             _ => {}
         }
         MessageAction::Stay
+    }
+
+    fn cancel_active_voice(&mut self) {
+        let active = matches!(
+            self.voice_state,
+            VoiceState::Recording | VoiceState::Transcribing
+        );
+        self.voice_state = VoiceState::Idle;
+        if active && let Some(config) = &self.voice_config {
+            crate::voice::cancel(config);
+        }
+    }
+
+    /// Insert pasted text at the cursor, flattening line breaks to single spaces so multi-line
+    /// dictation or clipboard pastes never trigger premature submission. When waiting for a
+    /// transcription after pressing `M`, arms a short auto-submit window so Handy's optional
+    /// trailing Enter is consumed here instead of leaking into the underlying view.
+    pub fn handle_paste(&mut self, text: &str) {
+        self.handle_paste_at(text, Instant::now());
+    }
+
+    fn handle_paste_at(&mut self, text: &str, now: Instant) {
+        let mut previous_carriage_return = false;
+        for character in text.chars() {
+            if character == '\r' {
+                self.characters.insert(self.cursor, ' ');
+                self.cursor += 1;
+                previous_carriage_return = true;
+                continue;
+            }
+            if character == '\n' {
+                if !previous_carriage_return {
+                    self.characters.insert(self.cursor, ' ');
+                    self.cursor += 1;
+                }
+                previous_carriage_return = false;
+                continue;
+            }
+            previous_carriage_return = false;
+            if !character.is_control() {
+                self.characters.insert(self.cursor, character);
+                self.cursor += 1;
+            }
+        }
+        match self.voice_state {
+            VoiceState::Transcribing => {
+                if self.text().trim().is_empty() {
+                    self.voice_state = VoiceState::Idle;
+                } else {
+                    self.voice_state = VoiceState::PendingSubmit(now + VOICE_AUTO_SUBMIT_DELAY);
+                }
+            }
+            VoiceState::Recording => self.voice_state = VoiceState::Idle,
+            VoiceState::PendingSubmit(_) | VoiceState::Idle => {}
+        }
+    }
+
+    /// How long until a pending voice auto-submit fires, if armed.
+    pub fn pending_timeout(&self) -> Option<Duration> {
+        match self.voice_state {
+            VoiceState::PendingSubmit(deadline) => {
+                Some(deadline.saturating_duration_since(Instant::now()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Submit if the post-paste voice auto-submit grace window has elapsed.
+    pub fn poll_submit(&mut self) -> Option<String> {
+        self.poll_submit_at(Instant::now())
+    }
+
+    fn poll_submit_at(&mut self, now: Instant) -> Option<String> {
+        let VoiceState::PendingSubmit(deadline) = self.voice_state else {
+            return None;
+        };
+        if now < deadline {
+            return None;
+        }
+        self.voice_state = VoiceState::Idle;
+        let message = self.text();
+        (!message.trim().is_empty()).then_some(message)
     }
 
     fn prefix(&self) -> String {
@@ -345,10 +553,16 @@ impl MessageBox {
             area.width,
             theme.style(Role::Rule),
         );
+        let footer_hint = match self.voice_state {
+            VoiceState::Idle => FOOTER_HINT,
+            VoiceState::Recording => RECORDING_FOOTER_HINT,
+            VoiceState::Transcribing => TRANSCRIBING_FOOTER_HINT,
+            VoiceState::PendingSubmit(_) => SENDING_FOOTER_HINT,
+        };
         buffer.set_stringn(
             area.x + 1,
             divider_y + 1,
-            FOOTER_HINT,
+            footer_hint,
             content_width,
             theme.style(Role::Muted),
         );
@@ -399,6 +613,9 @@ struct RawOverlayGuard;
 impl RawOverlayGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        let _ = queue!(stdout, EnableBracketedPaste);
+        let _ = stdout.flush();
         Ok(Self)
     }
 }
@@ -406,7 +623,7 @@ impl RawOverlayGuard {
 impl Drop for RawOverlayGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = queue!(stdout, ResetColor, EnableLineWrap, Show);
+        let _ = queue!(stdout, DisableBracketedPaste, ResetColor, EnableLineWrap, Show);
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -415,8 +632,11 @@ impl Drop for RawOverlayGuard {
 /// Paint [`MessageBox::render_drawer`] at the bottom of the current terminal without clearing
 /// existing content or switching to the alternate screen.
 pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
+    run_drawer_overlay_box(MessageBox::new(target_name))
+}
+
+fn run_drawer_overlay_box(mut message_box: MessageBox) -> io::Result<Option<String>> {
     let _guard = RawOverlayGuard::enter()?;
-    let mut message_box = MessageBox::new(target_name);
     let mut max_drawn_height: u16 = 0;
     let mut stdout = io::stdout();
 
@@ -433,6 +653,14 @@ pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
         message_box.render_drawer(&mut buffer, area);
         paint_drawer_rows(&mut stdout, &buffer, top_row)?;
 
+        if let Some(wait) = message_box.pending_timeout()
+            && !poll_event(wait)?
+        {
+            if let Some(text) = message_box.poll_submit() {
+                return Ok(Some(text));
+            }
+            continue;
+        }
         match read_event()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => match message_box.handle_key(key)
             {
@@ -440,6 +668,7 @@ pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
                 MessageAction::Cancel => return Ok(None),
                 MessageAction::Submit(text) => return Ok(Some(text)),
             },
+            Event::Paste(text) => message_box.handle_paste(&text),
             Event::Resize(_, _) => max_drawn_height = 0,
             _ => {}
         }
@@ -698,5 +927,81 @@ mod tests {
             MessageAction::Stay
         );
         assert!(message_box.cursor() < before);
+    }
+
+    #[test]
+    fn paste_inserts_at_cursor_and_flattens_newlines() {
+        let mut message_box = MessageBox::new("worker");
+        type_text(&mut message_box, "hello world");
+        assert_eq!(message_box.handle_key(ctrl('a')), MessageAction::Stay);
+        for _ in 0..6 {
+            assert_eq!(
+                message_box.handle_key(key(KeyCode::Right)),
+                MessageAction::Stay
+            );
+        }
+        message_box.handle_paste("line one\r\nline two\n\x07");
+        assert_eq!(message_box.text(), "hello line one line two world");
+    }
+
+    fn recording_box(target_name: &str) -> MessageBox {
+        MessageBox {
+            voice_state: VoiceState::Recording,
+            ..MessageBox::new(target_name)
+        }
+    }
+
+    #[test]
+    fn voice_mode_capital_m_stops_absorbs_trailing_enter_or_auto_submits() {
+        // Handy with auto_submit: true sends Enter right after the paste; drawer consumes it.
+        let mut with_enter = recording_box("worker");
+        let start = Instant::now();
+        assert_eq!(
+            with_enter.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT)),
+            MessageAction::Stay
+        );
+        with_enter.handle_paste_at("ship the fix\nnow", start);
+        assert_eq!(
+            with_enter.poll_submit_at(start + Duration::from_millis(60)),
+            None
+        );
+        assert_eq!(
+            with_enter.handle_key(key(KeyCode::Enter)),
+            MessageAction::Submit("ship the fix now".to_owned())
+        );
+
+        // Handy with auto_submit: false sends no Enter; drawer submits after the grace window.
+        let mut without_enter = recording_box("worker");
+        assert_eq!(
+            without_enter.handle_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT)),
+            MessageAction::Stay
+        );
+        without_enter.handle_paste_at("auto submit works", start);
+        assert_eq!(
+            without_enter.poll_submit_at(start + VOICE_AUTO_SUBMIT_DELAY),
+            Some("auto submit works".to_owned())
+        );
+    }
+
+    #[test]
+    fn voice_mode_paste_without_capital_m_leaves_text_for_review() {
+        let mut message_box = recording_box("worker");
+        message_box.handle_paste("review first");
+        assert_eq!(message_box.text(), "review first");
+        // Typing M after voice ended inserts M normally.
+        assert_eq!(
+            message_box.handle_key(key(KeyCode::Char('M'))),
+            MessageAction::Stay
+        );
+        assert_eq!(message_box.text(), "review firstM");
+    }
+
+    #[test]
+    fn voice_mode_escape_cancels_cleanly() {
+        let mut message_box = recording_box("worker");
+        assert_eq!(
+            message_box.handle_key(key(KeyCode::Esc)),
+            MessageAction::Cancel
+        );
     }
 }

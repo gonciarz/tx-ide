@@ -16,3 +16,4 @@ pub mod show;
 pub mod theme;
 pub mod tmux;
 pub mod views;
+mod voice;

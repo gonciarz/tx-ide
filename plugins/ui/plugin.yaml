@@ -5,6 +5,7 @@ tier: ui
 needs: [tmux]
 settings:
   default_view: home             # the view `tx view attach` lands on without a name
+  voice: null                    # dictation command for `M` (null: auto-detect Handy, false: disable, or command/argv)
   keys:
     # After the prefix (C-a). Set an action to null to release its key.
     send_prefix: C-a             # send the active prefix to the program or nested tmux client

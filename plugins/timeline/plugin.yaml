@@ -6,6 +6,7 @@ settings:
   window: 30m                    # how far back the view reaches: 15m, 30m, 1h, 2h, 4h, 8h, 12h, 1d, 2d or 7d (--last overrides it for a run)
   hide_inactive: false           # true: hide live agents whose last activity is outside the time window
   hide_ended: false              # true: hide the lanes whose agents have all ended (the × lanes)
+  state_marker: true             # show the state icon (● working, ▲ needs you, ◷ waiting, ○ idle) on the left of each lane; the right gutter stays on
   engine_icons: true             # show the engine icon (✳ Claude, ✦ Antigravity, ⬡ Codex) beside each lane name
   attached_marker: true          # show the attached marker (◫) beside lanes that have an attached tmux client
   host_column: false             # show a plain host column (local / remote host) beside lane names when remotes exist

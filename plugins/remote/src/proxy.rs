@@ -3,13 +3,15 @@
 //! Hydrates history + visible screen + cursor + alt-screen once via remote `tmux -C`, streams raw
 //! `%output` bytes straight to local tmux stdout, forwards raw stdin via chunked `send-keys -H`,
 //! tracks local `SIGWINCH` resizes (`refresh-client -C`), and on SSH disconnect preserves local
-//! tmux scrollback while waiting for an explicit manual reconnect (`r` / `Enter`) or close (`q`).
+//! tmux scrollback while it reconnects on its own with growing delays. After `tx remote
+//! disconnect` / `disable`, or when the agent is gone, it waits for `r` / `Enter` or `q` instead.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 use tx_client::tmux::Ui;
 use tx_client::views::REMOTE_STATE_OPTION;
@@ -20,6 +22,9 @@ use crate::control::{
     unescape_tmux_output,
 };
 use crate::ssh;
+
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 static WINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
@@ -194,6 +199,13 @@ fn set_local_state(core: &TxCore, host_name: &str, agent: &str, state: &str) {
     }
 }
 
+fn local_state(core: &TxCore, host_name: &str, agent: &str) -> Option<String> {
+    Ui::from_core(core).session_option(
+        &crate::proxy_session_name(host_name, agent),
+        REMOTE_STATE_OPTION,
+    )
+}
+
 enum SessionEnd {
     Disconnected(String),
     Ended(String),
@@ -208,6 +220,8 @@ pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Re
     let winch_pipe = WinchPipe::install().map_err(|error| format!("sigwinch: {error}"))?;
 
     let mut clear_on_hydrate = false;
+    let mut retry_delay = FIRST_RETRY_DELAY;
+    let mut announced = false;
     loop {
         set_local_state(core, host_name, agent, "connecting");
         let outcome = connect_and_stream(
@@ -222,40 +236,82 @@ pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Re
         );
         clear_on_hydrate = true;
 
-        let (state_label, banner) = match outcome {
-            Ok(SessionEnd::Ended(reason)) => {
-                let detail = if reason.is_empty() {
-                    "ended".to_owned()
-                } else {
-                    format!("ended: {reason}")
-                };
-                ("ended", detail)
+        let state = local_state(core, host_name, agent);
+        if state.as_deref() == Some("connected") {
+            retry_delay = FIRST_RETRY_DELAY;
+            announced = false;
+        }
+        let (state_label, banner, retry_after) = match outcome {
+            Ok(SessionEnd::Ended(reason)) if reason.is_empty() => ("ended", "ended".to_owned(), None),
+            Ok(SessionEnd::Ended(reason)) => ("ended", format!("ended: {reason}"), None),
+            Ok(SessionEnd::Disconnected(reason)) if state.as_deref() != Some("disconnected") => {
+                ("connecting", reason, Some(retry_delay))
             }
-            Ok(SessionEnd::Disconnected(reason)) => ("disconnected", reason),
-            Err(error) => ("disconnected", error),
+            Ok(SessionEnd::Disconnected(reason)) => ("disconnected", reason, None),
+            Err(error) => ("disconnected", error, None),
         };
         set_local_state(core, host_name, agent, state_label);
-        let notice = format!(
-            "\r\n\x1b[0m\x1b[2m[{host_name}:{agent} {banner} — press r or Enter to reconnect, q to close]\x1b[0m"
-        );
-        if write_all_stdout(notice.as_bytes()).is_err() {
+        if (retry_after.is_none() || !announced)
+            && write_all_stdout(notice(host_name, agent, &banner, retry_after.is_some()).as_bytes())
+                .is_err()
+        {
             return Ok(0);
         }
-        match wait_for_reconnect_or_close(stdin_fd) {
-            WaitDecision::Reconnect => continue,
-            WaitDecision::Close => return Ok(0),
+        announced = true;
+        let mut decision = wait_for_reconnect_or_close(stdin_fd, retry_after);
+        retry_delay = (retry_delay * 2).min(LONGEST_RETRY_DELAY);
+        if matches!(decision, WaitDecision::Retry)
+            && local_state(core, host_name, agent).as_deref() == Some("disconnected")
+        {
+            if write_all_stdout(notice(host_name, agent, "disconnected", false).as_bytes()).is_err() {
+                return Ok(0);
+            }
+            decision = wait_for_reconnect_or_close(stdin_fd, None);
+        }
+        if matches!(decision, WaitDecision::Close) {
+            return Ok(0);
         }
     }
 }
 
+fn notice(host_name: &str, agent: &str, banner: &str, retrying: bool) -> String {
+    let hint = if retrying {
+        "reconnecting, press r or Enter to retry now"
+    } else {
+        "press r or Enter to reconnect"
+    };
+    format!("\r\n\x1b[0m\x1b[2m[{host_name}:{agent} {banner} — {hint}, q to close]\x1b[0m")
+}
+
 enum WaitDecision {
     Reconnect,
+    Retry,
     Close,
 }
 
-fn wait_for_reconnect_or_close(stdin_fd: RawFd) -> WaitDecision {
+fn wait_for_reconnect_or_close(stdin_fd: RawFd, retry_after: Option<Duration>) -> WaitDecision {
+    let deadline = retry_after.map(|delay| Instant::now() + delay);
     let mut byte = [0u8; 1];
     loop {
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut poll_fd = libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `poll` operates on one valid open file descriptor.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, remaining.as_millis() as libc::c_int) };
+            if ready == 0 {
+                return WaitDecision::Retry;
+            }
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return WaitDecision::Close;
+            }
+        }
         // SAFETY: blocking single-byte read on raw stdin; retries on `EINTR` (e.g. `SIGWINCH`).
         let read = unsafe { libc::read(stdin_fd, byte.as_mut_ptr().cast(), 1) };
         if read == 0 {
@@ -287,8 +343,13 @@ fn connect_and_stream(
     winch_pipe: &WinchPipe,
     clear_existing: bool,
 ) -> Result<SessionEnd, String> {
-    let location = ssh::where_agent(host_name, host, agent)
-        .map_err(|error| error.to_string())?;
+    let location = match ssh::where_agent(host_name, host, agent) {
+        Ok(location) => location,
+        Err(error @ ssh::SshError::Unreachable { .. }) => {
+            return Ok(SessionEnd::Disconnected(error.to_string()));
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let mut child = ssh::spawn_tmux_control(host_name, host, &location)
         .map_err(|error| error.to_string())?;
     let result = stream_child(

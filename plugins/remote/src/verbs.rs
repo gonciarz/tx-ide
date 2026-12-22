@@ -728,6 +728,7 @@ fn set_host_enabled(
         .map_err(VerbError::Failed)?;
     if !new_enabled {
         stop_artifact_watcher(core, host_name);
+        mark_proxies_disconnected(core, host_name);
         let _ = ssh::disconnect(host_name, host);
         remove_host_cache(&cache_directory(core), host_name);
     }
@@ -1172,6 +1173,15 @@ fn forward_single_target(
     Ok(output.status.code().unwrap_or(1))
 }
 
+fn mark_proxies_disconnected(core: &TxCore, host_name: &str) {
+    let ui = Ui::from_core(core);
+    for session in ui.live_targets().into_keys() {
+        if ui.session_option(&session, REMOTE_HOST_OPTION).as_deref() == Some(host_name) {
+            let _ = ui.set_session_option(&session, REMOTE_STATE_OPTION, "disconnected");
+        }
+    }
+}
+
 fn disconnect_host(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
     let [host_name] = argv else {
         let _ = writeln!(io.stderr, "usage: tx remote disconnect <host>");
@@ -1179,6 +1189,7 @@ fn disconnect_host(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Resul
     };
     let host = resolve_host(core, host_name)?;
     stop_artifact_watcher(core, host_name);
+    mark_proxies_disconnected(core, host_name);
     let closed = ssh::disconnect(host_name, host)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     if closed {

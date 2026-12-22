@@ -23,6 +23,8 @@ use tx_core::{Agent, LlmEngineState, RemoteHost};
 /// must leave room for that 17-byte suffix.
 const MAX_SOCKET_PATH_BYTES: usize = 103 - 17;
 
+const SSH_CONNECTION_FAILED: i32 = 255;
+
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
     #[error("cannot run ssh: {0}")]
@@ -31,6 +33,8 @@ pub enum SshError {
     SocketDirectory { path: PathBuf, source: io::Error },
     #[error("remote {host}: {message}")]
     Remote { host: String, message: String },
+    #[error("remote {host}: {message}")]
+    Unreachable { host: String, message: String },
     #[error("remote {host}: malformed response: {detail}")]
     Malformed { host: String, detail: String },
 }
@@ -257,9 +261,10 @@ pub fn run_tx_checked(
         } else {
             format!("ssh/remote command exited with {}", output.status)
         };
-        return Err(SshError::Remote {
-            host: host_name.to_owned(),
-            message,
+        let host = host_name.to_owned();
+        return Err(match output.status.code() {
+            Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
+            _ => SshError::Remote { host, message },
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())

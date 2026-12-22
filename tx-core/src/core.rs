@@ -1096,6 +1096,7 @@ impl TxCore {
         }
         session.state = LlmEngineState::Starting;
         session.waiting_on = None;
+        session.last_activity_at = Some(now());
         let archive_dir = self.config.archive_directory(id);
         decompress_archive_transcripts(&archive_dir).map_err(store_io(&archive_dir))?;
         adapter.restore(&session, &archive_dir)?;

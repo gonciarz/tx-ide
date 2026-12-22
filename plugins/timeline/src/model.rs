@@ -346,7 +346,7 @@ impl Payload {
                 .unwrap_or(remote_name);
             let qualified_name = format!("{host_name}:{remote_name}");
             let a = session.get("a").and_then(Value::as_f64).unwrap_or(0.0) + shift;
-            let b = session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift;
+            let b = (session.get("b").and_then(Value::as_f64).unwrap_or(0.0) + shift).max(a);
             let kill = session.get("kill").and_then(Value::as_f64).map(|value| value + shift);
             let segs = parse_spans(session.get("segs"));
             let fsegs = parse_spans(session.get("fsegs"));
@@ -891,7 +891,9 @@ impl Builder {
         let mut records: Vec<&Agent> = everyone
             .iter()
             .filter(|session| !session.tags.iter().any(|tag| tag == "temporary"))
-            .filter(|session| activity_at(session) >= cut || session.created_at >= cut)
+            .filter(|session| {
+                is_alive(session) || activity_at(session) >= cut || session.created_at >= cut
+            })
             .collect();
         records.sort_by(|left, right| left.created_at.total_cmp(&right.created_at));
         let mut seeds: Vec<LaneSeed> = Vec::new();
@@ -1178,6 +1180,17 @@ impl Builder {
                 .cloned()
                 .unwrap_or_default()
                 .with_launch_fallback(model.as_deref(), effort.as_deref());
+            let latest_activity = records
+                .iter()
+                .flat_map(|record| {
+                    record
+                        .last_activity_at
+                        .into_iter()
+                        .chain(std::iter::once(record.created_at))
+                })
+                .fold(times[times.len() - 1], f64::max);
+            let lane_start = round2(minutes(times[0]).max(0.0));
+            let lane_end = round2(minutes(latest_activity)).max(lane_start);
             let waiting = live && primary.needs_operator();
             lanes.push(Lane {
                 sid: primary.id.to_string(),
@@ -1197,8 +1210,8 @@ impl Builder {
                 live,
                 attached: false,
                 kill: kill.map(|at| round2(minutes(at))),
-                a: round2(minutes(times[0]).max(0.0)),
-                b: round2(minutes(times[times.len() - 1])),
+                a: lane_start,
+                b: lane_end,
                 segs,
                 fsegs,
                 work,
@@ -1530,5 +1543,119 @@ mod tests {
         assert_eq!(local.edges.len(), 1);
         assert_eq!(local.edges[0].from, Some(0));
         assert_eq!(local.edges[0].to, 1);
+    }
+
+    #[test]
+    fn old_transcript_and_respawn_activity_keep_non_negative_span_and_live_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_transcript = dir.path().join("old.jsonl");
+        // Transcript row from 2026-10-01T10:00:00Z (20 days before `now`).
+        std::fs::write(
+            &old_transcript,
+            "{\"type\":\"user\",\"timestamp\":\"2026-10-01T10:00:00Z\",\"message\":{\"content\":\"old msg\"}}\n",
+        )
+        .unwrap();
+
+        let now = clock::parse_iso("2026-10-21T12:00:00Z").unwrap();
+        let old_created = clock::parse_iso("2026-10-01T09:00:00Z").unwrap();
+        let recent_respawn = now - 60.0;
+
+        let make_agent = |id: &str,
+                          name: &str,
+                          last_modified_at: f64,
+                          last_activity_at: Option<f64>| {
+            Agent::from_json(
+                &json!({
+                    "version": 2,
+                    "id": id,
+                    "name": name,
+                    "engine": "claude",
+                    "working_directory": "/tmp",
+                    "roles": [],
+                    "state": "idle",
+                    "created_at": old_created,
+                    "last_modified_at": last_modified_at,
+                    "last_activity_at": last_activity_at,
+                    "tags": ["sen"],
+                    "parent_id": null,
+                    "ext": {}
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        // 1. Live agent idle > 14 days with transcript rows older than epoch (like senscience-service-manager).
+        let ancient_live = make_agent("a1", "senscience-service-manager", old_created, None);
+        // 2. Live agent with old transcript that was just respawned (`last_activity_at = now - 60s`).
+        let respawned = make_agent("a2", "respawned-agent", recent_respawn, Some(recent_respawn));
+
+        let mut transcript_map = Transcripts::new();
+        transcript_map.insert(ancient_live.id.clone(), old_transcript.clone());
+        transcript_map.insert(respawned.id.clone(), old_transcript);
+
+        let mut builder = Builder::new(dir.path().join("timeline"));
+        let mut built = builder.build(&[ancient_live, respawned], &transcript_map, 14.0, now);
+
+        let ancient_lane = built
+            .lanes
+            .iter()
+            .find(|lane| lane.name == "senscience-service-manager")
+            .expect("live agent older than days cutoff stays in payload");
+        assert_eq!(ancient_lane.a, 0.0);
+        assert!(
+            ancient_lane.b >= ancient_lane.a,
+            "lane.b must never be negative or below lane.a: a={}, b={}",
+            ancient_lane.a,
+            ancient_lane.b
+        );
+
+        let respawned_lane = built
+            .lanes
+            .iter()
+            .find(|lane| lane.name == "respawned-agent")
+            .expect("respawned agent stays in payload");
+        assert_eq!(respawned_lane.a, 0.0);
+        let expected_b = round2(built.minutes(recent_respawn));
+        assert_eq!(respawned_lane.b, expected_b);
+        assert!(respawned_lane.b >= built.minutes(now) - 30.0);
+
+        // Merging a remote payload with a stale negative `b` clamps `b >= a`.
+        let corrupt_remote = json!({
+            "epoch_ms": (built.epoch * 1000.0) as i64,
+            "t1": 100.0,
+            "days": [],
+            "groups": [],
+            "sessions": [{
+                "sid": "rem-old",
+                "id": "senscience-service-manager",
+                "g": "sen",
+                "meta": "claude · idle · 1 msgs",
+                "blurb": "old",
+                "state": "idle",
+                "sys": 0,
+                "live": 1,
+                "kill": null,
+                "a": 0.0,
+                "b": -500.0,
+                "segs": [[0.0, 1.0]],
+                "fsegs": [[0.0, 1.0]],
+                "ev": []
+            }],
+            "edges": []
+        });
+        built.merge_remote_json(
+            "vps-test",
+            "remote:vps-test",
+            &corrupt_remote,
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        let merged = built
+            .lanes
+            .iter()
+            .find(|lane| lane.name == "vps-test:senscience-service-manager")
+            .expect("remote lane merged");
+        assert!(merged.b >= merged.a, "merged remote b >= a: {:?}", (merged.a, merged.b));
     }
 }

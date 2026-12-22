@@ -9,7 +9,7 @@ Every agent has one file, `<data>/agents/<id>/agent.json`, and it is the truth. 
 [`Agent`](../internal/tx_core/agent/struct.Agent.html) holds the `id` (a uuid), the `name` (the
 tmux session name), the `engine` (`claude` or `codex`), the `roles`, the `working_directory` (its
 worktree), the `state`, timestamps (`last_modified_at` on every write, `last_activity_at` only
-when the state moves), `tags`, `env` (what `tx create --env` gave it, kept for every later launch:
+when the state moves or the agent is respawned), `tags`, `env` (what `tx create --env` gave it, kept for every later launch:
 a respawn has it and a fork copies it; the values are stored as written, so a secret passed this
 way is in the record), `parent_id` (ancestry only), and
 `ext`: plugin- and engine-owned data that core never reads.

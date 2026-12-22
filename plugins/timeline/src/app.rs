@@ -306,6 +306,9 @@ impl App {
                 .enumerate()
                 .filter(|(_, lane)| lane.group == group.key)
                 .filter(|(_, lane)| {
+                    if !self.settings.hide_inactive && lane.live {
+                        return true;
+                    }
                     let latest = lane
                         .activities
                         .iter()
@@ -1213,5 +1216,49 @@ mod tests {
         app.payload.lanes[0].live = false;
         app.handle_key(KeyEvent::from(KeyCode::Char('A')));
         assert_eq!(app.artifacts.take(), Some(0));
+    }
+
+    #[test]
+    fn hide_inactive_controls_live_lanes_outside_window() {
+        let mut world = payload();
+        world.groups.push(Group {
+            key: "⇄ remote:vps-test".into(),
+            cube: 45,
+        });
+        let mut old_live = lane("old-live", "alpha", 10.0, 20.0);
+        old_live.work.clear();
+        old_live.segs = vec![(10.0, 20.0)];
+        let mut old_ended = lane("old-ended", "alpha", 10.0, 20.0);
+        old_ended.live = false;
+        old_ended.kill = Some(25.0);
+        let mut remote_idle = lane("vps-test:idle-worker", "⇄ remote:vps-test", 0.0, 0.0);
+        remote_idle.work.clear();
+        remote_idle.segs = vec![(0.0, 1.0)];
+        world.lanes.push(old_live);
+        world.lanes.push(old_ended);
+        world.lanes.push(remote_idle);
+
+        let mut app = App::new(world, 700.0 * 60.0, Values::new(), window("270m"));
+        app.geometry.canvas = Rect::new(20, 3, 60, 10);
+        app.geometry.lanes = Rect::new(0, 3, 80, 10);
+        app.fit_initial();
+
+        assert!(!app.settings.hide_inactive);
+        // Lanes 0, 1 (recent), 2 (old_live), 4 (remote_idle) are visible; 3 (old_ended) is hidden.
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+
+        // Enabling hide_inactive hides live lanes whose latest activity predates the window.
+        app.set_for_run("hide_inactive", true.into());
+        assert!(app.settings.hide_inactive);
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
+
+        // Disabling hide_inactive restores all live lanes.
+        app.set_for_run("hide_inactive", false.into());
+        assert!(!app.settings.hide_inactive);
+        assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
+
+        // Pressing `i` (hide_idle) still hides idle lanes without work in view when explicitly toggled.
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert_eq!(app.visible_lanes(), vec![0, 1]);
     }
 }

@@ -289,6 +289,13 @@ fn respawn_brings_an_ended_agent_back_in_place() {
     assert_eq!(session.created_at, before.created_at);
     assert_ne!(session.state, LlmEngineState::Ended);
     assert_eq!(session.state, LlmEngineState::Starting);
+    assert!(
+        session
+            .last_activity_at
+            .is_some_and(|at| at >= stopped.last_modified_at),
+        "respawn counts as activity: {:?}",
+        session.last_activity_at
+    );
     assert_eq!(session.ext.get(STUB_ID), before.ext.get(STUB_ID));
     assert_eq!(core.get_agent(&id).unwrap(), session);
     assert_eq!(h.live_names(), ["r"]);

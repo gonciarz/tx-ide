@@ -277,8 +277,9 @@ markers; `timeline health` prints, per agent record, what the timeline can read 
 a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup.
-`C` opens its settings panel: the window, whether lanes whose agents have all ended
-hide, and whether message arrows draw; it opens over the bottom of
+`C` opens its settings panel: the window, whether inactive live agents outside the window hide
+(`hide_inactive`), whether lanes whose agents have all ended
+hide (`hide_ended`), engine and attached icons, and whether message arrows draw; it opens over the bottom of
 the screen, the timeline above it. j/k move, space
 changes a value, h/l step a choice, d restores the default, e opens
 `config.yaml` in `$VISUAL`/`$EDITOR`, Enter or Esc closes. A change made there is saved at once to

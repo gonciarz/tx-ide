@@ -116,10 +116,10 @@ pub struct Agent {
     pub created_at: f64,
     /// When the record was last written; core stamps it on every save.
     pub last_modified_at: f64,
-    /// When the agent last did something: today, when its `state` last moved. Core stamps it in
-    /// the save that moves the state. Metadata edits (a rename, tags, `ext`) are not
-    /// activity and leave it alone; they move `last_modified_at` only. `None` until the first
-    /// state move.
+    /// When the agent last did something: when its `state` last moved or when it was respawned.
+    /// Core stamps it in that save. Metadata edits (a rename, tags, `ext`) are not activity and
+    /// leave it alone; they move `last_modified_at` only. `None` until the first state move or
+    /// respawn.
     #[serde(default)]
     pub last_activity_at: Option<f64>,
     pub tags: Vec<String>,

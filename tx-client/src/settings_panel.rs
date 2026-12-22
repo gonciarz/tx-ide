@@ -18,7 +18,7 @@ use ratatui_core::style::{Modifier, Style};
 use serde_json::Value;
 
 use crate::settings::{Kind, Setting, Values, display, value_of};
-use crate::theme::{Role, active};
+use crate::theme::{Role, Theme, active};
 
 const HINT: &str = "j/k move  space change  h/l step  d default  e edit file  Enter/Esc close";
 const LIST_HINT: &str = "j/k move  space check  Esc back";
@@ -157,8 +157,8 @@ impl Panel {
         settings: &[Setting],
         values: &Values,
         notes: &BTreeMap<&str, String>,
+        theme: &Theme,
     ) -> Vec<(String, Style, bool)> {
-        let theme = active();
         let text = theme.style(Role::Text);
         let heading = theme.style(Role::Accent).add_modifier(Modifier::BOLD);
         let mut lines = Vec::new();
@@ -213,7 +213,7 @@ impl Panel {
         values: &Values,
         notes: &BTreeMap<&str, String>,
     ) -> u16 {
-        (self.lines(settings, values, notes).len() + self.error.len()) as u16 + 4
+        (self.lines(settings, values, notes, active()).len() + self.error.len()) as u16 + 4
     }
 
     /// Draw the panel over all of `area` (a tool gives it the bottom of its screen): a rule
@@ -230,13 +230,26 @@ impl Panel {
         values: &Values,
         notes: &BTreeMap<&str, String>,
     ) {
+        self.render_with_theme(buffer, area, title, settings, values, notes, active());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_with_theme(
+        &self,
+        buffer: &mut Buffer,
+        area: Rect,
+        title: &str,
+        settings: &[Setting],
+        values: &Values,
+        notes: &BTreeMap<&str, String>,
+        theme: &Theme,
+    ) {
         if area.height < 4 {
             return;
         }
-        let theme = active();
         let muted = theme.style(Role::Muted);
         let heading = theme.style(Role::Accent).add_modifier(Modifier::BOLD);
-        let surface = theme.style(Role::Surface);
+        let surface = theme.surface_style();
         for y in area.y..area.y + area.height {
             for x in area.x..area.x + area.width {
                 if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -256,7 +269,7 @@ impl Panel {
             heading,
         );
 
-        let lines = self.lines(settings, values, notes);
+        let lines = self.lines(settings, values, notes, theme);
         let inner_width = usize::from(area.width.saturating_sub(2));
         let room = usize::from(area.height - 4).saturating_sub(self.error.len());
         // keep the cursor row (or the open checklist's row) in view
@@ -413,5 +426,98 @@ mod tests {
         assert!(rows[0].contains("Settings"), "{rows:?}");
         assert!(rows[2].contains("Permission denied"), "{rows:?}");
         assert!(rows[3].contains("by hand"), "{rows:?}");
+    }
+
+    #[test]
+    fn surface_fills_background_and_leaves_default_and_toggled_rows_readable() {
+        use ratatui_core::style::Color;
+
+        use crate::theme::{ColorDepth, Polarity};
+
+        let settings = vec![
+            Setting {
+                key: "hide_inactive",
+                section: "lanes",
+                label: "Hide inactive",
+                description: "Hide inactive lanes.",
+                kind: Kind::Toggle,
+                default: Value::Bool(false),
+            },
+            Setting {
+                key: "arrows",
+                section: "lanes",
+                label: "Arrows",
+                description: "Show arrows.",
+                kind: Kind::Toggle,
+                default: Value::Bool(true),
+            },
+        ];
+        // One toggle changed away from its default (`on`), one left at default (`on`).
+        let mut saved = Values::new();
+        saved.insert("hide_inactive".to_owned(), Value::Bool(true));
+        let notes = BTreeMap::new();
+        let panel = Panel {
+            cursor: 0,
+            ..Panel::default()
+        };
+
+        for theme in [
+            Theme::terminal(Polarity::Dark, ColorDepth::Truecolor),
+            Theme::terminal(Polarity::Light, ColorDepth::Truecolor),
+            Theme::terminal(Polarity::Unknown, ColorDepth::Truecolor),
+            Theme::terminal(Polarity::Dark, ColorDepth::Ansi16),
+            Theme::tokyo_night(ColorDepth::Truecolor),
+            Theme::terminal(Polarity::Dark, ColorDepth::None),
+        ] {
+            let height = panel.height(&settings, &saved, &notes);
+            let area = Rect::new(0, 0, 80, height);
+            let mut buffer = Buffer::empty(area);
+            panel.render_with_theme(
+                &mut buffer,
+                area,
+                "Settings",
+                &settings,
+                &saved,
+                &notes,
+                &theme,
+            );
+
+            let expected_bg = theme
+                .color(Role::Surface)
+                .filter(|_| theme.has_fills())
+                .unwrap_or(Color::Reset);
+
+            // Row 2 is focused + toggled (`Hide inactive`), row 3 is unfocused + default (`Arrows`),
+            // and the bottom two rows are description + hint. None may take `Role::Surface` as fg.
+            for (label, row, role) in [
+                ("toggled row", 2u16, Role::Text),
+                ("default row", 3u16, Role::Text),
+                ("description", height - 2, Role::Muted),
+                ("hint", height - 1, Role::Muted),
+            ] {
+                let expected_fg = theme.color(role).unwrap_or(Color::Reset);
+                let cell = &buffer[(3, row)];
+                assert_eq!(
+                    cell.fg, expected_fg,
+                    "{} ({:?}/{:?}) {label}: unexpected fg",
+                    theme.name, theme.polarity, theme.depth
+                );
+                assert_eq!(
+                    cell.bg, expected_bg,
+                    "{} ({:?}/{:?}) {label}: unexpected bg",
+                    theme.name, theme.polarity, theme.depth
+                );
+                if theme.has_fills() {
+                    assert_ne!(
+                        Some(cell.fg),
+                        theme.color(Role::Surface),
+                        "{} ({:?}/{:?}) {label}: fg matched surface colour",
+                        theme.name,
+                        theme.polarity,
+                        theme.depth
+                    );
+                }
+            }
+        }
     }
 }

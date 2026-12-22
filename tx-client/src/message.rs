@@ -285,7 +285,7 @@ impl MessageBox {
             return;
         }
         let theme = active();
-        fill_surface(buffer, area, surface_style());
+        fill_surface(buffer, area, theme.surface_style());
         draw_rule(buffer, area.x, area.y, area.width, theme.style(Role::Rule));
 
         let input_rows = area.height - 3;
@@ -353,16 +353,6 @@ impl MessageBox {
             theme.style(Role::Muted),
         );
     }
-}
-
-/// Surface background paired with primary text foreground (never setting `Role::Surface` as fg).
-fn surface_style() -> Style {
-    let theme = active();
-    let mut style = theme.style(Role::Text);
-    if let Some(background) = theme.color(Role::Surface).filter(|_| theme.has_fills()) {
-        style = style.bg(background);
-    }
-    style
 }
 
 fn fill_surface(buffer: &mut Buffer, area: Rect, style: Style) {

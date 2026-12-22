@@ -978,6 +978,16 @@ impl Theme {
         self.spec(role).color(self.depth)
     }
 
+    /// Surface background paired with primary text foreground (never setting `Role::Surface` as
+    /// foreground), or plain primary text where the theme has no fills.
+    pub fn surface_style(&self) -> Style {
+        let mut style = self.style(Role::Text);
+        if let Some(background) = self.color(Role::Surface).filter(|_| self.has_fills()) {
+            style = style.bg(background);
+        }
+        style
+    }
+
     /// The selected row of a list or a table: the theme's quiet fill, or reverse video where
     /// there is none (an unknown background, sixteen colours, no colour).
     pub fn selection_style(&self) -> Style {
@@ -1408,6 +1418,7 @@ mod tests {
                 theme.selection_style(),
                 Style::new().add_modifier(Modifier::REVERSED)
             );
+            assert_eq!(theme.surface_style(), Style::new());
             assert!(!theme.has_fills());
             assert_eq!(theme.fzf_color_arg(true), "--no-color");
         }
@@ -1420,6 +1431,7 @@ mod tests {
         assert_eq!(dark.color(Role::Signal), Some(Color::Yellow));
         assert_eq!(dark.color(Role::Working), Some(Color::Green));
         assert_eq!(dark.selection_style(), Style::new().bg(Color::Indexed(236)));
+        assert_eq!(dark.surface_style(), Style::new().bg(Color::Indexed(0)));
         assert!(dark.has_fills());
 
         // ANSI yellow on a light background is unreadable: reverse video carries the signal.
@@ -1431,9 +1443,11 @@ mod tests {
             light.selection_style(),
             Style::new().bg(Color::Indexed(254))
         );
+        assert_eq!(light.surface_style(), Style::new().bg(Color::Indexed(7)));
 
         let unknown = Theme::terminal(Polarity::Unknown, ColorDepth::Truecolor);
         assert!(!unknown.has_fills());
+        assert_eq!(unknown.surface_style(), Style::new());
         assert_eq!(
             unknown.selection_style(),
             Style::new().add_modifier(Modifier::REVERSED)

@@ -19,7 +19,7 @@ pub const SWARM_OPTION: &str = "@tx-swarm";
 pub const MAX_NAMED: usize = 2;
 
 const LIST_FORMAT: &str = "#{@tx-id}\t#{session_id}\t#{session_name}\t#{@tx-attention}";
-const CLIENTS_FORMAT: &str = "#{client_tty}\t#{session_id}\t#{client_flags}";
+const CLIENTS_FORMAT: &str = "#{?client_tty,#{client_tty}\t#{session_id}\t#{client_flags},}";
 const PANES_FORMAT: &str = "#{pane_tty}\t#{session_id}\t#{window_active}#{pane_active}";
 
 /// Why an agent needs the operator; waiting sorts first.
@@ -190,7 +190,7 @@ pub fn swarm_rendered(agents: &[Agent]) -> String {
 /// one batched tmux invocation (replacing 6–8 separate tmux forks on every state change).
 pub fn snapshot_and_update_swarm(ui: &Ui, agent_id: &str, swarm: &str) -> EventSnapshot {
     const FULL_CLIENTS_FORMAT: &str =
-        "#{client_name}\t#{client_tty}\t#{session_id}\t#{client_flags}\t#{client_termtype}";
+        "#{?client_tty,#{client_name}\t#{client_tty}\t#{session_id}\t#{client_flags}\t#{client_termtype},}";
     let swarm_unset = ["set-option", "-gu", SWARM_OPTION];
     let swarm_set = ["set-option", "-g", SWARM_OPTION, swarm];
     let swarm_cmd: &[&str] = if swarm.is_empty() {

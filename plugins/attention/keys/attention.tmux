@@ -51,8 +51,10 @@ set -g status-left-length 80
 set -g status-left "#[#{@tx-chip-style}] #{@tx-mark} #[default]#{E:@tx-attention-bar}"
 set-hook -g pane-focus-in {
   if -F '#{m:finished *,#{@tx-attention}}' {
-    set -u @tx-attention
-    $REFRESH
+    if "tmux list-clients -t '#{session_id}' -F '##{?client_tty,##{client_flags},}' | grep -q focused" {
+      set -u @tx-attention
+      $REFRESH
+    }
   }
 }
 set-hook -g client-focus-in {

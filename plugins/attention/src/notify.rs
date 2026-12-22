@@ -12,7 +12,7 @@ use tx_client::tmux::Ui;
 
 use crate::marks::Need;
 
-const CLIENTS_FORMAT: &str = "#{client_name}\t#{client_tty}\t#{client_termtype}";
+const CLIENTS_FORMAT: &str = "#{?client_tty,#{client_name}\t#{client_tty}\t#{client_termtype},}";
 const MESSAGE_MILLISECONDS: &str = "5000";
 /// The start of `#{client_termtype}` for the terminals that show an OSC 9 notification.
 const OSC9_TERMINALS: [&str; 3] = ["iTerm2", "ghostty", "WezTerm"];

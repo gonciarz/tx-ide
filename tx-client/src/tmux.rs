@@ -367,7 +367,7 @@ impl Ui {
     /// Every tmux session name that currently has at least one client attached (nested view pane,
     /// popup, or direct bare terminal). Empty when there is no server or no clients.
     pub fn attached_sessions(&self) -> HashSet<String> {
-        let (_, output) = self.quiet(&["list-clients", "-F", "#{client_session}"]);
+        let (_, output) = self.quiet(&["list-clients", "-F", "#{?client_tty,#{client_session},}"]);
         parse_attached_sessions(&output)
     }
 
@@ -506,6 +506,7 @@ impl Ui {
     pub fn terminal_client(&self) -> Result<String, UiError> {
         self.display_message("#{client_name}", None)
             .and_then(|client| self.outer_client(&client))
+            .or_else(|| self.outer_client(&self.client_for_pane(&self.current_pane_id()?)?))
             .map(|(client, _)| client)
             .ok_or(UiError::NoClient)
     }
@@ -523,7 +524,7 @@ impl Ui {
             &[
                 "list-clients",
                 "-F",
-                "#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity}",
+                "#{?client_tty,#{client_name}\t#{client_tty}\t#{client_session}\t#{client_activity},}",
             ],
             &[
                 "list-panes",
@@ -543,7 +544,7 @@ impl Ui {
             "-t",
             &format!("={session}"),
             "-F",
-            "#{client_activity}\t#{client_name}",
+            "#{?client_tty,#{client_activity}\t#{client_name},}",
         ]);
         clients
             .lines()

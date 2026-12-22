@@ -13,7 +13,7 @@ use crate::tmux_cmd::TmuxServer;
 
 pub fn handle(core: &TxCore, settings: &Settings, outer_socket: &str, client: &str) -> i32 {
     let server = TmuxServer::by_path(outer_socket);
-    let Some(clients) = server.output(&["list-clients", "-F", "#{client_name}\t#{client_session}"])
+    let Some(clients) = server.output(&["list-clients", "-F", "#{?#{m:*read-only*,#{client_flags}},,#{client_name}\t#{client_session}}"])
     else {
         return 0;
     };

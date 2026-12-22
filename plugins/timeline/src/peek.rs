@@ -11,14 +11,14 @@
 use std::ffi::CStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseEventKind,
 };
 use ratatui::crossterm::execute;
@@ -42,6 +42,7 @@ const REMOTE_OPEN_DWELL: Duration = Duration::from_millis(350);
 const SWITCH_RETRY_DELAY: Duration = Duration::from_millis(30);
 const DETACH_WAIT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const MOUSE_WHEEL_LINES: usize = 3;
+const FOCUS_IN_BYTES: &str = "1b 5b 49";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -88,7 +89,7 @@ impl ViewerTerminal {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         write!(stdout, "\x1b[?1049h\x1b[?25l")?;
-        execute!(stdout, EnableMouseCapture)?;
+        execute!(stdout, EnableMouseCapture, EnableFocusChange)?;
         stdout.flush()?;
         Ok(Some(Self))
     }
@@ -97,7 +98,7 @@ impl ViewerTerminal {
 impl Drop for ViewerTerminal {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture);
+        let _ = execute!(stdout, DisableMouseCapture, DisableFocusChange);
         let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
         let _ = disable_raw_mode();
@@ -163,6 +164,46 @@ struct PendingProxy {
 struct ActiveAttach {
     child: Child,
     session: String,
+}
+
+struct SizeHolder {
+    child: Child,
+    commands: ChildStdin,
+}
+
+impl SizeHolder {
+    fn attach(ui: &Ui, session: &str) -> io::Result<Self> {
+        let mut child = ui
+            .command(&[
+                "-C",
+                "attach-session",
+                "-f",
+                "no-output,read-only",
+                "-t",
+                &format!("={session}"),
+            ])
+            .env_remove("TMUX")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let commands = child.stdin.take().expect("stdin is piped");
+        Ok(Self { child, commands })
+    }
+
+    fn hold(&mut self, session: &str, columns: usize, rows: usize) -> io::Result<()> {
+        write!(
+            self.commands,
+            "switch-client -t '={session}'\nrefresh-client -C {columns}x{rows}\n"
+        )
+    }
+}
+
+impl Drop for SizeHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Creates (or reuses) the managed `timeline-peek[-<key>]` `tx` session and optionally shows it.
@@ -252,6 +293,17 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
     {
         let _ = ui.set_session_option(session, BADGE_OPTION, &badge);
     }
+    if owns_peek_session
+        && let (Some(session), Some(pane)) = (own_session.as_deref(), own_pane.as_deref())
+    {
+        ui.quiet(&[
+            "set-hook",
+            "-t",
+            &format!("={session}:"),
+            "client-focus-in",
+            &format!("send-keys -H -t {pane} {FOCUS_IN_BYTES}"),
+        ]);
+    }
     if own_pane.is_some() || owns_peek_session {
         ui.refresh_labels();
     }
@@ -282,7 +334,8 @@ pub fn run(core: &TxCore, key: Option<&str>, interactive: bool) -> io::Result<()
         pending_proxy: None,
         remote_error: None,
         last_frame: None,
-        last_resized: None,
+        size_holder: None,
+        held_size: None,
         displayed_session: None,
         scroll_offset: 0,
     };
@@ -319,7 +372,8 @@ struct PeekState<'a> {
     pending_proxy: Option<PendingProxy>,
     remote_error: Option<(String, String)>,
     last_frame: Option<String>,
-    last_resized: Option<(String, u16, u16)>,
+    size_holder: Option<SizeHolder>,
+    held_size: Option<(String, usize, usize)>,
     displayed_session: Option<String>,
     scroll_offset: usize,
 }
@@ -368,6 +422,10 @@ impl PeekState<'_> {
 
         // 4. Reconcile active attachment / stripped capture view / status screen with focus.
         self.reconcile()?;
+        if self.displayed_session.is_none() || self.active.is_some() {
+            self.size_holder = None;
+            self.held_size = None;
+        }
 
         // 5. Wait for the next tick (handling viewer input only when no child tmux owns stdin).
         if self.active.is_some() {
@@ -392,6 +450,9 @@ impl PeekState<'_> {
     fn handle_viewer_event(&mut self, incoming: Event) -> io::Result<bool> {
         let (_, rows) = terminal_dimensions();
         let half_page = (rows / 2).max(1);
+        if incoming != Event::FocusLost {
+            self.held_size = None;
+        }
         match incoming {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -640,30 +701,7 @@ impl PeekState<'_> {
             return Ok(());
         }
 
-        // Keep detached targets (especially newly opened remote proxies) sized to our pane width
-        // without disturbing sessions that are already open in another pane.
-        let resize_key = (target_session.to_owned(), columns as u16, rows as u16);
-        if self.last_resized.as_ref() != Some(&resize_key)
-            && !self.ui.session_attached(target_session)
-        {
-            let window = format!("={target_session}:");
-            self.ui.quiet(&[
-                "resize-window",
-                "-t",
-                &window,
-                "-x",
-                &columns.to_string(),
-                "-y",
-                &rows.to_string(),
-                ";",
-                "set-window-option",
-                "-u",
-                "-t",
-                &window,
-                "window-size",
-            ]);
-            self.last_resized = Some(resize_key);
-        }
+        self.hold_size(target_session, columns, rows);
 
         let scrollback_start = if self.scroll_offset > 0 {
             "-2000"
@@ -722,6 +760,25 @@ impl PeekState<'_> {
         }
 
         self.write_frame(frame)
+    }
+
+    fn hold_size(&mut self, session: &str, columns: usize, rows: usize) {
+        let size = (session.to_owned(), columns, rows);
+        if self.held_size.as_ref() == Some(&size) {
+            return;
+        }
+        if self.size_holder.is_none() {
+            self.size_holder = SizeHolder::attach(self.ui, session).ok();
+        }
+        let held = self
+            .size_holder
+            .as_mut()
+            .is_some_and(|holder| holder.hold(session, columns, rows).is_ok());
+        if held {
+            self.held_size = Some(size);
+        } else {
+            self.size_holder = None;
+        }
     }
 
     fn ready_for_local_switch(&self) -> bool {

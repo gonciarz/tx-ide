@@ -120,6 +120,14 @@ fn is_octal(byte: u8) -> bool {
     (b'0'..=b'7').contains(&byte)
 }
 
+/// Builds a synchronous command that exits copy-mode or view-mode on `pane_target` if active, and
+/// is a zero-error no-op otherwise.
+pub fn format_cancel_mode_guard(pane_target: &str) -> String {
+    format!(
+        "if-shell -F -t {pane_target} '#{{pane_in_mode}}' 'send-keys -t {pane_target} -X cancel'\n"
+    )
+}
+
 /// Encodes raw input bytes as one or more `send-keys -H -t <pane> <hex...>\n` commands.
 /// Chunks input so large pastes never exceed tmux's command-line limit.
 pub fn format_send_keys_hex(pane_target: &str, input: &[u8]) -> Vec<String> {
@@ -232,6 +240,14 @@ mod tests {
             ControlLine::Exit {
                 reason: "server exited"
             }
+        );
+    }
+
+    #[test]
+    fn formats_cancel_mode_guard() {
+        assert_eq!(
+            format_cancel_mode_guard("%36"),
+            "if-shell -F -t %36 '#{pane_in_mode}' 'send-keys -t %36 -X cancel'\n"
         );
     }
 

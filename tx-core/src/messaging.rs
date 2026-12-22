@@ -34,9 +34,11 @@ pub fn build_envelope(sender: &EnvelopeSender<'_>, text: &str) -> String {
     }
 }
 
-/// Delivers `input` into `pane`: text via bracketed paste, then after `pause` `Enter` if it is
-/// to be submitted; a key at once.
+/// Delivers `input` into `pane`: cancels any active copy-mode or view-mode first so keys reach
+/// the running program, pastes text via bracketed paste, then after `pause` presses `Enter` if it
+/// is to be submitted; a key is pressed at once.
 pub fn deliver(tmux: &Tmux, pane: &str, input: &Input, pause: Duration) -> Result<(), TmuxError> {
+    tmux.cancel_mode(pane)?;
     match input {
         Input::Text { text, submit } => {
             tmux.paste_text(pane, text)?;
@@ -161,6 +163,68 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "-x ; one;\ntwo\n");
         assert!(deliver(&tmux, "%999", &Input::line("x"), Duration::ZERO).is_err());
+        let _ = Command::new("tmux")
+            .args(tmux.argv(&["kill-server".into()]))
+            .output();
+    }
+
+    #[test]
+    fn deliver_cancels_copy_mode_before_pasting() {
+        use crate::tmux::Tmux;
+        use std::process::Command;
+        if Command::new("tmux").arg("-V").output().is_err() {
+            eprintln!("tmux not available; skipping");
+            return;
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("tx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let tmux = Tmux::new("tmux", dir.path().join("tmux.sock"), "/dev/null");
+        let out = dir.path().join("got.txt");
+        let id: crate::agent::AgentId = "m".parse().unwrap();
+        tmux.new_session(
+            "m",
+            Path::new("/"),
+            "sh",
+            &[
+                "-c".into(),
+                format!("head -n 1 > {}; sleep 30", out.display()),
+            ],
+            &[],
+        )
+        .unwrap();
+        tmux.set_tx_id("m", &id).unwrap();
+        let pane = tmux.is_live(&id).unwrap().unwrap().pane_target;
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            Command::new("tmux")
+                .args(tmux.argv(&["setw".into(), "-g".into(), "mode-keys".into(), "vi".into()]))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("tmux")
+                .args(tmux.argv(&["copy-mode".into(), "-e".into(), "-t".into(), pane.clone().into()]))
+                .status()
+                .unwrap()
+                .success()
+        );
+        deliver(
+            &tmux,
+            &pane,
+            &Input::line("after-copy-mode"),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        for _ in 0..50 {
+            if out.exists() && !std::fs::read_to_string(&out).unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "after-copy-mode\n");
         let _ = Command::new("tmux")
             .args(tmux.argv(&["kill-server".into()]))
             .output();

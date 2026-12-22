@@ -431,6 +431,19 @@ impl Tmux {
             .map(drop)
     }
 
+    /// Exits copy-mode or view-mode on `pane` if active; no-op otherwise.
+    pub fn cancel_mode(&self, pane: &str) -> Result<(), TmuxError> {
+        self.run(&[
+            "if-shell".into(),
+            "-F".into(),
+            "-t".into(),
+            pane.into(),
+            "#{pane_in_mode}".into(),
+            format!("send-keys -t {pane} -X cancel").into(),
+        ])
+        .map(drop)
+    }
+
     /// The only liveness signal. No server (or one quitting) → an empty table; any other failure →
     /// `InspectionFailed`, never an empty table.
     pub fn list_live(&self) -> Result<LiveTable, TmuxError> {

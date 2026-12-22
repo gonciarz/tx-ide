@@ -18,8 +18,8 @@ use tx_client::views::REMOTE_STATE_OPTION;
 use tx_core::{RemoteHost, TxCore};
 
 use crate::control::{
-    ControlLine, build_hydrate_sequence, format_send_keys_hex, parse_control_line,
-    unescape_tmux_output,
+    ControlLine, build_hydrate_sequence, format_cancel_mode_guard, format_send_keys_hex,
+    parse_control_line, unescape_tmux_output,
 };
 use crate::ssh;
 
@@ -601,6 +601,7 @@ fn stream_child(
                 return Ok(SessionEnd::Ended("local terminal closed".to_owned()));
             }
             if read > 0 {
+                outbound.extend(format_cancel_mode_guard(pane_target).as_bytes());
                 for command in format_send_keys_hex(pane_target, &input_scratch[..read as usize]) {
                     outbound.extend(command.as_bytes());
                 }

@@ -115,11 +115,19 @@ impl Instance {
     }
 }
 
-pub(super) fn discover(local: Instance) -> Vec<Instance> {
-    // SAFETY: geteuid has no preconditions.
-    let user = unsafe { libc::geteuid() };
-    let mut seen = HashSet::from([local.server]);
-    let mut instances = vec![local];
+// lsof -F0 terminates fields with NUL and records with NL. Versions >= 4.94 omit the
+// leading `f` field when not requested, so `n` fields can begin right after `\n`. On
+// Linux, lsof also appends ` type=STREAM` to Unix stream socket names.
+fn parse_lsof_sockets(listing: &str) -> Vec<&str> {
+    listing
+        .split(['\0', '\n'])
+        .filter_map(|field| field.strip_prefix('n'))
+        .map(|socket| socket.strip_suffix(" type=STREAM").unwrap_or(socket))
+        .filter(|socket| socket.starts_with('/') && !socket.contains(char::is_control))
+        .collect()
+}
+
+fn discover_sockets(user: u32) -> Vec<String> {
     let Some(listing) = output(Command::new("lsof").args([
         "-nP",
         "-a",
@@ -130,13 +138,20 @@ pub(super) fn discover(local: Instance) -> Vec<Instance> {
         "-U",
         "-F0n",
     ])) else {
-        return instances;
+        return Vec::new();
     };
-    let mut sockets = listing
-        .split('\0')
-        .filter_map(|field| field.strip_prefix('n'))
-        .filter(|socket| socket.starts_with('/') && !socket.contains(char::is_control))
-        .filter(|socket| *socket != instances[0].socket)
+    parse_lsof_sockets(&listing)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn discover_from_candidates(local: Instance, candidates: Vec<String>, user: u32) -> Vec<Instance> {
+    let mut seen = HashSet::from([local.server]);
+    let mut instances = vec![local];
+    let mut sockets = candidates
+        .into_iter()
+        .filter(|socket| socket != &instances[0].socket)
         .filter(|socket| {
             Path::new(socket)
                 .symlink_metadata()
@@ -163,8 +178,17 @@ pub(super) fn discover(local: Instance) -> Vec<Instance> {
     instances
 }
 
+pub(super) fn discover(local: Instance) -> Vec<Instance> {
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    let candidates = discover_sockets(user);
+    discover_from_candidates(local, candidates, user)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn instance(socket: &str, mark: &str) -> Instance {
@@ -174,6 +198,56 @@ mod tests {
             switch_key: "s".to_owned(),
             mark: mark.to_owned(),
             views: Vec::new(),
+        }
+    }
+
+    struct ScratchServer {
+        socket: PathBuf,
+    }
+
+    impl ScratchServer {
+        fn start(socket: PathBuf, session: &str) -> Self {
+            if let Some(parent) = socket.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let status = Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-f", "/dev/null", "-S"])
+                .arg(&socket)
+                .args(["new-session", "-d", "-s", session, "sleep 60"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "failed to start scratch tmux server");
+            Self { socket }
+        }
+
+        fn set_option(&self, arguments: &[&str]) {
+            let status = Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-N", "-S"])
+                .arg(&self.socket)
+                .arg("set-option")
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "tmux set-option {arguments:?} failed");
+        }
+
+        fn socket_str(&self) -> String {
+            self.socket.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for ScratchServer {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .env_remove("TMUX")
+                .args(["-N", "-S"])
+                .arg(&self.socket)
+                .arg("kill-server")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
     }
 
@@ -191,5 +265,112 @@ mod tests {
             instance("/tmp/tx-ide.u/tmux.sock", "").label(),
             "/tmp/tx-ide.u"
         );
+    }
+
+    #[test]
+    fn parse_lsof_sockets_handles_macos_linux_and_shim_formats() {
+        let macos = "p100\0\nf7\0n/tmp/macos.u/tmux.sock\0\n";
+        assert_eq!(parse_lsof_sockets(macos), vec!["/tmp/macos.u/tmux.sock"]);
+
+        let linux = concat!(
+            "p200\0\n",
+            "n/tmp/linux-a.u/tmux.sock type=STREAM\0\n",
+            "n/tmp/linux-a.u/tmux.sock type=STREAM\0\n",
+            "p201\0\n",
+            "ntype=STREAM\0\n",
+            "p202\0\n",
+            "n/tmp/linux-b.u/tmux.sock type=STREAM\0\n",
+        );
+        assert_eq!(
+            parse_lsof_sockets(linux),
+            vec![
+                "/tmp/linux-a.u/tmux.sock",
+                "/tmp/linux-a.u/tmux.sock",
+                "/tmp/linux-b.u/tmux.sock",
+            ]
+        );
+
+        let shim = "n/tmp/one/tmux.sock\0n/tmp/two/tmux.sock\0";
+        assert_eq!(
+            parse_lsof_sockets(shim),
+            vec!["/tmp/one/tmux.sock", "/tmp/two/tmux.sock"]
+        );
+
+        let filtered = concat!(
+            "p300\0\n",
+            "n./relative.sock type=STREAM\0\n",
+            "n@/tmp/abstract type=STREAM\0\n",
+            "n/tmp/bad\rpath type=STREAM\0\n",
+            "n/tmp/valid.sock type=STREAM\0\n",
+        );
+        assert_eq!(parse_lsof_sockets(filtered), vec!["/tmp/valid.sock"]);
+    }
+
+    #[test]
+    fn discover_finds_sibling_scratch_tx_server_without_probing_outside_servers() {
+        tx_tests::require_tmux!();
+        let lsof_available = Command::new("lsof")
+            .arg("-v")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok();
+        if !lsof_available {
+            return;
+        }
+
+        let directory = tempfile::Builder::new()
+            .prefix("tx-sw-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let local_server = ScratchServer::start(root.join("a/tmux.sock"), "home");
+        let sibling_server = ScratchServer::start(root.join("b/tmux.sock"), "work");
+        let plain_server = ScratchServer::start(root.join("c/tmux.sock"), "plain");
+
+        for (server, session, mark) in [
+            (&local_server, "home", "dev:local"),
+            (&sibling_server, "work", "dev:sibling"),
+        ] {
+            server.set_option(&["-g", "@tx-bin", "/usr/bin/true"]);
+            server.set_option(&["-g", "@tx-data", "/tmp/tx-data"]);
+            server.set_option(&["-g", "@tx-arguments", "--app test"]);
+            server.set_option(&["-g", "@tx-key-ui-views", "s"]);
+            server.set_option(&["-g", "@tx-mark", mark]);
+            server.set_option(&["-t", session, "@tx-view", "1"]);
+            server.set_option(&["-t", session, "@tx-view-kind", "home"]);
+        }
+
+        // SAFETY: geteuid has no preconditions.
+        let user = unsafe { libc::geteuid() };
+        let local = Instance::read(&local_server.socket_str()).expect("read local scratch server");
+        let root_prefix = format!("{}/", root.display());
+
+        // Real lsof discovery, scoped strictly to this test's scratch directory before any
+        // tmux probe runs so unrelated live servers are never touched.
+        let scoped_candidates: Vec<String> = discover_sockets(user)
+            .into_iter()
+            .filter(|socket| socket.starts_with(&root_prefix))
+            .collect();
+        assert!(
+            scoped_candidates
+                .iter()
+                .any(|socket| socket == &sibling_server.socket_str()),
+            "lsof did not discover sibling scratch socket; got {scoped_candidates:?}"
+        );
+        assert!(
+            scoped_candidates
+                .iter()
+                .any(|socket| socket == &plain_server.socket_str()),
+            "lsof did not discover plain scratch socket; got {scoped_candidates:?}"
+        );
+
+        let discovered = discover_from_candidates(local, scoped_candidates, user);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].socket, local_server.socket_str());
+        assert_eq!(discovered[1].socket, sibling_server.socket_str());
+        assert_eq!(discovered[1].label(), "dev:sibling");
+        assert_eq!(discovered[1].views.len(), 1);
+        assert_eq!(discovered[1].views[0].name, "work");
     }
 }

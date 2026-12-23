@@ -387,7 +387,11 @@ agent (when no pane shows it, the timeline stays open and says so), Enter goes t
 `timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
 popup. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
-kept per `--key`. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
+kept per `--key`. On a session, J/K past the first or last place in its group move it and the
+sessions nested under it to the group above or below: its group tag changes, and so does a
+group override (prefix+e, `tx group`) that would keep it where it was. A session that stays behind but takes its group
+from a moved session's prefix+e override follows it on screen, with its own tags unchanged. Nested sessions older than the loaded history stay behind, and of a lane
+made of several records only the one that names its group changes. Remote sessions and the `tx-system` group stay put. The keys work the same in the popup, in `tx timeline`, and in the resident `tx-timeline`
 session attached into a pane. The peek follows the timeline you last used a key or the mouse in; on a group header it stays on the last session.
 `C` opens its settings panel: the window, whether inactive live agents outside the window hide
 (`hide_inactive`), whether lanes whose agents have all ended

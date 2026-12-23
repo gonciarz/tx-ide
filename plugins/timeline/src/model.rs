@@ -929,13 +929,22 @@ pub fn agent_state(session: &Agent) -> String {
     session.state.as_str().to_owned()
 }
 
-fn group_override(session: &Agent) -> Option<&str> {
-    session
-        .ext
-        .get("edit")?
-        .get("group")?
-        .as_str()
-        .filter(|group| !group.is_empty())
+/// The `ext` key of the prefix+e editor's group override.
+pub const EDIT_OVERRIDE: &str = "edit";
+/// The `ext` key of `tx group`'s override, which the graph and the artifacts honour too.
+pub const ARTIFACTS_OVERRIDE: &str = "artifacts";
+/// The group of tx's own sessions: the assistant is found by this tag.
+pub const SYSTEM_GROUP: &str = "tx-system";
+
+fn group_override<'a>(session: &'a Agent, overrides: &[&str]) -> Option<&'a str> {
+    overrides.iter().find_map(|key| {
+        session
+            .ext
+            .get(*key)?
+            .get("group")?
+            .as_str()
+            .filter(|group| !group.is_empty())
+    })
 }
 
 fn is_hub(session: &Agent) -> bool {
@@ -945,7 +954,16 @@ fn is_hub(session: &Agent) -> bool {
 /// Main's group cascade without artifacts: the record's own `ext.edit.group`, else the first
 /// override up the parent chain (stopping at hubs and cycles), else `tags[0]`, else the name.
 pub fn session_group(session: &Agent, by_id: &HashMap<&str, &Agent>) -> String {
-    if let Some(group) = group_override(session) {
+    group_by_overrides(session, by_id, &[EDIT_OVERRIDE])
+}
+
+/// The same cascade with the overrides under these `ext` keys, the first one winning.
+pub fn group_by_overrides(
+    session: &Agent,
+    by_id: &HashMap<&str, &Agent>,
+    overrides: &[&str],
+) -> String {
+    if let Some(group) = group_override(session, overrides) {
         return group.to_owned();
     }
     if !is_hub(session) {
@@ -958,7 +976,7 @@ pub fn session_group(session: &Agent, by_id: &HashMap<&str, &Agent>) -> String {
             if !visited.insert(current.id.as_str()) {
                 break;
             }
-            if let Some(group) = group_override(current) {
+            if let Some(group) = group_override(current, overrides) {
                 return group.to_owned();
             }
             if is_hub(current) {
@@ -1353,7 +1371,7 @@ impl Builder {
                 state,
                 waiting,
                 waiting_on,
-                sys: tags.contains("tx-system"),
+                sys: tags.contains(SYSTEM_GROUP),
                 live,
                 attached: false,
                 kill: kill.map(|at| round2(minutes(at))),

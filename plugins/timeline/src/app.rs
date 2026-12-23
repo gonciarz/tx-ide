@@ -17,7 +17,8 @@ use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
 use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
-use super::model::{Edge, EdgeKind, Lane, Payload, saved_position};
+use super::model::{Edge, EdgeKind, Lane, Payload, SYSTEM_GROUP, saved_position};
+use super::regroup::Regroup;
 use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
@@ -124,6 +125,8 @@ pub struct App {
     pub messenger: Messenger,
     /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
     pub send_message: Option<(String, String, String)>,
+    /// `J` / `K` past the edge of a group: the move for the event loop to write to the records.
+    pub regroup: Option<Regroup>,
     /// A change made in the panel: `Some(value)` saves it to `config.yaml` and calls
     /// [`App::saved_setting`]; `None` removes the key and calls [`App::reset_setting`].
     pub save: Option<(&'static str, Option<Value>)>,
@@ -173,6 +176,7 @@ impl App {
             message_box: None,
             messenger: Messenger::text_only(),
             send_message: None,
+            regroup: None,
             save: None,
             edit_config: false,
             drag: None,
@@ -419,7 +423,8 @@ impl App {
         ordered
     }
 
-    /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
+    /// The `included` lanes of each group with their outline levels (before folding). The order
+    /// is the whole group's, so a filter never reshuffles the lanes it leaves.
     fn group_lane_levels(
         &self,
         included: impl Fn(&Lane) -> bool,
@@ -432,30 +437,75 @@ impl App {
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(_, lane)| lane.group == group.key && included(lane))
+                .filter(|(_, lane)| lane.group == group.key)
                 .map(|(index, _)| index)
                 .collect();
-            if !lanes.is_empty() {
-                groups.push((group_index, self.order_group_lanes(&group.key, &lanes)));
+            let mut ordered = self.order_group_lanes(&group.key, &lanes);
+            ordered.retain(|&index| included(&self.payload.lanes[index]));
+            if !ordered.is_empty() {
+                groups.push((group_index, self.outline_levels(ordered)));
             }
         }
         groups
     }
 
-    fn order_group_lanes(&self, group_key: &str, lanes: &[usize]) -> Vec<(usize, u8)> {
-        let by_sid: HashMap<&str, usize> = lanes
+    fn index_by_sid(&self, lanes: &[usize]) -> HashMap<&str, usize> {
+        lanes
             .iter()
             .map(|&index| (self.payload.lanes[index].sid.as_str(), index))
-            .collect();
-        let mut parent_of: HashMap<usize, usize> = HashMap::new();
+            .collect()
+    }
+
+    /// Which of `lanes` spawned which other of them, by child.
+    fn spawners(&self, lanes: &[usize]) -> HashMap<usize, usize> {
+        let by_sid = self.index_by_sid(lanes);
+        lanes
+            .iter()
+            .filter_map(|&index| {
+                let parent_sid = self.payload.lanes[index].parent_sid.as_deref()?;
+                let parent = *by_sid.get(parent_sid)?;
+                (parent != index).then_some((index, parent))
+            })
+            .collect()
+    }
+
+    /// The lane's stored level, else one below its spawner's.
+    fn desired_level(&self, index: usize, parent_of: &HashMap<usize, usize>) -> u8 {
+        let mut current = index;
+        for hops in 0..MAX_LEVEL {
+            if let Some(manual) = self.identity.level_of(&self.payload.lanes[current].sid) {
+                return (manual + hops).min(MAX_LEVEL);
+            }
+            let Some(&parent) = parent_of.get(&current) else {
+                return (MIN_LEVEL + hops).min(MAX_LEVEL);
+            };
+            current = parent;
+        }
+        MAX_LEVEL
+    }
+
+    /// `ordered` with its levels, under the strict outline invariant: the top is level 1, each
+    /// lane at most one deeper than the one before.
+    fn outline_levels(&self, ordered: Vec<usize>) -> Vec<(usize, u8)> {
+        let parent_of = self.spawners(&ordered);
+        let mut max_allowed = MIN_LEVEL;
+        ordered
+            .into_iter()
+            .map(|index| {
+                let level = self.desired_level(index, &parent_of).min(max_allowed);
+                max_allowed = (level + 1).min(MAX_LEVEL);
+                (index, level)
+            })
+            .collect()
+    }
+
+    fn order_group_lanes(&self, group_key: &str, lanes: &[usize]) -> Vec<usize> {
+        let by_sid = self.index_by_sid(lanes);
+        let parent_of = self.spawners(lanes);
         let mut children_of: HashMap<usize, Vec<usize>> = HashMap::new();
         for &index in lanes {
-            if let Some(parent_sid) = self.payload.lanes[index].parent_sid.as_deref()
-                && let Some(&parent_index) = by_sid.get(parent_sid)
-                && parent_index != index
-            {
-                parent_of.insert(index, parent_index);
-                children_of.entry(parent_index).or_default().push(index);
+            if let Some(&parent) = parent_of.get(&index) {
+                children_of.entry(parent).or_default().push(index);
             }
         }
 
@@ -483,21 +533,7 @@ impl App {
             }
         }
 
-        let desired_level = |index: usize| -> u8 {
-            let mut current = index;
-            for hops in 0..MAX_LEVEL {
-                if let Some(manual) = self.identity.level_of(&self.payload.lanes[current].sid) {
-                    return (manual + hops).min(MAX_LEVEL);
-                }
-                let Some(&parent) = parent_of.get(&current) else {
-                    return (MIN_LEVEL + hops).min(MAX_LEVEL);
-                };
-                current = parent;
-            }
-            MAX_LEVEL
-        };
-
-        let ordered = if let Some(saved) = self.identity.group_order(group_key) {
+        if let Some(saved) = self.identity.group_order(group_key) {
             let mut merged = Vec::with_capacity(lanes.len());
             let mut placed = HashSet::new();
             for sid in saved {
@@ -514,10 +550,10 @@ impl App {
                 if let Some(&parent_index) = parent_of.get(&index)
                     && let Some(parent_pos) = merged.iter().position(|&item| item == parent_index)
                 {
-                    let parent_level = desired_level(parent_index);
+                    let parent_level = self.desired_level(parent_index, &parent_of);
                     let mut insert_at = parent_pos + 1;
                     while insert_at < merged.len()
-                        && desired_level(merged[insert_at]) > parent_level
+                        && self.desired_level(merged[insert_at], &parent_of) > parent_level
                     {
                         insert_at += 1;
                     }
@@ -529,20 +565,7 @@ impl App {
             merged
         } else {
             natural
-        };
-
-        // Strict outline invariant: top of group is level 1, each lane <= prev + 1.
-        let mut previous_level = None;
-        ordered
-            .into_iter()
-            .map(|index| {
-                let max_allowed =
-                    previous_level.map_or(MIN_LEVEL, |previous: u8| (previous + 1).min(MAX_LEVEL));
-                let level = desired_level(index).min(max_allowed);
-                previous_level = Some(level);
-                (index, level)
-            })
-            .collect()
+        }
     }
 
     /// Group headers and visible lanes after per-session folding (search shows folded lanes too).
@@ -619,6 +642,13 @@ impl App {
             Cursor::Group(index) => Some(self.payload.groups[index].key.clone()),
             Cursor::Lane(_) => None,
         }
+    }
+
+    fn group_index(&self, key: &str) -> Option<usize> {
+        self.payload
+            .groups
+            .iter()
+            .position(|group| group.key == key)
     }
 
     fn move_cursor(&mut self, delta: i64) {
@@ -930,22 +960,20 @@ impl App {
         }
     }
 
-    /// Move a group past the next one on screen; groups not on screen keep their saved place.
-    fn move_group(&mut self, group: usize, delta: i64) {
+    /// The next group on screen below (`delta > 0`) or above `group`.
+    fn neighbour_group(&self, group: usize, delta: i64) -> Option<usize> {
         let on_screen: Vec<usize> = self
             .group_lane_levels(|lane| self.lane_shown(lane))
             .into_iter()
             .map(|(index, _)| index)
             .collect();
-        let neighbour = on_screen
-            .iter()
-            .position(|&index| index == group)
-            .and_then(|position| position.checked_add_signed(delta as isize))
-            .and_then(|position| on_screen.get(position));
-        let Some(&neighbour) = neighbour else {
-            return;
-        };
+        let position = on_screen.iter().position(|&index| index == group)?;
+        let neighbour = position.checked_add_signed(delta as isize)?;
+        on_screen.get(neighbour).copied()
+    }
 
+    /// The saved group order, then the groups it does not hold yet.
+    fn full_group_order(&self) -> Vec<String> {
         let mut order = self.identity.order_of_groups.clone();
         for index in self.ordered_groups() {
             let key = &self.payload.groups[index].key;
@@ -953,6 +981,16 @@ impl App {
                 order.push(key.clone());
             }
         }
+        order
+    }
+
+    /// Move a group past the next one on screen; groups not on screen keep their saved place.
+    fn move_group(&mut self, group: usize, delta: i64) {
+        let Some(neighbour) = self.neighbour_group(group, delta) else {
+            return;
+        };
+
+        let mut order = self.full_group_order();
         let moved = &self.payload.groups[group].key;
         order.retain(|key| key != moved);
         let beside = saved_position(&order, &self.payload.groups[neighbour].key);
@@ -962,80 +1000,218 @@ impl App {
         self.ensure_cursor_row_visible();
     }
 
-    /// `J` / `K` on a session: move the cursor lane (and its deeper subtree)
-    /// within its own group, enforcing the outline invariant.
+    /// `J` / `K` on a session: move the cursor lane (and the lanes nested under it) within its
+    /// own group, enforcing the outline invariant, or past the group's edge into the next. What
+    /// is on screen decides where it goes; the saved order is the unfiltered one, so hidden lanes
+    /// keep their place.
     fn move_cursor_lane(&mut self, delta: i64) {
-        let Some(CursorGroup {
-            group: group_index,
-            position: cursor_pos,
-            mut lanes,
-        }) = self.cursor_group_lanes(|lane| self.lane_shown(lane))
-        else {
+        let Some(outline) = self.cursor_group_lanes(|_| true) else {
             return;
         };
-        let cursor_level = lanes[cursor_pos].1;
-        let block_end = span_deeper(&lanes, cursor_pos + 1, cursor_level);
+        let Some(on_screen) = self.cursor_group_lanes(|lane| self.lane_shown(lane)) else {
+            return;
+        };
+        let level = on_screen.lanes[on_screen.position].1;
+        let mut order = outline.lanes;
+        let end = span_deeper(&order, outline.position + 1, order[outline.position].1);
+        let block: Vec<(usize, u8)> = order.drain(outline.position..end).collect();
+        let shown_in_block = block
+            .iter()
+            .filter(|&&(index, _)| self.lane_index_shown(index))
+            .count();
 
-        if delta > 0 {
-            if block_end >= lanes.len() {
-                return;
+        let insert_at = if delta > 0 {
+            let below = on_screen.position + shown_in_block;
+            if below >= on_screen.lanes.len() {
+                return self.leave_group(outline.group, &block, delta);
             }
-            let (next_index, next_level) = lanes[block_end];
-            let next_end = if next_level >= cursor_level {
-                span_deeper(&lanes, block_end + 1, cursor_level)
-            } else {
-                let next_lane = &self.payload.lanes[next_index];
-                let next_folded = block_end + 1 < lanes.len()
-                    && lanes[block_end + 1].1 > next_level
-                    && self.search.is_empty()
-                    && self.identity.is_collapsed(&next_lane.sid);
-                if next_folded {
-                    self.notice = Some(format!("unfold {} first", next_lane.target()));
-                    return;
-                }
-                if (next_level + 1).min(MAX_LEVEL) < cursor_level {
-                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
-                    return;
-                }
-                block_end + 1
-            };
-            lanes[cursor_pos..next_end].rotate_left(block_end - cursor_pos);
+            self.lane_to_follow(&on_screen.lanes, below, level)
+                .map(|lane| self.place_after(&order, lane, level))
         } else {
-            if cursor_pos == 0 {
-                return;
+            if on_screen.position == 0 {
+                return self.leave_group(outline.group, &block, delta);
             }
-            let prev_start = if lanes[cursor_pos - 1].1 >= cursor_level {
-                let mut start = cursor_pos - 1;
-                while start > 0 && lanes[start].1 > cursor_level {
-                    start -= 1;
-                }
-                start
-            } else {
-                let parent_pos = cursor_pos - 1;
-                let Some(visible_above) = (parent_pos > 0)
-                    .then(|| self.previous_visible_in_group(lanes[parent_pos].0))
-                    .flatten()
-                else {
-                    self.notice = Some("already at top; press H to make top level".to_owned());
-                    return;
-                };
-                if visible_above.hidden_children > 0 {
-                    let name = self.payload.lanes[visible_above.index].target();
-                    self.notice = Some(format!("unfold {name} first"));
-                    return;
-                }
-                if (lanes[parent_pos - 1].1 + 1).min(MAX_LEVEL) < cursor_level {
-                    self.notice = Some("cannot move level 3 directly below level 1".to_owned());
-                    return;
-                }
-                parent_pos
-            };
-            lanes[prev_start..block_end].rotate_right(block_end - cursor_pos);
+            self.lane_to_precede(&on_screen.lanes, on_screen.position, level)
+                .map(|lane| self.place_before(&order, lane, level))
+        };
+        match insert_at {
+            Ok(insert_at) => {
+                let block = shifted(&block, level);
+                self.store_levels(&block);
+                order.splice(insert_at..insert_at, block);
+                self.save_group_order(outline.group, &order);
+                self.identity_dirty = true;
+                self.ensure_cursor_row_visible();
+            }
+            Err(refusal) => self.notice = Some(refusal),
         }
+    }
 
-        self.save_group_order(group_index, &lanes);
+    /// Ask for the block to move to the next group on screen: a change to its records, which the
+    /// run loop makes. [`Self::regrouped`] then moves it on screen.
+    fn leave_group(&mut self, group: usize, block: &[(usize, u8)], delta: i64) {
+        let Some(neighbour) = self.neighbour_group(group, delta) else {
+            return;
+        };
+        let from = self.payload.groups[group].key.clone();
+        let to = self.payload.groups[neighbour].key.clone();
+        if from == SYSTEM_GROUP || to == SYSTEM_GROUP {
+            self.notice = Some(format!("{SYSTEM_GROUP} is for tx's own sessions"));
+            return;
+        }
+        if let Some(&(remote, _)) = block
+            .iter()
+            .find(|&&(index, _)| self.payload.lanes[index].host.is_some())
+        {
+            self.notice = Some(format!(
+                "{}: a remote session can't change group from here",
+                self.outline_name(remote)
+            ));
+            return;
+        }
+        let sids = block
+            .iter()
+            .map(|&(index, _)| self.payload.lanes[index].sid.clone())
+            .collect();
+        self.regroup = Some(Regroup {
+            sids,
+            from,
+            to,
+            down: delta > 0,
+        });
+    }
+
+    /// The records are in their new group: move the block there on screen, at the top level.
+    pub fn regrouped(&mut self, regroup: &Regroup) {
+        let groups = (
+            self.group_index(&regroup.from),
+            self.group_index(&regroup.to),
+        );
+        let (Some(from), Some(to)) = groups else {
+            return;
+        };
+        let mut outline: HashMap<usize, Vec<(usize, u8)>> =
+            self.group_lane_levels(|_| true).into_iter().collect();
+        let (block, left): (Vec<_>, Vec<_>) = outline
+            .remove(&from)
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|&(index, _)| regroup.sids.contains(&self.payload.lanes[index].sid));
+        let block = shifted(&block, MIN_LEVEL);
+        let mut joined = outline.remove(&to).unwrap_or_default();
+        let spawned_by_the_block: Vec<(usize, u8)> = joined
+            .iter()
+            .filter(|&&(index, _)| {
+                let spawner = &self.payload.lanes[index].parent_sid;
+                spawner
+                    .as_ref()
+                    .is_some_and(|sid| regroup.sids.contains(sid))
+            })
+            .copied()
+            .collect();
+        let insert_at = if regroup.down { 0 } else { joined.len() };
+        joined.splice(insert_at..insert_at, block.iter().copied());
+
+        for &(index, _) in &block {
+            self.payload.lanes[index].group = regroup.to.clone();
+        }
+        self.store_levels(&block);
+        self.store_levels(&spawned_by_the_block);
+        self.save_group_order(from, &left);
+        self.save_group_order(to, &joined);
+        // The groups sort by their oldest session until an order is saved: keep them in place.
+        self.identity.order_of_groups = self.full_group_order();
         self.identity_dirty = true;
         self.ensure_cursor_row_visible();
+        let moved = self.payload.lanes[block[0].0].target();
+        self.status = Some(format!("{moved}: moved to {}", regroup.to));
+    }
+
+    /// The lane a block at `level` lands after when it moves down past `lanes[below]`.
+    fn lane_to_follow(
+        &self,
+        lanes: &[(usize, u8)],
+        below: usize,
+        level: u8,
+    ) -> Result<usize, String> {
+        let (next, next_level) = lanes[below];
+        let next_end = span_deeper(lanes, below + 1, level.min(next_level));
+        if next_level >= level {
+            return Ok(lanes[next_end - 1].0);
+        }
+        let next_lane = &self.payload.lanes[next];
+        let folded = next_end > below + 1
+            && self.search.is_empty()
+            && self.identity.is_collapsed(&next_lane.sid);
+        if folded {
+            return Err(format!("unfold {} first", next_lane.target()));
+        }
+        if next_level + 1 < level {
+            return Err("cannot move level 3 directly below level 1".to_owned());
+        }
+        Ok(next)
+    }
+
+    /// The lane a block at `level` lands before when it moves up from `position`.
+    fn lane_to_precede(
+        &self,
+        lanes: &[(usize, u8)],
+        position: usize,
+        level: u8,
+    ) -> Result<usize, String> {
+        let above = position - 1;
+        if lanes[above].1 >= level {
+            let start = lanes[..=above]
+                .iter()
+                .rposition(|&(_, lane_level)| lane_level <= level)
+                .unwrap_or(0);
+            return Ok(lanes[start].0);
+        }
+        let parent = lanes[above].0;
+        let Some(visible_above) = self.previous_visible_in_group(parent) else {
+            return Err("already at top; press H to make top level".to_owned());
+        };
+        if visible_above.hidden_children > 0 {
+            let name = self.payload.lanes[visible_above.index].target();
+            return Err(format!("unfold {name} first"));
+        }
+        if lanes[above - 1].1 + 1 < level {
+            return Err("cannot move level 3 directly below level 1".to_owned());
+        }
+        Ok(parent)
+    }
+
+    /// Where a block at `level` goes in `order` to follow `lane` and the hidden lanes under it.
+    fn place_after(&self, order: &[(usize, u8)], lane: usize, level: u8) -> usize {
+        let mut place = position_of(order, lane) + 1;
+        while order
+            .get(place)
+            .is_some_and(|&(index, deeper)| deeper > level && !self.lane_index_shown(index))
+        {
+            place += 1;
+        }
+        place
+    }
+
+    /// Where a block at `level` goes in `order` to precede `lane` and the hidden lanes it is
+    /// nested under.
+    fn place_before(&self, order: &[(usize, u8)], lane: usize, level: u8) -> usize {
+        let mut place = position_of(order, lane);
+        while place > 0 && order[place].1 > level && !self.lane_index_shown(order[place - 1].0) {
+            place -= 1;
+        }
+        place
+    }
+
+    fn lane_index_shown(&self, index: usize) -> bool {
+        self.lane_shown(&self.payload.lanes[index])
+    }
+
+    fn store_levels(&mut self, lanes: &[(usize, u8)]) {
+        for &(index, level) in lanes {
+            self.identity
+                .set_level(&self.payload.lanes[index].sid, level);
+        }
     }
 
     /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
@@ -1069,11 +1245,8 @@ impl App {
         };
         let unfiltered_level = lanes[cursor_pos].1;
         let block_end = span_deeper(&lanes, cursor_pos + 1, unfiltered_level);
-        let shifted = |level: u8| level + new_level - unfiltered_level;
-        if let Some(&(too_deep, _)) = lanes[cursor_pos..block_end]
-            .iter()
-            .find(|&&(_, level)| shifted(level) > MAX_LEVEL)
-        {
+        let block = shifted(&lanes[cursor_pos..block_end], new_level);
+        if let Some(&(too_deep, _)) = block.iter().find(|&&(_, level)| level > MAX_LEVEL) {
             self.notice = Some(format!(
                 "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
                 self.outline_name(too_deep)
@@ -1081,10 +1254,7 @@ impl App {
             return;
         }
 
-        for &(index, level) in &lanes[cursor_pos..block_end] {
-            self.identity
-                .set_level(&self.payload.lanes[index].sid, shifted(level));
-        }
+        self.store_levels(&block);
         // Moving up: drop the block below any remaining siblings of its old parent so it never
         // accidentally captures them. Under hidden sessions an indent can move up here too.
         let parent_block_end = span_deeper(&lanes, block_end, new_level);
@@ -1360,13 +1530,7 @@ impl App {
         self.cursor = cursor_sid
             .and_then(|sid| self.payload.lanes.iter().position(|lane| lane.sid == sid))
             .map(Cursor::Lane)
-            .or_else(|| {
-                let groups = &self.payload.groups;
-                let index = groups
-                    .iter()
-                    .position(|group| Some(&group.key) == cursor_group.as_ref())?;
-                Some(Cursor::Group(index))
-            });
+            .or_else(|| Some(Cursor::Group(self.group_index(&cursor_group?)?)));
         self.keep_cursor_visible();
         self.message = message_at.and_then(|at| {
             self.messages()
@@ -1505,6 +1669,22 @@ fn span_deeper(lanes: &[(usize, u8)], from: usize, level: u8) -> usize {
         end += 1;
     }
     end
+}
+
+/// `block` with every level shifted alike, so that its first lane is at `level`.
+fn shifted(block: &[(usize, u8)], level: u8) -> Vec<(usize, u8)> {
+    let top = block[0].1;
+    block
+        .iter()
+        .map(|&(index, lane_level)| (index, lane_level + level - top))
+        .collect()
+}
+
+fn position_of(lanes: &[(usize, u8)], lane: usize) -> usize {
+    lanes
+        .iter()
+        .position(|&(index, _)| index == lane)
+        .expect("a lane on screen is in its group's outline")
 }
 
 pub fn first_line(text: &str) -> String {
@@ -2371,7 +2551,7 @@ mod tests {
             child_lane("helper", "alpha", "kid", 40.0),
         ]);
         let mut app = app_with(world);
-        let start = vec![(0, 1), (3, 1), (4, 1), (5, 2), (1, 1)];
+        let start = vec![(0, 1), (4, 1), (5, 2), (3, 1), (1, 1)];
         assert_eq!(visible_levels(&app), start);
 
         app.cursor = Some(Cursor::Lane(4));
@@ -2383,7 +2563,7 @@ mod tests {
         assert_eq!(app.notice, None);
         assert_eq!(
             visible_levels(&app),
-            vec![(0, 1), (3, 1), (4, 2), (5, 3), (1, 1)]
+            vec![(0, 1), (4, 2), (5, 3), (3, 1), (1, 1)]
         );
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), start);
@@ -2440,6 +2620,184 @@ mod tests {
             visible_levels(&app),
             vec![(0, 1), (3, 2), (4, 2), (2, 1), (1, 1)]
         );
+    }
+
+    #[test]
+    fn jk_keeps_the_place_of_sessions_hidden_by_a_filter() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("old", "alpha", "lead", 30.0),
+            lane("last", "alpha", 40.0, 500.0),
+        ]);
+        world.lanes[3].live = false;
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+
+        let order_after = |app: &mut App, lane: usize, key: char| {
+            app.cursor = Some(Cursor::Lane(lane));
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            app.identity.group_order("alpha").unwrap().join(" ")
+        };
+        let moved_past_a_hidden_child = order_after(&mut app, 0, 'J');
+        assert_eq!(
+            moved_past_a_hidden_child,
+            "sid-lead sid-old sid-one sid-last"
+        );
+        let moved_with_its_hidden_child = order_after(&mut app, 2, 'J');
+        assert_eq!(
+            moved_with_its_hidden_child,
+            "sid-one sid-lead sid-old sid-last"
+        );
+        let moved_back = order_after(&mut app, 4, 'K');
+        assert_eq!(moved_back, "sid-one sid-last sid-lead sid-old");
+    }
+
+    #[test]
+    fn a_session_moved_out_from_under_its_spawner_keeps_its_level() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("worker", "alpha", "lead", 30.0),
+            lane("other", "alpha", 40.0, 500.0),
+            child_lane("helper", "alpha", "other", 50.0),
+        ]);
+        let mut app = app_with(world);
+        app.cursor = Some(Cursor::Lane(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        app.cursor = Some(Cursor::Lane(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 2), (4, 1), (5, 2), (3, 2), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn hiding_a_spawner_leaves_its_sessions_in_place() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("boss", "alpha", 20.0, 500.0),
+            lane("peer", "alpha", 30.0, 500.0),
+            child_lane("kid", "alpha", "boss", 40.0),
+        ]);
+        world.lanes[2].live = false;
+        let mut app = app_with(world);
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 1), (4, 2), (3, 1), (1, 1)]
+        );
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(visible_levels(&app), vec![(0, 1), (4, 1), (3, 1), (1, 1)]);
+    }
+
+    fn regroup(app: &mut App) -> Regroup {
+        let regroup = app.regroup.take().expect("a move to another group");
+        app.regrouped(&regroup);
+        regroup
+    }
+
+    #[test]
+    fn jk_past_the_group_edge_moves_the_block_to_the_next_group() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("worker", "alpha", "lead", 30.0),
+            child_lane("old", "alpha", "worker", 40.0),
+        ]);
+        world.lanes[4].live = false;
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+
+        // `worker` leaves `lead` for the top of beta, with its hidden nested session.
+        app.cursor = Some(Cursor::Lane(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 2), (1, 1)]);
+        assert_eq!(
+            regroup(&mut app),
+            Regroup {
+                sids: vec!["sid-worker".into(), "sid-old".into()],
+                from: "alpha".into(),
+                to: "beta".into(),
+                down: true,
+            }
+        );
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
+        assert_eq!(app.cursor, Some(Cursor::Lane(3)));
+        assert_eq!(app.payload.lanes[4].group, "beta");
+        assert_eq!(app.identity.level_of("sid-old"), Some(2));
+        assert!(app.identity_dirty);
+
+        // `K` from the top of beta takes it to the bottom of alpha.
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert!(!regroup(&mut app).down);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
+        assert_eq!(app.payload.lanes[3].group, "alpha");
+
+        // Past the last group there is nowhere to go.
+        app.cursor = Some(Cursor::Lane(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(app.regroup, None);
+    }
+
+    /// `kid` shows at the top level while its spawner is in another group. It must not slip under
+    /// `two` when the spawner arrives above them.
+    #[test]
+    fn a_spawner_arriving_in_the_group_leaves_its_sessions_level() {
+        let mut world = payload();
+        world.lanes.push(child_lane("kid", "beta", "one", 60.0));
+        let mut app = app_with(world);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (1, 1), (2, 1)]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        regroup(&mut app);
+        assert_eq!(app.payload.lanes[0].group, "beta");
+        assert_eq!(visible_levels(&app), vec![(0, 1), (1, 1), (2, 1)]);
+    }
+
+    /// Groups sort by their oldest session until an order is saved, so a move would shuffle them.
+    #[test]
+    fn a_move_to_another_group_leaves_the_groups_in_place() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Lane(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        regroup(&mut app);
+        let mut fresh = app.payload.clone();
+        fresh.groups.swap(1, 2);
+        app.refresh(fresh, 700.0 * 60.0);
+        assert_eq!(
+            app.identity.order_of_groups,
+            ["alpha", "beta", "gamma", "delta"]
+        );
+        assert_eq!(visible_groups(&app), ["alpha", "gamma", "delta"]);
+    }
+
+    #[test]
+    fn remote_and_system_sessions_stay_in_their_group() {
+        let mut world = payload();
+        world.lanes.push(child_lane("worker", "alpha", "one", 20.0));
+        world.lanes[2].host = Some("studio".into());
+        let mut app = app_with(world);
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(app.regroup, None);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("studio:worker: a remote session can't change group from here")
+        );
+
+        let mut world = payload();
+        world.groups[1].key = SYSTEM_GROUP.into();
+        world.lanes[1].group = SYSTEM_GROUP.into();
+        let mut app = app_with(world);
+        for (lane, key) in [(0, 'J'), (1, 'K')] {
+            app.cursor = Some(Cursor::Lane(lane));
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+            assert_eq!(app.regroup, None);
+            assert_eq!(
+                app.notice.as_deref(),
+                Some("tx-system is for tx's own sessions")
+            );
+        }
     }
 
     #[test]

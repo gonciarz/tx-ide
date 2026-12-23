@@ -1450,15 +1450,6 @@ impl App {
             .min(self.rows().len().saturating_sub(height));
     }
 
-    fn row_at(&self, screen_row: u16) -> Option<RowItem> {
-        let lanes = self.geometry.lanes;
-        if screen_row < lanes.y || screen_row >= lanes.y + lanes.height {
-            return None;
-        }
-        let index = usize::from(screen_row - lanes.y) + self.row_scroll;
-        self.rows().get(index).copied()
-    }
-
     fn inside(rect: Rect, column: u16, row: u16) -> bool {
         column >= rect.x
             && column < rect.x + rect.width
@@ -1494,31 +1485,9 @@ impl App {
                         (self.row_scroll as i64 + direction).clamp(0, maximum) as usize;
                 }
             }
+            // A click only focuses the pane; on the canvas it can start a drag.
             MouseEventKind::Down(MouseButton::Left) => {
-                match self.row_at(row) {
-                    Some(RowItem::Lane(lane)) => {
-                        self.cursor = Some(Cursor::Lane(lane.index));
-                        self.message = None;
-                        if column >= self.geometry.canvas.x {
-                            let canvas_column = i64::from(column - self.geometry.canvas.x);
-                            self.message = self.messages().into_iter().find(|edge| {
-                                self.column_of(self.payload.edges[*edge].at) == canvas_column
-                            });
-                        }
-                    }
-                    Some(RowItem::Group { index, .. }) => {
-                        let key = self.payload.groups[index].key.clone();
-                        self.search = if self.search == key {
-                            String::new()
-                        } else {
-                            key
-                        };
-                    }
-                    None => {}
-                }
-                if over_canvas {
-                    self.drag = Some((column, self.left));
-                }
+                self.drag = over_canvas.then_some((column, self.left));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some((start_column, start_left)) = self.drag {
@@ -2156,6 +2125,66 @@ mod tests {
         assert_eq!(app.goto, None);
         assert!(!app.goto_peek);
         assert_eq!(app.status_line(), "beta · 1 session");
+    }
+
+    fn left_button(
+        app: &mut App,
+        kind: impl Fn(MouseButton) -> MouseEventKind,
+        column: u16,
+        row: u16,
+    ) {
+        app.handle_mouse(MouseEvent {
+            kind: kind(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn a_click_changes_nothing() {
+        let mut app = app();
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        let selected = app.message;
+        assert!(selected.is_some());
+        let lanes = app.geometry.lanes;
+        let on_a_message = app.geometry.canvas.x + app.column_of(450.0) as u16;
+        for row in lanes.y..lanes.y + lanes.height {
+            for column in [lanes.x, on_a_message] {
+                left_button(&mut app, MouseEventKind::Down, column, row);
+                left_button(&mut app, MouseEventKind::Up, column, row);
+                assert_eq!(app.cursor, Some(Cursor::Lane(0)));
+                assert_eq!(app.message, selected);
+                assert_eq!(app.search, "");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_on_the_canvas_pans() {
+        let mut app = app();
+        app.zoom_by(-1);
+        app.pan(-60.0);
+        let left = app.left;
+        let (column, row) = (app.geometry.canvas.x + 10, app.geometry.canvas.y);
+        left_button(&mut app, MouseEventKind::Down, column, row);
+        left_button(&mut app, MouseEventKind::Drag, column + 5, row);
+        assert_eq!(app.left, left - 5.0 * app.minutes_per_column());
+    }
+
+    /// The button can come up over another tmux pane, which the timeline never hears of.
+    #[test]
+    fn a_drag_whose_release_was_lost_ends_at_the_next_press() {
+        let mut app = app();
+        app.zoom_by(-1);
+        app.pan(-60.0);
+        let left = app.left;
+        let (labels, canvas) = (app.geometry.lanes.x, app.geometry.canvas.x);
+        let row = app.geometry.canvas.y;
+        left_button(&mut app, MouseEventKind::Down, canvas + 10, row);
+        left_button(&mut app, MouseEventKind::Down, labels, row);
+        left_button(&mut app, MouseEventKind::Drag, labels + 1, row);
+        assert_eq!(app.left, left);
     }
 
     #[test]

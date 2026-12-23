@@ -89,6 +89,35 @@ fn timeline_snapshot_matches_mains_frame() {
     assert_eq!(out, format!("{main}\n"));
 }
 
+/// The group names of a snapshot, top to bottom.
+fn group_headers(cli: &Cli, now: &str) -> Vec<String> {
+    let args = ["timeline", "--snapshot", "--last", "4h", "--now", now];
+    stdout(&utc(cli, &args))
+        .lines()
+        .filter_map(|line| line.split_once(" (").map(|(name, _)| name.to_owned()))
+        .filter(|name| ["ALPHA", "BETA", "TX-SYSTEM"].contains(&name.as_str()))
+        .collect()
+}
+
+#[test]
+fn groups_start_in_todays_order_until_one_is_moved() {
+    let cli = Cli::with_plugins(&["timeline", "engine-claude", "engine-codex"]);
+    let now = seed(&cli)["now"].to_string();
+    let data = cli.state().join("plugins/timeline");
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(group_headers(&cli, &now), ["BETA", "TX-SYSTEM", "ALPHA"]);
+
+    std::fs::write(data.join("group-order.json"), r#"["alpha", "beta"]"#).unwrap();
+    assert_eq!(group_headers(&cli, &now), ["ALPHA", "BETA", "TX-SYSTEM"]);
+
+    std::fs::write(
+        data.join("identity-default.json"),
+        r#"{"order_of_groups": ["tx-system", "alpha", "beta"]}"#,
+    )
+    .unwrap();
+    assert_eq!(group_headers(&cli, &now), ["TX-SYSTEM", "ALPHA", "BETA"]);
+}
+
 #[test]
 fn a_disabled_engine_never_fails_the_view_and_health_reports_it() {
     let cli = Cli::with_plugins(&["timeline", "engine-claude", "engine-codex"]);

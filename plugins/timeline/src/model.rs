@@ -868,6 +868,14 @@ pub fn load_group_order(data_dir: &Path) -> Vec<String> {
     }
 }
 
+/// Where `key` sorts in a saved order: keys it does not hold go last, all alike.
+pub fn saved_position(saved: &[String], key: &str) -> usize {
+    saved
+        .iter()
+        .position(|known| known == key)
+        .unwrap_or(saved.len())
+}
+
 /// Every record that loads in one store pass.
 pub fn load_sessions(core: &TxCore) -> Result<Vec<Agent>, CoreError> {
     core.list_agents_full(&ListFilter::new())
@@ -1469,15 +1477,7 @@ impl Builder {
             })
             .collect();
         let saved = load_group_order(&self.data_dir);
-        if !saved.is_empty() {
-            let position = |key: &str| {
-                saved
-                    .iter()
-                    .position(|known| known == key)
-                    .unwrap_or(saved.len())
-            };
-            groups.sort_by_key(|group| position(&group.key));
-        }
+        groups.sort_by_key(|group| saved_position(&saved, &group.key));
 
         let mut days = Vec::new();
         for offset in 0.. {

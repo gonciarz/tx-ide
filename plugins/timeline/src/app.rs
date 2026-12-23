@@ -17,7 +17,7 @@ use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
 
 use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
-use super::model::{Edge, EdgeKind, Lane, Payload};
+use super::model::{Edge, EdgeKind, Lane, Payload, saved_position};
 use super::settings::{Settings, declarations};
 
 /// Minutes per canvas column, fine to coarse (15 s up to 8 h).
@@ -46,6 +46,22 @@ pub enum RowItem {
     Lane(LaneRow),
 }
 
+/// The highlighted row, by its index in the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cursor {
+    Lane(usize),
+    Group(usize),
+}
+
+impl RowItem {
+    fn cursor(&self) -> Cursor {
+        match self {
+            RowItem::Lane(row) => Cursor::Lane(row.index),
+            RowItem::Group { index, .. } => Cursor::Group(*index),
+        }
+    }
+}
+
 /// Where the last frame put things; mouse hits resolve against it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Geometry {
@@ -72,8 +88,7 @@ pub struct App {
     /// The minute at canvas column 0.
     pub left: f64,
     pub follow: bool,
-    /// Lane index into `payload.lanes`.
-    pub cursor: Option<usize>,
+    pub cursor: Option<Cursor>,
     /// Edge index into `payload.edges`: the selected message.
     pub message: Option<usize>,
     pub row_scroll: usize,
@@ -162,8 +177,14 @@ impl App {
             edit_config: false,
             drag: None,
         };
-        app.cursor = app.visible_lanes().first().copied();
+        app.cursor = app.first_lane();
         app
+    }
+
+    /// Take the operator's saved outline, and start at the top of the order it gives.
+    pub fn load_identity(&mut self, identity: IdentityStore) {
+        self.identity = identity;
+        self.cursor = self.first_lane();
     }
 
     /// The rolling observation window, minutes: also what `fit_initial` makes fit.
@@ -388,13 +409,24 @@ impl App {
             && self.lane_matches(lane)
     }
 
+    /// Every group in the payload, in the operator's order.
+    fn ordered_groups(&self) -> Vec<usize> {
+        let groups = &self.payload.groups;
+        let mut ordered: Vec<usize> = (0..groups.len()).collect();
+        ordered.sort_by_key(|&index| {
+            saved_position(&self.identity.order_of_groups, &groups[index].key)
+        });
+        ordered
+    }
+
     /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
     fn group_lane_levels(
         &self,
         included: impl Fn(&Lane) -> bool,
     ) -> Vec<(usize, Vec<(usize, u8)>)> {
         let mut groups = Vec::new();
-        for (group_index, group) in self.payload.groups.iter().enumerate() {
+        for group_index in self.ordered_groups() {
+            let group = &self.payload.groups[group_index];
             let lanes: Vec<usize> = self
                 .payload
                 .lanes
@@ -565,33 +597,50 @@ impl App {
             .collect()
     }
 
+    fn first_lane(&self) -> Option<Cursor> {
+        self.visible_lanes().first().copied().map(Cursor::Lane)
+    }
+
+    /// The highlighted lane's index in `payload.lanes`; none on a group header.
+    pub fn cursor_lane_index(&self) -> Option<usize> {
+        match self.cursor? {
+            Cursor::Lane(index) => Some(index),
+            Cursor::Group(_) => None,
+        }
+    }
+
     pub fn cursor_lane(&self) -> Option<&Lane> {
-        self.cursor.map(|index| &self.payload.lanes[index])
+        self.cursor_lane_index()
+            .map(|index| &self.payload.lanes[index])
+    }
+
+    fn cursor_group_key(&self) -> Option<String> {
+        match self.cursor? {
+            Cursor::Group(index) => Some(self.payload.groups[index].key.clone()),
+            Cursor::Lane(_) => None,
+        }
     }
 
     fn move_cursor(&mut self, delta: i64) {
-        let lanes = self.visible_lanes();
-        if lanes.is_empty() {
+        let rows = self.rows();
+        if rows.is_empty() {
             self.cursor = None;
             return;
         }
-        let position = self
-            .cursor
-            .and_then(|current| lanes.iter().position(|index| *index == current))
+        let position = rows
+            .iter()
+            .position(|row| Some(row.cursor()) == self.cursor)
             .map_or(0, |position| {
-                (position as i64 + delta).rem_euclid(lanes.len() as i64) as usize
+                (position as i64 + delta).rem_euclid(rows.len() as i64) as usize
             });
-        self.cursor = Some(lanes[position]);
+        self.cursor = Some(rows[position].cursor());
         self.ensure_cursor_row_visible();
     }
 
     fn ensure_cursor_row_visible(&mut self) {
         let Some(cursor) = self.cursor else { return };
         let rows = self.rows();
-        let Some(row) = rows
-            .iter()
-            .position(|row| matches!(row, RowItem::Lane(lane) if lane.index == cursor))
-        else {
+        let Some(row) = rows.iter().position(|row| row.cursor() == cursor) else {
             return;
         };
         let height = usize::from(self.geometry.lanes.height.max(1));
@@ -618,7 +667,7 @@ impl App {
 
     /// Edge indices of the messages and spawns the cursor lane sent or received, in time order.
     pub fn lane_messages(&self) -> Vec<usize> {
-        let Some(cursor) = self.cursor else {
+        let Some(cursor) = self.cursor_lane_index() else {
             return Vec::new();
         };
         self.messages()
@@ -727,15 +776,15 @@ impl App {
             KeyCode::Char('-' | '[') => self.zoom_by(1),
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
-            KeyCode::Char('J') => self.move_cursor_lane(1),
-            KeyCode::Char('K') => self.move_cursor_lane(-1),
-            KeyCode::Enter => self.goto_peek = self.cursor.is_some(),
-            KeyCode::Char('f') => self.goto = self.cursor.map(|lane| (Show::Focus, lane)),
-            KeyCode::Char('a') => self.goto = self.cursor.map(|lane| (Show::AttachTo, lane)),
-            KeyCode::Char('p') => self.goto = self.cursor.map(|lane| (Show::Popup, lane)),
-            KeyCode::Char('A') => self.artifacts = self.cursor,
+            KeyCode::Char('J') => self.move_cursor_row(1),
+            KeyCode::Char('K') => self.move_cursor_row(-1),
+            KeyCode::Enter => self.goto_peek = self.cursor_lane().is_some(),
+            KeyCode::Char('f') => self.show_cursor_lane(Show::Focus),
+            KeyCode::Char('a') => self.show_cursor_lane(Show::AttachTo),
+            KeyCode::Char('p') => self.show_cursor_lane(Show::Popup),
+            KeyCode::Char('A') => self.artifacts = self.cursor_lane_index(),
             KeyCode::Char(code) if Messenger::accepts_key(code) => {
-                if let Some(index) = self.cursor {
+                if let Some(index) = self.cursor_lane_index() {
                     let lane = &self.payload.lanes[index];
                     if lane.live {
                         match self.messenger.open_for_key(code, lane.target()) {
@@ -793,8 +842,12 @@ impl App {
         }
     }
 
+    fn show_cursor_lane(&mut self, show: Show) {
+        self.goto = self.cursor_lane_index().map(|lane| (show, lane));
+    }
+
     fn cursor_lane_row(&self) -> Option<LaneRow> {
-        let cursor = self.cursor?;
+        let cursor = self.cursor_lane_index()?;
         self.rows().into_iter().find_map(|item| match item {
             RowItem::Lane(row) if row.index == cursor => Some(row),
             _ => None,
@@ -803,7 +856,7 @@ impl App {
 
     /// The `included` lanes of the cursor lane's group, and where the cursor lane sits in them.
     fn cursor_group_lanes(&self, included: impl Fn(&Lane) -> bool) -> Option<CursorGroup> {
-        let cursor = self.cursor?;
+        let cursor = self.cursor_lane_index()?;
         let (group, lanes) = self
             .group_lane_levels(included)
             .into_iter()
@@ -838,7 +891,7 @@ impl App {
         } else if let Some(parent_index) = row.enclosing_parent {
             let parent_sid = self.payload.lanes[parent_index].sid.clone();
             self.identity.set_collapsed(&parent_sid, true);
-            self.cursor = Some(parent_index);
+            self.cursor = Some(Cursor::Lane(parent_index));
             self.identity_dirty = true;
             self.ensure_cursor_row_visible();
         }
@@ -869,8 +922,48 @@ impl App {
         None
     }
 
-    /// `J` (`delta > 0`) / `K` (`delta < 0`): move the cursor lane (and its deeper subtree)
-    /// down or up within its own group, enforcing the outline invariant.
+    /// `J` (`delta > 0`) / `K` (`delta < 0`): move what the cursor is on down or up.
+    fn move_cursor_row(&mut self, delta: i64) {
+        match self.cursor {
+            Some(Cursor::Group(group)) => self.move_group(group, delta),
+            _ => self.move_cursor_lane(delta),
+        }
+    }
+
+    /// Move a group past the next one on screen; groups not on screen keep their saved place.
+    fn move_group(&mut self, group: usize, delta: i64) {
+        let on_screen: Vec<usize> = self
+            .group_lane_levels(|lane| self.lane_shown(lane))
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        let neighbour = on_screen
+            .iter()
+            .position(|&index| index == group)
+            .and_then(|position| position.checked_add_signed(delta as isize))
+            .and_then(|position| on_screen.get(position));
+        let Some(&neighbour) = neighbour else {
+            return;
+        };
+
+        let mut order = self.identity.order_of_groups.clone();
+        for index in self.ordered_groups() {
+            let key = &self.payload.groups[index].key;
+            if !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        let moved = &self.payload.groups[group].key;
+        order.retain(|key| key != moved);
+        let beside = saved_position(&order, &self.payload.groups[neighbour].key);
+        order.insert(beside + usize::from(delta > 0), moved.clone());
+        self.identity.order_of_groups = order;
+        self.identity_dirty = true;
+        self.ensure_cursor_row_visible();
+    }
+
+    /// `J` / `K` on a session: move the cursor lane (and its deeper subtree)
+    /// within its own group, enforcing the outline invariant.
     fn move_cursor_lane(&mut self, delta: i64) {
         let Some(CursorGroup {
             group: group_index,
@@ -992,10 +1085,10 @@ impl App {
             self.identity
                 .set_level(&self.payload.lanes[index].sid, shifted(level));
         }
-        // Outdenting: drop the block below any remaining siblings of its old parent so it never
-        // accidentally captures them.
+        // Moving up: drop the block below any remaining siblings of its old parent so it never
+        // accidentally captures them. Under hidden sessions an indent can move up here too.
         let parent_block_end = span_deeper(&lanes, block_end, new_level);
-        if new_level < row.level && parent_block_end > block_end {
+        if parent_block_end > block_end {
             lanes[cursor_pos..parent_block_end].rotate_left(block_end - cursor_pos);
             self.save_group_order(group_index, &lanes);
         }
@@ -1032,13 +1125,13 @@ impl App {
     }
 
     fn keep_cursor_visible(&mut self) {
-        let visible = self.visible_lanes();
-        match self.cursor {
-            Some(cursor) if visible.contains(&cursor) => {}
-            _ => {
-                self.cursor = visible.first().copied();
-                self.message = None;
-            }
+        let visible = self
+            .rows()
+            .iter()
+            .any(|row| Some(row.cursor()) == self.cursor);
+        if !visible {
+            self.cursor = self.first_lane();
+            self.message = None;
         }
     }
 
@@ -1149,6 +1242,10 @@ impl App {
             KeyCode::Char(character) => self.search.push(character),
             _ => {}
         }
+        // A search is for a session: leave the header for the first match.
+        if !self.search.is_empty() && matches!(self.cursor, Some(Cursor::Group(_))) {
+            self.cursor = self.first_lane();
+        }
         self.keep_cursor_visible();
         let height = usize::from(self.geometry.lanes.height.max(1));
         self.row_scroll = self
@@ -1203,7 +1300,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 match self.row_at(row) {
                     Some(RowItem::Lane(lane)) => {
-                        self.cursor = Some(lane.index);
+                        self.cursor = Some(Cursor::Lane(lane.index));
                         self.message = None;
                         if column >= self.geometry.canvas.x {
                             let canvas_column = i64::from(column - self.geometry.canvas.x);
@@ -1247,10 +1344,11 @@ impl App {
         }
     }
 
-    /// A fresh payload from the refresh tick: keep the cursor by session id and the selected
-    /// message by time, keep following.
+    /// A fresh payload from the refresh tick: keep the cursor by session id or group
+    /// key and the selected message by time, keep following.
     pub fn refresh(&mut self, payload: Payload, now_seconds: f64) {
         let cursor_sid = self.cursor_lane().map(|lane| lane.sid.clone());
+        let cursor_group = self.cursor_group_key();
         let message_at = self.selected_message().map(|edge| edge.at);
         self.payload = payload;
         self.now = self.payload.minutes(now_seconds);
@@ -1259,11 +1357,17 @@ impl App {
         } else {
             self.pan(0.0);
         }
-        let visible = self.visible_lanes();
         self.cursor = cursor_sid
             .and_then(|sid| self.payload.lanes.iter().position(|lane| lane.sid == sid))
-            .filter(|index| visible.contains(index))
-            .or_else(|| visible.first().copied());
+            .map(Cursor::Lane)
+            .or_else(|| {
+                let groups = &self.payload.groups;
+                let index = groups
+                    .iter()
+                    .position(|group| Some(&group.key) == cursor_group.as_ref())?;
+                Some(Cursor::Group(index))
+            });
+        self.keep_cursor_visible();
         self.message = message_at.and_then(|at| {
             self.messages()
                 .into_iter()
@@ -1285,10 +1389,11 @@ impl App {
         if let Some(status) = &self.status {
             return status.clone();
         }
-        let Some(lane) = self.cursor_lane() else {
-            return "no lanes in the window".to_owned();
+        let summary = match self.cursor {
+            None => return "no lanes in the window".to_owned(),
+            Some(Cursor::Group(index)) => self.group_summary(index),
+            Some(Cursor::Lane(index)) => self.payload.lanes[index].metadata.summary(),
         };
-        let metadata = lane.metadata.summary();
         match self.selected_message() {
             Some(edge) => {
                 let (sender, receiver) = self.message_parties(edge);
@@ -1298,14 +1403,17 @@ impl App {
                     EdgeKind::Resume => " · resumed",
                 };
                 format!(
-                    "{metadata} · {} · {sender} → {receiver}{verb}: {}",
+                    "{summary} · {} · {sender} → {receiver}{verb}: {}",
                     super::clock::short_time(self.payload.timestamp(edge.at)),
                     first_line(&edge.snippet)
                 )
             }
             None => {
+                let Some(lane) = self.cursor_lane() else {
+                    return summary;
+                };
                 let messages = self.lane_messages().len();
-                let mut parts = vec![metadata];
+                let mut parts = vec![summary];
                 if let Some(host) = &lane.host {
                     parts.push(host.clone());
                 }
@@ -1320,6 +1428,22 @@ impl App {
                 parts.join(" · ")
             }
         }
+    }
+
+    fn group_summary(&self, group: usize) -> String {
+        let sessions = self
+            .rows()
+            .into_iter()
+            .find_map(|row| match row {
+                RowItem::Group { index, total } if index == group => Some(total),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let plural = if sessions == 1 { "" } else { "s" };
+        format!(
+            "{} · {sessions} session{plural}",
+            self.payload.groups[group].key
+        )
     }
 
     pub fn hint_line(&self) -> String {
@@ -1514,11 +1638,144 @@ mod tests {
             })
             .collect();
         assert_eq!(summary, vec![(true, 0), (false, 0), (true, 1), (false, 1)]);
-        assert_eq!(app.cursor, Some(0));
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
-        assert_eq!(app.cursor, Some(1));
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
-        assert_eq!(app.cursor, Some(0));
+        assert_eq!(app.cursor, Some(Cursor::Lane(0)));
+        for expected in [
+            Cursor::Group(1),
+            Cursor::Lane(1),
+            Cursor::Group(0),
+            Cursor::Lane(0),
+        ] {
+            app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+            assert_eq!(app.cursor, Some(expected));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Char('k')));
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+    }
+
+    /// One lane in each of `alpha`, `beta`, `gamma` and `delta`: lane and group indices agree.
+    fn four_groups() -> Payload {
+        let mut world = payload();
+        for key in ["gamma", "delta"] {
+            world.groups.push(Group {
+                key: key.into(),
+                cube: 0,
+            });
+            world.lanes.push(lane(key, key, 60.0, 500.0));
+        }
+        world
+    }
+
+    fn visible_groups(app: &App) -> Vec<&str> {
+        app.rows()
+            .into_iter()
+            .filter_map(|item| match item {
+                RowItem::Group { index, .. } => Some(app.payload.groups[index].key.as_str()),
+                RowItem::Lane(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jk_on_a_header_moves_the_whole_group() {
+        let mut app = app_with(four_groups());
+        assert_eq!(visible_groups(&app), ["alpha", "beta", "gamma", "delta"]);
+
+        app.cursor = Some(Cursor::Group(0));
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert!(!app.identity_dirty);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert!(app.identity_dirty);
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
+        assert_eq!(app.visible_lanes(), vec![1, 0, 2, 3]);
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+
+        app.cursor = Some(Cursor::Group(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "delta", "gamma"]);
+    }
+
+    #[test]
+    fn moving_a_group_keeps_the_place_of_groups_not_on_screen() {
+        let mut app = app_with(four_groups());
+        app.identity.order_of_groups = ["alpha", "absent", "beta", "gamma"]
+            .map(String::from)
+            .to_vec();
+        app.payload.lanes[1].live = false;
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(visible_groups(&app), ["alpha", "gamma", "delta"]);
+
+        app.cursor = Some(Cursor::Group(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(
+            app.identity.order_of_groups,
+            ["gamma", "alpha", "absent", "beta", "delta"]
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('J')));
+        assert_eq!(
+            app.identity.order_of_groups,
+            ["alpha", "gamma", "absent", "beta", "delta"]
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_a_selected_header() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(2));
+        let mut fresh = four_groups();
+        fresh.groups.swap(0, 2);
+        app.refresh(fresh, 700.0 * 60.0);
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+
+        let mut without_gamma = four_groups();
+        without_gamma.groups.remove(2);
+        without_gamma.lanes.remove(2);
+        app.refresh(without_gamma, 700.0 * 60.0);
+        assert_eq!(app.cursor, Some(Cursor::Lane(0)));
+    }
+
+    #[test]
+    fn lane_keys_do_nothing_on_a_header() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(1));
+        let before = app.identity.clone();
+        for key in "hlHLfapAmM".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.identity, before);
+        assert_eq!(app.goto, None);
+        assert!(!app.goto_peek);
+        assert_eq!(app.artifacts, None);
+        assert!(app.message_box.is_none());
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+        assert_eq!(app.status_line(), "beta · 1 session");
+    }
+
+    #[test]
+    fn a_search_from_a_header_lands_on_the_first_match() {
+        let mut app = app_with(four_groups());
+        app.cursor = Some(Cursor::Group(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert_eq!(app.cursor, Some(Cursor::Group(2)));
+        for character in "gamma".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.cursor, Some(Cursor::Lane(2)));
+    }
+
+    #[test]
+    fn a_loaded_order_starts_on_its_first_lane() {
+        let mut app = app_with(four_groups());
+        app.load_identity(IdentityStore {
+            order_of_groups: vec!["gamma".into()],
+            ..IdentityStore::default()
+        });
+        assert_eq!(visible_groups(&app), ["gamma", "alpha", "beta", "delta"]);
+        assert_eq!(app.cursor, Some(Cursor::Lane(2)));
     }
 
     #[test]
@@ -1608,7 +1865,7 @@ mod tests {
     #[test]
     fn enter_requests_a_jump_and_a_notice_lasts_one_key() {
         let mut app = app();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert!(app.goto_peek);
         assert_eq!(app.goto, None);
@@ -1625,13 +1882,13 @@ mod tests {
         assert_eq!(app.notice, None);
         assert_eq!(app.goto, None);
         assert!(!app.goto_peek);
-        assert!(app.status_line().contains("one"));
+        assert_eq!(app.status_line(), "beta · 1 session");
     }
 
     #[test]
     fn refresh_keeps_cursor_and_message() {
         let mut app = app();
-        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Tab));
         let selected_at = app.selected_message().unwrap().at;
         let mut next = payload();
@@ -1717,7 +1974,7 @@ mod tests {
         assert_eq!(app.visible_lanes(), vec![0, 1]);
         app.set_for_run("hide_ended", true.into());
         assert_eq!(app.visible_lanes(), vec![1]);
-        assert_eq!(app.cursor, Some(1));
+        assert_eq!(app.cursor, Some(Cursor::Lane(1)));
     }
 
     #[test]
@@ -1894,7 +2151,7 @@ mod tests {
         assert!(app.identity.is_collapsed("sid-one"));
 
         // `H`/`L` on `beta-worker` never unfolds `one`.
-        app.cursor = Some(4);
+        app.cursor = Some(Cursor::Lane(4));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert!(app.identity.is_collapsed("sid-one"));
@@ -1911,14 +2168,14 @@ mod tests {
         assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
 
         // `l` unfolds `one`, then `h` on `worker` folds `subworker`, and second `h` folds `one`.
-        app.cursor = Some(0);
+        app.cursor = Some(Cursor::Lane(0));
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
         assert_eq!(app.visible_lanes(), vec![0, 2, 3, 1, 4]);
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         assert_eq!(app.visible_lanes(), vec![0, 2, 1, 4]);
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
-        assert_eq!(app.cursor, Some(0));
+        assert_eq!(app.cursor, Some(Cursor::Lane(0)));
         assert_eq!(app.visible_lanes(), vec![0, 1, 4]);
     }
 
@@ -1949,7 +2206,7 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity.level_of("sid-third"), Some(3));
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         let third_level = app
             .rows()
@@ -1970,10 +2227,10 @@ mod tests {
             lane("lead-next", "alpha", 50.0, 500.0),
         ]);
         let mut app = app_with(sibling_world);
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(app.visible_lanes(), vec![0, 2, 4, 3, 5, 1]);
-        app.cursor = Some(0);
+        app.cursor = Some(Cursor::Lane(0));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         assert_eq!(app.visible_lanes(), vec![0, 3, 5, 1]);
     }
@@ -2008,7 +2265,7 @@ mod tests {
         let mut app = nested_app();
         app.identity.set_level("sid-helper", 2);
 
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(
             visible_levels(&app),
@@ -2035,7 +2292,7 @@ mod tests {
         );
         assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 2), (1, 1)]);
 
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(visible_levels(&app), vec![(0, 1), (2, 2), (3, 3), (1, 1)]);
     }
@@ -2043,7 +2300,7 @@ mod tests {
     #[test]
     fn level_change_carries_folded_sessions() {
         let mut app = nested_app();
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
@@ -2059,7 +2316,7 @@ mod tests {
     fn indent_past_the_depth_limit_of_a_nested_session_changes_nothing() {
         let mut app = nested_app();
         let before = app.identity.clone();
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity, before);
         assert!(!app.identity_dirty);
@@ -2081,7 +2338,7 @@ mod tests {
         let mut app = nested_app();
         app.payload.lanes[4].live = false;
         app.set_for_run("hide_ended", true.into());
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         app.set_for_run("hide_ended", false.into());
         assert_eq!(
@@ -2089,10 +2346,10 @@ mod tests {
             vec![(0, 1), (2, 1), (3, 1), (4, 2), (1, 1)]
         );
 
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         app.set_for_run("hide_ended", true.into());
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(
             app.notice.as_deref(),
@@ -2117,7 +2374,7 @@ mod tests {
         let start = vec![(0, 1), (3, 1), (4, 1), (5, 2), (1, 1)];
         assert_eq!(visible_levels(&app), start);
 
-        app.cursor = Some(4);
+        app.cursor = Some(Cursor::Lane(4));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert!(!app.identity_dirty);
         assert_eq!(app.status, None);
@@ -2130,6 +2387,33 @@ mod tests {
         );
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), start);
+    }
+
+    /// Two hidden ancestors put `kid` and `sibling` at level 3 in the unfiltered outline and at
+    /// level 1 on screen, so an indent to level 2 moves `kid` up there.
+    #[test]
+    fn level_change_never_captures_a_sibling_under_hidden_ancestors() {
+        let mut world = payload();
+        let mut boss = lane("boss", "alpha", 10.0, 20.0);
+        boss.live = false;
+        let mut middle = child_lane("middle", "alpha", "boss", 15.0);
+        middle.b = 20.0;
+        middle.live = false;
+        world.lanes.extend([
+            boss,
+            middle,
+            child_lane("kid", "alpha", "middle", 30.0),
+            child_lane("sibling", "alpha", "middle", 40.0),
+        ]);
+        let mut app = app_with(world);
+        assert_eq!(visible_levels(&app), vec![(0, 1), (4, 1), (5, 1), (1, 1)]);
+
+        app.cursor = Some(Cursor::Lane(4));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (5, 1), (4, 2), (1, 1)]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (5, 1), (4, 1), (1, 1)]);
+        assert_eq!(app.identity.level_of("sid-sibling"), None);
     }
 
     #[test]
@@ -2149,7 +2433,7 @@ mod tests {
                 .to_vec(),
         );
         app.set_for_run("hide_ended", true.into());
-        app.cursor = Some(2);
+        app.cursor = Some(Cursor::Lane(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         app.set_for_run("hide_ended", false.into());
         assert_eq!(
@@ -2169,12 +2453,12 @@ mod tests {
         let mut app = app_with(world);
 
         // Move `worker-b`(3, L2) down below `lead-two`(4, L1) so it reparents under `lead-two`.
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('J')));
         assert_eq!(app.visible_lanes(), vec![0, 2, 4, 3, 1]);
 
         // Folding `lead-two`(4) folds `worker-b`, and `K` moves the folded subtree above `[0, 2]`.
-        app.cursor = Some(4);
+        app.cursor = Some(Cursor::Lane(4));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         assert_eq!(app.visible_lanes(), vec![0, 2, 4, 1]);
         app.handle_key(KeyEvent::from(KeyCode::Char('K')));
@@ -2183,7 +2467,7 @@ mod tests {
         assert_eq!(app.visible_lanes(), vec![4, 3, 0, 2, 1]);
 
         // `K` on `worker-b` directly under top row `lead-two` is refused.
-        app.cursor = Some(3);
+        app.cursor = Some(Cursor::Lane(3));
         app.handle_key(KeyEvent::from(KeyCode::Char('K')));
         assert_eq!(app.visible_lanes(), vec![4, 3, 0, 2, 1]);
         assert!(app.notice.as_deref().unwrap().contains("press H"));

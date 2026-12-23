@@ -106,15 +106,9 @@ pub fn payload(core: &TxCore, builder: &mut Builder, days: f64, now: f64) -> io:
     }
     built.apply_live_remote_states(&cached, now);
     let saved_order = super::model::load_group_order(&core.config().plugin_data_dir(PLUGIN_ID));
-    if !saved_order.is_empty() {
-        let position = |key: &str| {
-            saved_order
-                .iter()
-                .position(|known| known == key)
-                .unwrap_or(saved_order.len())
-        };
-        built.groups.sort_by_key(|group| position(&group.key));
-    }
+    built
+        .groups
+        .sort_by_key(|group| super::model::saved_position(&saved_order, &group.key));
     let attached = Ui::from_core(core).attached_sessions();
     for lane in &mut built.lanes {
         let target = lane.target();
@@ -162,7 +156,10 @@ pub fn run(
     let now = tx_core::events::now();
     let first = days_for(days, initial_window(&saved, &run));
     let mut app = App::new(payload(core, &mut builder, first, now)?, now, saved, run);
-    app.identity = IdentityStore::load(&core.config().plugin_data_dir(PLUGIN_ID), focus_key);
+    app.load_identity(IdentityStore::load(
+        &core.config().plugin_data_dir(PLUGIN_ID),
+        focus_key,
+    ));
     app.messenger = Messenger::from_core(core);
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
@@ -653,7 +650,7 @@ pub fn snapshot_with_identity(
     rows: u16,
 ) -> String {
     let mut app = App::new(payload, now, saved, run);
-    app.identity = identity;
+    app.load_identity(identity);
     let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("test backend");
     terminal
         .draw(|frame| ui::render(&mut app, frame))

@@ -125,7 +125,8 @@ fn snapshot_after_keys_matches_main() {
     let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
     terminal.draw(|frame| ui::render(&mut app, frame)).unwrap();
     app.fit_initial();
-    for key in ['s', 'j', 'j'] {
+    // Group headers are stops too, so main's two steps down are four here.
+    for key in ['s', 'j', 'j', 'j', 'j'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
     }
     terminal.draw(|frame| ui::render(&mut app, frame)).unwrap();

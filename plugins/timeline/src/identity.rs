@@ -1,5 +1,5 @@
 //! Per-`focus_key` outline state: manual lane levels (`1` top, `2` nested, `3` deep), folded
-//! sessions, and per-group lane ordering.
+//! sessions, per-group lane ordering, and the order of the groups.
 //!
 //! Stored under `$TX_DATA_DIR/plugins/timeline/identity-<key>.json` (alongside `group-order.json`)
 //! so local and remote lanes behave identically with zero SSH writes and state survives restarts.
@@ -19,7 +19,8 @@ pub const MAX_LEVEL: u8 = 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Per-`focus_key` persistent store of manual lane levels, folded sessions, and per-group order.
+/// Per-`focus_key` persistent store of manual lane levels, folded sessions, per-group order and
+/// group order.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityStore {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -28,6 +29,9 @@ pub struct IdentityStore {
     pub collapsed: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_order: BTreeMap<String, Vec<String>>,
+    /// The groups themselves, top to bottom; one missing here comes last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_of_groups: Vec<String>,
 }
 
 pub fn store_path(data_dir: &Path, focus_key: Option<&str>) -> PathBuf {
@@ -112,6 +116,7 @@ mod tests {
         default_store.set_level("sid-b", 3);
         default_store.set_collapsed("sid-a", true);
         default_store.set_group_order("tx-ide", vec!["sid-b".into(), "sid-a".into()]);
+        default_store.order_of_groups = vec!["tx-ide".into(), "docs".into()];
         default_store.save(dir.path(), None).unwrap();
 
         let mut work_store = IdentityStore::default();
@@ -122,6 +127,7 @@ mod tests {
         assert_eq!(loaded_default.level_of("sid-a"), Some(1));
         assert_eq!(loaded_default.level_of("sid-b"), Some(3));
         assert!(loaded_default.is_collapsed("sid-a"));
+        assert_eq!(loaded_default.order_of_groups, ["tx-ide", "docs"]);
         assert_eq!(
             loaded_default.group_order("tx-ide"),
             Some(&["sid-b".to_owned(), "sid-a".to_owned()][..])
@@ -131,5 +137,6 @@ mod tests {
         assert_eq!(loaded_work.level_of("sid-a"), Some(2));
         assert_eq!(loaded_work.level_of("sid-b"), None);
         assert!(!loaded_work.is_collapsed("sid-a"));
+        assert!(loaded_work.order_of_groups.is_empty());
     }
 }

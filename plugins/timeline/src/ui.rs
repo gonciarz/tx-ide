@@ -16,7 +16,7 @@ use tx_client::theme::{Polarity, Role, Theme, active};
 use tx_core::host::user_config::GlyphTier;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{App, Geometry, LaneRow, RowItem};
+use super::app::{App, Cursor, Geometry, LaneRow, RowItem};
 use super::clock;
 use super::identity::{MAX_LEVEL, MIN_LEVEL};
 use super::turns::{ActivityKind, ActivitySpan};
@@ -657,6 +657,9 @@ fn draw_group_header(
         usize::from(app.geometry.lanes.width),
         style,
     );
+    if app.cursor == Some(Cursor::Group(index)) {
+        apply_selection_fill(app, buffer, y);
+    }
 }
 
 fn span_overlaps(span: &ActivitySpan, minute: f64, next: f64) -> bool {
@@ -684,7 +687,7 @@ fn draw_lane(
     let ascii = theme.glyph_tier == GlyphTier::Ascii;
     let lane = &app.payload.lanes[index];
     let canvas = app.geometry.canvas;
-    let selected = app.cursor == Some(index);
+    let selected = app.cursor == Some(Cursor::Lane(index));
     let live_active = lane.live
         && lane.state != "ended"
         && (lane.waiting || matches!(lane.state.as_str(), "working" | "waiting"));
@@ -1510,8 +1513,18 @@ mod tests {
         assert!(all_open.contains("●   canary"), "{all_open}");
         assert!(!all_open.contains("canary ▾"), "{all_open}");
 
+        // A selected header is filled across the row, like a selected lane.
+        let header_background = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            terminal.draw(|frame| render(app, frame)).unwrap();
+            let lanes = app.geometry.lanes;
+            terminal.backend().buffer()[(lanes.x + lanes.width - 1, lanes.y)].bg
+        };
+        let unselected = header_background(&mut app, &mut terminal);
+        app.cursor = Some(Cursor::Group(0));
+        assert_ne!(header_background(&mut app, &mut terminal), unselected);
+
         // `h` on `mid-worker` folds `deep-worker` (`▾` -> `▸ 1`).
-        app.cursor = Some(1);
+        app.cursor = Some(Cursor::Lane(1));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_mid = buffer_text(terminal.backend().buffer());
@@ -1521,7 +1534,7 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
 
         // `h` on `lead-session` folds ONLY TX-IDE; OPS stays open.
-        app.cursor = Some(0);
+        app.cursor = Some(Cursor::Lane(0));
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
         let folded_one = buffer_text(terminal.backend().buffer());

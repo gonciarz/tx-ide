@@ -310,6 +310,7 @@ fn update_materialises_resources() {
         "harness/roles/COMMON.md",
         "harness/agents/developer.md",
         "harness/agents/developer.d/dev.md",
+        "harness/agents/one-shot-developer.md",
         "harness/agents/layout-author.md",
         "harness/agents/tx-assistant.md",
         "harness/agents/tx-assistant.d/tune.md",

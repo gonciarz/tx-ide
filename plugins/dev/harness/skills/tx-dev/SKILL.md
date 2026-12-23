@@ -30,27 +30,31 @@ tx dev rm <name>                       # stop and delete all five XDG directorie
 ## Workflow
 
 1. Build only the crate(s) you changed (e.g. `cargo build -p tx-home` or `cargo build -p tx-core`).
-2. Create an isolated instance from inside your worktree:
+2. Create an isolated instance from inside your worktree, keeping `<name>` short (under ~20 chars
+   so the tmux socket path stays within macOS's 104-byte limit):
    ```bash
    tx dev create test-home --fake-engine   # or omit --fake-engine for real LLMs
    ```
    Rebuilding a plugin updates its symlink automatically; re-run `TX_APPNAME=test-home tx update`
-   if manifests, keys, or `tmux.conf` changed.
-3. Connect or drive the instance:
-   - **Operator in `tx-ide`:** `tx dev create <name>` starts the dev tmux server in the background
-     with its `home` view open (leaving focus alone), so press **`prefix+s`** and pick
-     `dev:<name>` (`home`) to switch into it without nesting tmux.
-   - **External terminal (outside tmux):** `tx dev ls` to list instances, then
-     `tx dev attach <name>` to enter one directly.
+   if manifests, harness files, keys, or `tmux.conf` changed.
+3. Populate and drive the instance:
    - **Agents / scripts:** drive it directly with `TX_APPNAME=<name>` — even from inside a live
      `tx-ide` agent (`tx` drops inherited live `TX_*` variables automatically whenever `TX_APPNAME`
-     changes):
+     changes) — and create every session, process, view, or artifact the feature needs for manual
+     testing:
      ```bash
      TX_APPNAME=test-home tx ls
      TX_APPNAME=test-home tx create worker --cwd ~/.local/share/test-home/repos/scratch --prompt "hi"
+     TX_APPNAME=test-home tx process open notes --kind shell --cwd ~/.local/share/test-home/repos/scratch -- sh
      ```
      If you edited `tx-core`, invoke `TX_APPNAME=test-home ./target/debug/tx ...` from outside the
      instance (sessions inside the instance already use the overlaid binary via `TX_BIN`).
+   - **Operator in `tx-ide`:** `tx dev create <name>` starts the dev tmux server in the background
+     with its `home` view open (leaving focus alone). Tell the operator `<name>` and what is
+     prepared inside it; they press **`prefix+s`** and pick `dev:<name>` (`home`) to switch into it
+     without nesting tmux.
+   - **External terminal (outside tmux):** `tx dev ls` to list instances, then
+     `tx dev attach <name>` to enter one directly.
 4. Stop (keeps logs/files) or remove (deletes all five XDG directories) when done:
    ```bash
    tx dev stop test-home

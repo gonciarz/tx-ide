@@ -214,14 +214,30 @@ pub fn validate_remote_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates an application name (`TX_APPNAME`), which becomes one component of every directory.
+pub fn validate_application_name(name: &str) -> Result<(), String> {
+    let valid = !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!("must match [A-Za-z0-9_.-]+, got {name:?}"))
+    }
+}
+
 /// One configured remote host (`remotes.<name>:` in `config.yaml`). Accepts either a bare SSH
-/// target string (`studio: studio.sokowirowka.dev`) or a mapping (`{ ssh, enabled, tx, tag }`).
+/// target string (`studio: studio.sokowirowka.dev`) or a mapping
+/// (`{ ssh, enabled, tx, tag, appname }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteHost {
     pub ssh: String,
     pub enabled: bool,
     pub tx: String,
     pub tag: Option<String>,
+    /// The tx instance on the host (its `TX_APPNAME`); `None`: the one a login there opens.
+    pub appname: Option<String>,
 }
 
 impl RemoteHost {
@@ -231,6 +247,7 @@ impl RemoteHost {
             enabled: true,
             tx: default_remote_tx(),
             tag: None,
+            appname: None,
         }
     }
 
@@ -260,6 +277,8 @@ struct RemoteHostTable {
     tx: String,
     #[serde(default)]
     tag: Option<String>,
+    #[serde(default)]
+    appname: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -281,6 +300,7 @@ impl<'de> Deserialize<'de> for RemoteHost {
                 enabled: table.enabled,
                 tx: table.tx,
                 tag: table.tag,
+                appname: table.appname,
             },
         };
         if host.ssh.trim().is_empty()
@@ -298,6 +318,11 @@ impl<'de> Deserialize<'de> for RemoteHost {
             return Err(serde::de::Error::custom(
                 "remotes: tx program must be non-empty",
             ));
+        }
+        if let Some(appname) = &host.appname {
+            validate_application_name(appname).map_err(|error| {
+                serde::de::Error::custom(format!("remotes: appname {error}"))
+            })?;
         }
         Ok(host)
     }
@@ -815,6 +840,30 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("opus"));
         assert_eq!(parsed.effort.as_deref(), Some("3"));
         assert_ne!(parsed, AgentDefaults::none());
+    }
+
+    #[test]
+    fn a_remote_host_names_its_instance_only_when_told() {
+        let named: RemoteHost =
+            serde_norway::from_str("{ ssh: studio.example, appname: os-285.b_1 }").unwrap();
+        assert_eq!(named.appname.as_deref(), Some("os-285.b_1"));
+        for plain in ["studio.example", "{ ssh: studio.example }"] {
+            let host: RemoteHost = serde_norway::from_str(plain).unwrap();
+            assert_eq!(host, RemoteHost::new("studio.example"));
+            assert_eq!(host.appname, None);
+        }
+    }
+
+    #[test]
+    fn a_remote_host_refuses_an_appname_that_is_no_application_name() {
+        for bad in ["", ".", "..", "a/b", "a b", "$(id)", "a'b", "ä"] {
+            let text = serde_json::json!({ "ssh": "studio.example", "appname": bad }).to_string();
+            let error = serde_norway::from_str::<RemoteHost>(&text).unwrap_err();
+            assert!(
+                error.to_string().contains("appname must match [A-Za-z0-9_.-]+"),
+                "{bad:?}: {error}"
+            );
+        }
     }
 
     /// Directories whose `run/tmux.sock` lands at exactly `len` bytes.

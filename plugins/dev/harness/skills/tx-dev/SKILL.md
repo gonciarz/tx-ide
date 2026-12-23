@@ -72,5 +72,19 @@ tx dev rm <name>                       # stop and delete all five XDG directorie
      tx dev rm test-feat
      ```
 
+## Test remote features
+
 Never add live production remotes (such as `vps-wiktor`) to a dev instance unless the operator
-explicitly asks.
+explicitly asks. When they do, or when the host is `localhost`, never point the entry at the host's
+everyday tx: create a separate instance there and name it in the entry.
+
+1. On the host: `tx dev create <name> --fake-engine`.
+2. In the local dev instance's `config.yaml`:
+   ```yaml
+   remotes:
+     <host>-test: { ssh: <ssh-target>, appname: <name> }
+   ```
+3. `TX_APPNAME=<local> tx remote ls` must show `appname=<name>` on that line before you go on.
+
+A dev instance has its own SSH connection to the host, so its `tx remote disconnect` and `disable`
+leave the everyday tx connected.

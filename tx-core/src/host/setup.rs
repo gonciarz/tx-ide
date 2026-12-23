@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::config::validate_application_name;
 use crate::plugin::external::PLUGIN_GIVEN_ENV;
 use crate::plugin::external::TRACE_HOOK;
 use crate::plugin::{Activation, Entry, ExecContext, Index, Launcher};
@@ -93,19 +94,10 @@ pub fn application_name(environment: &dyn Fn(&str) -> Option<OsString>) -> Resul
     let Some(name) = environment(APPNAME_ENV) else {
         return Ok(DEFAULT_APPNAME.to_owned());
     };
-    name.to_str()
-        .filter(|name| {
-            name.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
-                && *name != "."
-                && *name != ".."
-        })
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            Failure::Environment(format!(
-                "{APPNAME_ENV} must match [A-Za-z0-9_.-]+, got {name:?}"
-            ))
-        })
+    let name = name.to_string_lossy().into_owned();
+    validate_application_name(&name)
+        .map_err(|error| Failure::Environment(format!("{APPNAME_ENV} {error}")))?;
+    Ok(name)
 }
 
 /// Each directory: its flag, else what core exported into the session (`TX_*_DIR`), else the XDG

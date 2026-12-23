@@ -264,3 +264,34 @@ the version of tx changed, and safe to delete.
 
 **run** holds `tmux.sock`, tx's server. The directory is mode 0700, and the socket path must
 stay at or under 100 bytes, within the Unix socket path limit.
+
+## Remote hosts
+
+`remotes:` in `config.yaml` names the machines whose agents `tx remote` lists, opens and messages.
+Each runs its own tx; the entry's name is how you address it (`studio:worker`). An entry is an ssh
+target, or a mapping:
+
+```yaml
+remotes:
+  studio: studio.example
+  studio-test: { ssh: studio.example, appname: my-test }
+```
+
+| key | meaning | default |
+|---|---|---|
+| `ssh` | the ssh target | required |
+| `enabled` | whether tx connects to it (`tx remote enable`, `disable`) | `true` |
+| `tx` | the `tx` program on the host | `tx` |
+| `tag` | the tag that marks its agents here | `remote:<entry>` |
+| `appname` | the tx instance on the host: its `TX_APPNAME` | the everyday one |
+
+With `appname`, everything tx runs on the host for that entry uses that instance, whatever `TX_*`
+variables the login shell there exports. An instance the host does not have is refused, not
+created: make it there first, with `tx dev create my-test`. Two entries may name the same machine;
+what tx caches, watches and opens is kept per entry. Use a new entry name for another instance: a
+proxy or watcher that already runs keeps the `ssh` and `appname` it started with.
+
+The ssh connection is shared by everything one local instance does with an entry, over a socket in
+`/tmp/tx-<uid>/`: `ssh-<entry>.sock`, or `ssh-<TX_APPNAME>@<entry>.sock` for an instance other than
+`tx-ide`, so that no instance closes the connection of another. A name too long for a socket path
+is replaced by its hash: `ssh-<hash>.sock`, or `ssh-@<hash>.sock`.

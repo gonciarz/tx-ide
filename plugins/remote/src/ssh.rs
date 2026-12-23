@@ -16,6 +16,8 @@ use tx_client::remote::{
     MirroredArtifactManifestEntry, RemoteAgentArtifacts, is_safe_mirror_filename,
     is_valid_artifact_id, parse_artifact_summary,
 };
+use tx_core::config::SHIPPED_PLUGINS_DIR;
+use tx_core::host::setup::{APPNAME_ENV, DEFAULT_APPNAME, application_name, process_environment};
 use tx_core::{Agent, LlmEngineState, RemoteHost};
 
 /// macOS's `sun_path` holds 104 bytes including the NUL, and ssh first binds the ControlMaster
@@ -129,16 +131,31 @@ pub fn control_socket_directory() -> PathBuf {
     PathBuf::from(format!("/tmp/tx-{user_id}"))
 }
 
-/// Path of the SSH ControlMaster socket for `host_name`, always kept under
-/// [`MAX_SOCKET_PATH_BYTES`].
+/// Path of the SSH ControlMaster socket of this tx instance for `host_name`.
 pub fn control_socket_path(host_name: &str) -> PathBuf {
+    let application = application_name(&process_environment)
+        .expect("opening the core validated the application name");
+    instance_socket_path(&application, host_name)
+}
+
+/// The socket of the instance `application` for `host_name`: `ssh-<entry>.sock` for the everyday
+/// instance, `ssh-<application>@<entry>.sock` for another, with a hash for the name when the path
+/// would exceed [`MAX_SOCKET_PATH_BYTES`]. Instances never share one: closing a connection in a test
+/// instance must not cut the panes of the everyday one. No application or entry name can hold `@`,
+/// so a path that has it, hashed or not, is never the everyday instance's.
+fn instance_socket_path(application: &str, host_name: &str) -> PathBuf {
+    let (mark, label) = if application == DEFAULT_APPNAME {
+        ("", host_name.to_owned())
+    } else {
+        ("@", format!("{application}@{host_name}"))
+    };
     let directory = control_socket_directory();
-    let direct = directory.join(format!("ssh-{host_name}.sock"));
+    let direct = directory.join(format!("ssh-{label}.sock"));
     if direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return direct;
     }
-    let hash = fnv1a_64(host_name.as_bytes());
-    directory.join(format!("ssh-{hash:016x}.sock"))
+    let hash = fnv1a_64(label.as_bytes());
+    directory.join(format!("ssh-{mark}{hash:016x}.sock"))
 }
 
 /// Creates [`control_socket_directory`] with mode 0700, or verifies an existing one is a real
@@ -232,13 +249,42 @@ pub fn disconnect(host_name: &str, host: &RemoteHost) -> Result<bool, SshError> 
     Ok(output.status.success())
 }
 
+/// `command` as `host` runs it: in the instance its entry names, else unchanged. The instance is
+/// chosen inside the login shell, after the user's profile, and drops every `TX_*` variable the
+/// profile exports, so nothing there can lead back to the everyday instance. `tx` itself would
+/// quietly start an empty instance under an unknown name; this refuses instead, looking for the data
+/// directory where `tx_core::host::setup::directories` puts it.
+fn instance_command(host: &RemoteHost, command: &str) -> String {
+    let Some(appname) = &host.appname else {
+        return command.to_owned();
+    };
+    let script = format!(
+        r#"for variable in $(env | sed -n 's/^\(TX_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$variable"; done
+export {APPNAME_ENV}={appname}
+instance="${{XDG_DATA_HOME:-$HOME/.local/share}}/${APPNAME_ENV}"
+[ -d "$instance/{SHIPPED_PLUGINS_DIR}" ] || {{ echo "no tx instance '${APPNAME_ENV}' on this host (nothing installed in $instance)" >&2; exit 1; }}
+{command}"#,
+        appname = shell_quote(appname),
+    );
+    format!("exec sh -c {}", shell_quote(&script))
+}
+
+/// The one way to run anything on `host`: an ssh session over the shared ControlMaster connection
+/// that runs the shell text `command` in the remote user's login shell, in the entry's instance.
+fn remote_session(
+    host_name: &str,
+    host: &RemoteHost,
+    command: &str,
+) -> Result<Command, SshError> {
+    prepare_control_socket_directory()?;
+    let mut session = base_ssh_command(&control_socket_path(host_name), &host.ssh);
+    session.arg(login_shell_command(&instance_command(host, command)));
+    Ok(session)
+}
+
 /// Runs `<host.tx> <arguments...>` on `host` over the shared ControlMaster connection.
 pub fn run_tx(host_name: &str, host: &RemoteHost, arguments: &[&str]) -> Result<Output, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
-    let remote_command = login_shell_command(&remote_tx_command(host, arguments));
-    base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    remote_session(host_name, host, &remote_tx_command(host, arguments))?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)
@@ -327,14 +373,11 @@ pub fn list_agents(
 
 /// Lists full running [`Agent`] records on `host` in a single SSH round trip (`tx ls` + `tx show`).
 pub fn list_full_agents(host_name: &str, host: &RemoteHost) -> Result<Vec<Agent>, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let script = format!(
         "for id in $({tx_program} ls | cut -f1); do {tx_program} show \"$id\"; printf '\\n---TX-RECORD---\\n'; done"
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -408,8 +451,6 @@ pub fn list_agent_artifacts(
     host: &RemoteHost,
     agent: &str,
 ) -> Result<RemoteAgentArtifacts, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let agent_quoted = shell_quote(agent);
     let script = format!(
@@ -434,8 +475,7 @@ pub fn list_agent_artifacts(
            fi\n\
          done"
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -1062,12 +1102,8 @@ pub fn sync_artifacts(
     agent_filter: Option<&str>,
     manifest: &[MirroredArtifactManifestEntry],
 ) -> Result<Vec<ArtifactSyncEvent>, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let script = build_artifact_sync_script(host, agent_filter, false);
-    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
-    let mut child = base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    let mut child = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1108,12 +1144,8 @@ pub fn spawn_artifact_watcher(
     host: &RemoteHost,
     manifest: &[MirroredArtifactManifestEntry],
 ) -> Result<Child, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let script = build_artifact_sync_script(host, None, true);
-    let remote_command = login_shell_command(&format!("sh -c {}", shell_quote(&script)));
-    let mut child = base_ssh_command(&socket, &host.ssh)
-        .arg(remote_command)
+    let mut child = remote_session(host_name, host, &format!("sh -c {}", shell_quote(&script)))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1135,8 +1167,6 @@ pub fn fetch_artifact(
     artifact_id: &str,
     held_stamp: Option<&str>,
 ) -> Result<RemoteArtifactTransfer, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tx_program = shell_quote(&host.tx);
     let id_quoted = shell_quote(artifact_id);
     let held_quoted = shell_quote(held_stamp.unwrap_or(""));
@@ -1165,8 +1195,7 @@ pub fn fetch_artifact(
          cat \"$record\"\n\
          cat \"$current\""
     );
-    let output = base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&script))
+    let output = remote_session(host_name, host, &script)?
         .stdin(Stdio::null())
         .output()
         .map_err(SshError::Spawn)?;
@@ -1255,15 +1284,12 @@ pub fn spawn_tmux_control(
     host: &RemoteHost,
     location: &RemoteLocation,
 ) -> Result<Child, SshError> {
-    prepare_control_socket_directory()?;
-    let socket = control_socket_path(host_name);
     let tmux_command = format!(
         "exec tmux -S {} -C attach-session -f no-output -t {}",
         shell_quote(&location.socket),
         shell_quote(&location.session_target),
     );
-    base_ssh_command(&socket, &host.ssh)
-        .arg(login_shell_command(&tmux_command))
+    remote_session(host_name, host, &tmux_command)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1283,14 +1309,46 @@ mod tests {
 
     #[test]
     fn control_socket_stays_under_sun_path_limit() {
-        // SAFETY: `getuid` has no preconditions and cannot fail.
-    let user_id = unsafe { libc::getuid() };
         assert_eq!(
-            control_socket_path("studio"),
-            PathBuf::from(format!("/tmp/tx-{user_id}/ssh-studio.sock"))
+            instance_socket_path(DEFAULT_APPNAME, "studio"),
+            control_socket_directory().join("ssh-studio.sock")
         );
-        let path = control_socket_path(&"a".repeat(64));
-        assert!(path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
+        for application in [DEFAULT_APPNAME, "os-285", &"b".repeat(200)] {
+            let path = instance_socket_path(application, &"a".repeat(64));
+            assert!(path.as_os_str().len() <= MAX_SOCKET_PATH_BYTES, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn instances_never_share_a_control_socket() {
+        let (long, longer) = (&*"a".repeat(80), &*"a".repeat(81));
+        let hash = &*format!("{:016x}", fnv1a_64(format!("{long}@studio").as_bytes()));
+        let sockets = [
+            (DEFAULT_APPNAME, "studio"),
+            ("x", "studio"),
+            ("a.b", "c"),
+            ("a", "b-c"),
+            ("a-b", "c"),
+            ("ssh-studio.sock", "studio"),
+            (long, "studio"),
+            (long, "studio-test"),
+            (longer, "studio"),
+            // An everyday entry named like the hash of a long name.
+            (DEFAULT_APPNAME, hash),
+        ]
+        .map(|(application, host_name)| instance_socket_path(application, host_name));
+        let distinct: std::collections::BTreeSet<_> = sockets.iter().collect();
+        assert_eq!(distinct.len(), sockets.len(), "{sockets:?}");
+        assert_eq!(
+            sockets[1],
+            control_socket_directory().join("ssh-x@studio.sock")
+        );
+    }
+
+    #[test]
+    fn an_entry_without_an_appname_runs_its_command_unchanged() {
+        let host = RemoteHost::new("example.host");
+        assert_eq!(instance_command(&host, "'tx' 'ls'"), "'tx' 'ls'");
     }
 
     #[test]

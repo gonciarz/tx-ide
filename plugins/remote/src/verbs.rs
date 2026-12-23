@@ -530,9 +530,14 @@ fn list_hosts(core: &TxCore, io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
             "idle"
         };
         let tag = host.effective_tag(host_name);
+        let appname = host
+            .appname
+            .as_ref()
+            .map(|appname| format!("\tappname={appname}"))
+            .unwrap_or_default();
         let _ = writeln!(
             io.stdout,
-            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}",
+            "{host_name}\t{}\t{enabled}\t{connection}\t{tag}{appname}",
             host.ssh
         );
     }

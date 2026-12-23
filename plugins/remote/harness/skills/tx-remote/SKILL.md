@@ -13,7 +13,8 @@ separate `remote:<host>` tag).
 
 ## Host requirements: raise sshd `MaxSessions`
 
-All traffic to a host shares one SSH ControlMaster connection (socket under `/tmp/tx-<uid>/`). Each
+All traffic of one local tx instance to a host shares one SSH ControlMaster connection (socket
+under `/tmp/tx-<uid>/`). Each
 open remote pane holds one SSH session on it for as long as the pane stays open, and every
 `tx remote` RPC takes one more briefly. sshd allows only `MaxSessions` sessions per connection
 (default 10); past that, opening a pane fails with `channel N: open failed: administratively
@@ -33,6 +34,24 @@ tx remote agents <host> [--ended]   # running or ended agents on one host
 tx remote artifacts <host>:<agent>  # artifacts touched by a remote agent
 tx remote enable|disable|toggle <host>
 ```
+
+## Reach another tx instance on the host
+
+An entry talks to the host's everyday tx. With `appname` it talks to the instance of that name
+(its `TX_APPNAME`), and everything tx runs on the host for the entry stays in that instance:
+
+```yaml
+remotes:
+  studio: studio.example                                    # the everyday instance
+  studio-test: { ssh: studio.example, appname: my-test }    # a separate one, same machine
+```
+
+- The instance must exist on the host (`tx dev create my-test` there); otherwise every command
+  fails with `no tx instance 'my-test' on this host` and creates nothing.
+- `tx remote ls` ends the line of such an entry with `appname=<name>`: check it before you send,
+  stop or create anything.
+- Give a different instance a new entry name. Changing `appname` (or `ssh`) of an entry in use
+  leaves its open proxies and its watcher on the old instance.
 
 ## Spawn a remote agent and expose it locally
 

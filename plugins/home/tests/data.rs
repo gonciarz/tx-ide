@@ -3,9 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tx_client::remote::{CachedRemoteAgent, HostCache, cache_directory, write_host_cache};
 use tx_client::tmux::Ui;
 use tx_core::{
-    CoreConfig, Plugin, PluginConfig, PluginError, Registry, TxCore, Verb, VerbError, VerbIo,
+    Agent, CoreConfig, Plugin, PluginConfig, PluginError, Registry, RemoteHost, TxCore, Verb,
+    VerbError, VerbIo,
 };
 use tx_home::HomePlugin;
 use tx_home::data::{assistant_state, context};
@@ -163,5 +165,103 @@ fn the_layouts_are_listed_once_and_again_only_when_their_directory_changed() {
     assert_eq!(
         context(&core, &ui, &mut cache, None).unwrap().layouts,
         listing(3)
+    );
+}
+
+/// A stand-in for the `remote` plugin, without which no cached remote agent is shown.
+struct Remote;
+
+impl Verb for Remote {
+    fn name(&self) -> &'static str {
+        "remote"
+    }
+
+    fn usage(&self) -> &'static str {
+        "remote"
+    }
+
+    fn run(&self, _: &TxCore, _: &mut VerbIo<'_>, _: &[String]) -> Result<i32, VerbError> {
+        Ok(0)
+    }
+}
+
+impl Plugin for Remote {
+    fn id(&self) -> &'static str {
+        "remote"
+    }
+
+    fn register(&self, registry: &mut Registry) -> Result<(), PluginError> {
+        registry.verb(Arc::new(Remote));
+        Ok(())
+    }
+}
+
+/// Two entries may reach two tx instances on one machine: their agents must not look like one
+/// instance's.
+#[test]
+fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
+    let dir = tempfile::Builder::new()
+        .prefix("tx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut config = CoreConfig::new(tx_core::Directories::under(dir.path().join("state")));
+    let everyday = RemoteHost::new("studio.example");
+    let mut test = everyday.clone();
+    test.appname = Some("my-test".to_owned());
+    config.remotes.insert("studio".to_owned(), everyday);
+    config.remotes.insert("studio-test".to_owned(), test);
+    let mut core = TxCore::open(config).unwrap();
+    core.plug(
+        vec![Box::new(HomePlugin), Box::new(Remote)],
+        &PluginConfig::default(),
+    )
+    .unwrap();
+    for entry in ["studio", "studio-test"] {
+        let agent = Agent::from_json(
+            &serde_json::json!({
+                "version": 2, "id": format!("id-{entry}"), "name": "worker", "engine": "claude",
+                "working_directory": "/remote/repo", "roles": [], "state": "idle",
+                "created_at": 100.0, "last_modified_at": 100.0, "tags": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cache = HostCache {
+            host: entry.to_owned(),
+            ssh: "studio.example".to_owned(),
+            fetched_at: 100.0,
+            agents: vec![CachedRemoteAgent {
+                host: entry.to_owned(),
+                target: format!("{entry}:worker"),
+                remote_tag: format!("remote:{entry}"),
+                agent,
+            }],
+        };
+        write_host_cache(&cache_directory(&core), &cache).unwrap();
+    }
+
+    let gathered = context(&core, &Ui::from_core(&core), &mut ProjectCache::new(), None).unwrap();
+    let groups: Vec<(&str, &str, &str)> = gathered
+        .agents
+        .iter()
+        .map(|agent| {
+            let group = &gathered.projects[agent.project];
+            (
+                group.name.as_str(),
+                group.path.to_str().unwrap(),
+                agent.name.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            ("studio", "remote://studio.example", "studio:worker"),
+            (
+                "studio-test",
+                "remote://studio.example · my-test",
+                "studio-test:worker"
+            ),
+        ]
     );
 }

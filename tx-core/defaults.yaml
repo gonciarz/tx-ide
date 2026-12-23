@@ -23,7 +23,9 @@ harnesses: []
 # Project directories whose <repo>/.harness/mcp.json may declare stdio MCP servers.
 trusted_projects: []
 
-# Remote hosts carrying their own tx (`<name>: <ssh-target>` or `{ ssh, enabled, tx, tag }`).
+# Remote hosts carrying their own tx (`<name>: <ssh-target>` or
+# `{ ssh, enabled, tx, tag, appname }`). `appname` names a tx instance on the host other than its
+# everyday one (that instance's TX_APPNAME).
 # Each open remote pane is one session on a shared SSH connection: raise the host's sshd
 # `MaxSessions` (default 10) above the number of panes you keep open.
 remotes: {}

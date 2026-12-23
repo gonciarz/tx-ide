@@ -186,4 +186,21 @@ mod tests {
         let parsed = tx_core::host::user_config::parse(&flow_off, Path::new("c.yaml")).unwrap();
         assert!(!parsed.remotes["studio"].enabled);
     }
+
+    #[test]
+    fn toggling_keeps_the_appname() {
+        for text in [
+            "remotes:\n  studio: { ssh: studio.example, appname: os-285 }\n",
+            "remotes:\n  studio:\n    ssh: studio.example\n    appname: os-285\n",
+        ] {
+            let disabled = set_remote_enabled(text, "studio", false).unwrap();
+            let enabled = set_remote_enabled(&disabled, "studio", true).unwrap();
+            for (toggled, expected) in [(disabled, false), (enabled, true)] {
+                let parsed =
+                    tx_core::host::user_config::parse(&toggled, Path::new("c.yaml")).unwrap();
+                assert_eq!(parsed.remotes["studio"].enabled, expected);
+                assert_eq!(parsed.remotes["studio"].appname.as_deref(), Some("os-285"));
+            }
+        }
+    }
 }

@@ -127,15 +127,17 @@ pub fn context(
             continue;
         }
         let display = entry.to_display_agent();
-        let remote_ssh = core
-            .config()
-            .remotes
-            .get(&entry.host)
-            .map_or(entry.host.as_str(), |host| host.ssh.as_str());
-        let remote_project_path = PathBuf::from(format!("remote://{remote_ssh}"));
+        let address = core.config().remotes.get(&entry.host).map_or_else(
+            || entry.host.clone(),
+            |host| match &host.appname {
+                Some(appname) => format!("{} · {appname}", host.ssh),
+                None => host.ssh.clone(),
+            },
+        );
+        let remote_project_path = PathBuf::from(format!("remote://{address}"));
         let project = match projects
             .iter()
-            .position(|project| project.path == remote_project_path)
+            .position(|project| project.name == entry.host && project.path == remote_project_path)
         {
             Some(index) => index,
             None => {

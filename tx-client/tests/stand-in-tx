@@ -1,0 +1,23 @@
+#!/bin/sh
+# Stands in for `tx` in background_refresh.rs.
+#
+# Writes its arguments, without the ten that name the directories, to `<cache>/calls`. Then, for
+# the host `watched`, a sync starts the watcher with the client's own code, and ends. A watcher
+# of that host, and every program for the host `hanging`, runs until `<cache>/release` exists,
+# for 20 s at most.
+cache=$8
+shift 10
+echo "$*" >> "$cache/calls"
+case "$*" in
+_remote-sync*watched*)
+    WATCHED_DIRECTORY=$(dirname "$cache") "$cache/test-program" --ignored --exact start_the_watcher
+    ;;
+*hanging* | *watched*)
+    tries=0
+    while [ ! -e "$cache/release" ] && [ $tries -lt 400 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    echo "ended $*" >> "$cache/calls"
+    ;;
+esac

@@ -4,6 +4,7 @@
 //! registers no plugin: the `ui` plugin, which composes the server's config and owns
 //! `ui attach` and `ui view`, is the package `tx-ui` (`plugins/ui`).
 
+mod background;
 pub mod browser;
 pub mod editor;
 pub mod message;

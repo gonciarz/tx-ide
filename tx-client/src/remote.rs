@@ -11,14 +11,14 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tx_core::{Agent, AgentId, TxCore, validate_remote_name};
 
+use crate::background;
 use crate::tmux::Ui;
 use crate::views::{self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION};
 
@@ -40,11 +40,6 @@ const ARTIFACTS_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(2);
 const ARTIFACTS_MENU_CACHE_TTL: Duration = Duration::from_secs(10);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Tracks the last background `tx _remote-sync` child spawned by this process so long-lived
-/// resident views (`tx-home`, `tx-graph`, `tx-timeline`) always reap finished children instead of
-/// accumulating zombies across refresh ticks.
-static ACTIVE_REFRESH: Mutex<Option<Child>> = Mutex::new(None);
 
 /// One cached remote agent mirrored from a remote host's `tx` store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1026,49 +1021,78 @@ pub fn cache_fingerprint(core: &TxCore) -> u64 {
 }
 
 /// Triggers an asynchronous background refresh (`tx _remote-sync`) at most once every
-/// [`REFRESH_MIN_INTERVAL`]. Never blocks the caller, reaps any previously finished refresh child,
-/// skips spawning while a prior refresh is still running, and is a no-op when `remote` is disabled
-/// or no hosts are enabled.
+/// [`REFRESH_MIN_INTERVAL`], and never while the last one runs. Never blocks the caller, and is a
+/// no-op when `remote` is disabled or no hosts are enabled. The sync starts the artifact watchers
+/// that are missing, so a host that can't be reached gets a new one once per sync at most.
 pub fn trigger_refresh(core: &TxCore) {
-    let mut active_refresh = ACTIVE_REFRESH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(child) = active_refresh.as_mut() {
-        match child.try_wait() {
-            Ok(None) => return,
-            Ok(Some(_)) | Err(_) => *active_refresh = None,
-        }
-    }
     if !available(core) || core.verb(REMOTE_SYNC_VERB).is_none() {
         return;
     }
-    for (host_name, host) in &core.config().remotes {
-        if host.enabled {
-            ensure_artifact_watcher(core, host_name);
-        }
-    }
-    let directory = cache_directory(core);
-    let stamp = directory.join(REFRESH_STAMP_FILE);
-    if let Ok(metadata) = std::fs::metadata(&stamp)
-        && let Ok(modified) = metadata.modified()
-        && SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|elapsed| elapsed < REFRESH_MIN_INTERVAL)
-    {
+    start_refresh(
+        core,
+        &cache_directory(core).join(REFRESH_STAMP_FILE),
+        REFRESH_MIN_INTERVAL,
+        &[REMOTE_SYNC_VERB],
+    );
+}
+
+/// Starts `tx <arguments>` unless the last refresh with this `stamp` began less than
+/// `minimum_interval` ago or still runs, in this process or another.
+///
+/// The refresh holds a lock on the stamp for as long as it lives, because the locked file is its
+/// standard input. Nothing it leaves running may inherit that input, such as a watcher or an ssh
+/// `ControlPersist` master: the lock would stay with it and silently hold back later refreshes.
+fn start_refresh(core: &TxCore, stamp: &Path, minimum_interval: Duration, arguments: &[&str]) {
+    let began_recently = std::fs::metadata(stamp)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|began| {
+            SystemTime::now()
+                .duration_since(began)
+                .is_ok_and(|elapsed| elapsed < minimum_interval)
+        });
+    if began_recently {
         return;
     }
-    let _ = std::fs::create_dir_all(&directory);
-    let _ = std::fs::write(&stamp, b"");
-    if let Ok(child) = Command::new(tx_core::sdk::tx_bin())
-        .args(core.config().cli_arguments())
-        .arg(REMOTE_SYNC_VERB)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        *active_refresh = Some(child);
+    if let Ok(locked) = lock_stamp(stamp) {
+        start_detached(core, arguments, Stdio::from(locked));
     }
+}
+
+/// Dates `stamp` now and locks it; an error, without waiting, while another process has the lock.
+fn lock_stamp(stamp: &Path) -> io::Result<File> {
+    if let Some(parent) = stamp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(stamp)?;
+    file.try_lock()?;
+    file.set_modified(SystemTime::now())?;
+    Ok(file)
+}
+
+/// Starts `tx <arguments>` in a session of its own, so that it survives the popup it was started
+/// from. A failed start is not reported: the next refresh tries again.
+fn start_detached(core: &TxCore, arguments: &[&str], stdin: Stdio) {
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args(arguments)
+        .env_remove("TX_SESSION_ID")
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let _ = background::start(&mut command);
 }
 
 /// Resolves either `<host>:<agent>` or a host-scoped cached remote [`AgentId`] (such as
@@ -1133,23 +1157,7 @@ pub fn ensure_artifact_watcher(core: &TxCore, host: &str) {
     if !remote_host.enabled || is_artifact_watcher_running(core, host) {
         return;
     }
-    let mut command = Command::new(tx_core::sdk::tx_bin());
-    command
-        .args(core.config().cli_arguments())
-        .arg(REMOTE_ARTIFACT_WATCH_VERB)
-        .arg(host)
-        .env_remove("TX_SESSION_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: `setsid` is async-signal-safe and detaches the watcher from any tmux popup session.
-    unsafe {
-        command.pre_exec(|| {
-            let _ = libc::setsid();
-            Ok(())
-        });
-    }
-    let _ = command.spawn();
+    start_detached(core, &[REMOTE_ARTIFACT_WATCH_VERB, host], Stdio::null());
 }
 
 /// Stops the per-host artifact watcher if it is currently running.
@@ -1173,7 +1181,8 @@ pub fn stop_artifact_watcher(core: &TxCore, host: &str) {
 
 /// Ensures the real-time watcher is running and triggers a throttled non-blocking background
 /// incremental artifact sync (`tx _remote-sync --host <host> [--agent <agent>] --artifacts-only`)
-/// to catch up any un-snapshotted edits or cold state without blocking the caller.
+/// to catch up any un-snapshotted edits or cold state without blocking the caller. One runs per
+/// host at a time, so refreshes don't pile up behind a host that hangs.
 pub fn trigger_artifacts_refresh(core: &TxCore, host: &str, agent: Option<&str>) {
     if !available(core) {
         return;
@@ -1188,38 +1197,16 @@ pub fn trigger_artifacts_refresh(core: &TxCore, host: &str, agent: Option<&str>)
     if core.verb(REMOTE_SYNC_VERB).is_none() {
         return;
     }
-    let directory = host_directory(core, host);
-    let stamp = directory.join(ARTIFACTS_REFRESH_STAMP_FILE);
-    if let Ok(metadata) = std::fs::metadata(&stamp)
-        && let Ok(modified) = metadata.modified()
-        && SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|elapsed| elapsed < ARTIFACTS_REFRESH_MIN_INTERVAL)
-    {
-        return;
-    }
-    let _ = std::fs::create_dir_all(&directory);
-    let _ = std::fs::write(&stamp, b"");
-    let mut command = Command::new(tx_core::sdk::tx_bin());
-    command
-        .args(core.config().cli_arguments())
-        .args([REMOTE_SYNC_VERB, "--host", host, "--artifacts-only"]);
+    let mut arguments = vec![REMOTE_SYNC_VERB, "--host", host, "--artifacts-only"];
     if let Some(agent) = agent {
-        command.args(["--agent", agent]);
+        arguments.extend(["--agent", agent]);
     }
-    command
-        .env_remove("TX_SESSION_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: `setsid` is async-signal-safe and detaches the background sync from popup SIGHUP.
-    unsafe {
-        command.pre_exec(|| {
-            let _ = libc::setsid();
-            Ok(())
-        });
-    }
-    let _ = command.spawn();
+    start_refresh(
+        core,
+        &host_directory(core, host).join(ARTIFACTS_REFRESH_STAMP_FILE),
+        ARTIFACTS_REFRESH_MIN_INTERVAL,
+        &arguments,
+    );
 }
 
 /// Synchronously warms the mirror for `<host>:<agent>` via `tx _remote-sync --artifacts-only`

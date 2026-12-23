@@ -16,6 +16,8 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 use tx_core::TxCore;
 
+use crate::background;
+
 const UI_PLUGIN_ID: &str = "ui";
 const VOICE_SETTING_KEY: &str = "voice";
 const HANDY_BINARY: &str = "handy";
@@ -181,17 +183,13 @@ fn cancel_with(config: &VoiceConfig, path_variable: Option<&OsStr>, handy_app_pa
             candidate
         }
     };
-    if let Ok(mut child) = Command::new(&program)
-        .arg(HANDY_CANCEL_FLAG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    let _ = background::start(
+        Command::new(&program)
+            .arg(HANDY_CANCEL_FLAG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
 }
 
 fn trigger_with(
@@ -220,17 +218,14 @@ fn trigger_with(
             (program, words[1..].to_vec(), label)
         }
     };
-    let mut child = Command::new(&program)
-        .args(&arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("voice command \"{label}\": {error}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    background::start(
+        Command::new(&program)
+            .args(&arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .map_err(|error| format!("voice command \"{label}\": {error}"))
 }
 
 fn resolve_executable(

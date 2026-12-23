@@ -6,8 +6,11 @@ skills: [tx-dev]
 
 Never test `tx-ide` changes against the live `tx-ide` server or live remote hosts. Before handing
 off any `tx-ide` change for review, follow the `tx-dev` skill (shipped at
-`$TX_DATA_DIR/harness/skills/tx-dev/SKILL.md`) to prepare an isolated `tx dev` instance populated
-with every session the feature needs for manual testing, and leave it running until the PR merges.
+`$TX_DATA_DIR/harness/skills/tx-dev/SKILL.md`) to prepare an isolated `tx dev` instance with
+persistent fake-engine sessions (unless real LLM calls are required) and a feature-specific testing
+layout/view (not bare `home`) showing explicit numbered manual test cases (steps, keys/commands,
+expected outcomes) in a dedicated pane alongside the feature panes, mirror those test cases in your
+overview artifact, and leave the instance running until the PR merges.
 
 ## Tests and merging PRs in `tx-ide`
 

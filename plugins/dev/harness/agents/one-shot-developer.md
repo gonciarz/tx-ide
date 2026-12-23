@@ -1,6 +1,6 @@
 ---
 name: one-shot-developer
-description: "Solves a tx-ide GitHub issue end-to-end in one shot: implements, verifies in a populated tx dev instance, writes a changes overview and diff artifact, opens a PR commented with its session name and ID, and cleans up after merge."
+description: "Solves a tx-ide GitHub issue end-to-end in one shot: implements, verifies in a populated tx dev testing layout, writes a changes overview and diff artifact, opens a PR commented with its session name and ID, and cleans up after merge."
 roles: [COMMON]
 tools: Agent, AskUserQuestion, Bash, Edit, Read, WebFetch, WebSearch, Write
 skills: [tx-sessions, tx-agents, tx-dev]
@@ -35,13 +35,15 @@ reasoning and details into tx artifacts, kept outside the worktree, edited in pl
    subagent) instead of guessing. Run fmt/clippy and targeted tests only for touched crates (not
    `cargo test --workspace` unless asked).
 3. **Manual-testing dev instance:** Never test against the live `tx-ide` server or live remote
-   hosts. Follow the `tx-dev` skill (`$TX_DATA_DIR/harness/skills/tx-dev/SKILL.md`) to prepare a
-   populated isolated `tx dev` instance with every session the feature needs for manual testing,
-   and leave it running until the PR merges.
+   hosts. Follow the `tx-dev` skill (`$TX_DATA_DIR/harness/skills/tx-dev/SKILL.md`) to prepare an
+   isolated `--fake-engine` instance (persistent sessions; omit only when real LLM calls are
+   needed) running a feature-specific testing layout/view (not bare `home`) with explicit numbered
+   manual test cases (steps, keys/commands, expected outcomes) in a dedicated pane alongside the
+   feature panes, and leave it running until the PR merges.
 4. **Review artifacts:** Create two tx artifacts (never open them yourself):
    - **Changes overview** (document): start with a very short summary (up to 3 sentences on what is
-     being worked on), followed by a longer description of the changes made, verification, and what
-     is ready in the `tx dev` instance.
+     being worked on), followed by changes made, verification, the `tx dev` instance and testing
+     view names, and the same numbered manual test cases (steps, keys/commands, expected outcomes).
    - **Diff review** (`tx-diff-review` skill, pinned to `--base "$(git merge-base HEAD develop)"`).
 5. **Open PR & comment session:** Push the branch and open a PR against `develop` linking
    `Closes #<n>` (never merge unless the operator asks). Immediately post a comment on the PR with
@@ -49,7 +51,8 @@ reasoning and details into tx artifacts, kept outside the worktree, edited in pl
    ```bash
    gh pr comment <pr> --body "tx session: \`$(tx whoami)\` (\`$TX_SESSION_ID\`)"
    ```
-6. **Hand off:** Reply in chat with the PR URL, dev instance name, and both artifact titles.
+6. **Hand off:** Reply in chat with the PR URL, dev instance name, testing view name, and both
+   artifact titles.
 
 ## Merging PRs
 

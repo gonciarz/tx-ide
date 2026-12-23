@@ -99,10 +99,74 @@ fn run_as_appname(cli: &Cli, name: &str, args: &[&str], extra_env: &[(&str, &str
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
+/// Runs plain `TX_APPNAME=<name> txi <args...>` directly from an environment that still carries
+/// inherited live `tx-ide` variables.
+fn run_txi_as_appname(cli: &Cli, name: &str, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+    let xdg = xdg_env(cli);
+    let mut command = Command::new(tx_tests::txi_bin());
+    command
+        .args(args)
+        .env("TX_ORIGIN_APPNAME", "tx-ide")
+        .env("TX_APPNAME", name)
+        .env("TX_CONFIG_DIR", cli.state())
+        .env("TX_DATA_DIR", cli.state())
+        .env("TX_STATE_DIR", cli.state())
+        .env("TX_CACHE_DIR", cli.state())
+        .env("TX_RUN_DIR", cli.state())
+        .env("TX_TMUX_SOCKET", cli.sock())
+        .env("TX_SESSION_ID", "00000000-0000-4000-8000-000000000099")
+        .env("TMUX", "/tmp/fake-live.sock,123,0")
+        .env_remove("TX_PLUGIN_PATH")
+        .env_remove("TX_PROFILE_PATH")
+        .env_remove("TX_SKILL_PATH")
+        .env_remove("TX_CONFIG_FILE")
+        .env_remove("TX_SESSION_ENV");
+    for (key, value) in &xdg {
+        command.env(key, value);
+    }
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "TX_APPNAME={name} txi {args:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn wait_for_pane_text(socket: &Path, target: &str, expected: &str) -> String {
+    let mut last = String::new();
+    for _ in 0..50 {
+        let output = Command::new("tmux")
+            .env_remove("TMUX")
+            .args(["-N", "-S"])
+            .arg(socket)
+            .args(["capture-pane", "-p", "-J", "-t", target])
+            .output()
+            .unwrap();
+        if output.status.success() {
+            last = String::from_utf8_lossy(&output.stdout).into_owned();
+            if last.contains(expected) {
+                return last;
+            }
+        } else {
+            last = format!(
+                "capture-pane failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("pane {target} never contained {expected:?}:\n{last}");
+}
+
 #[test]
 fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
     tx_tests::require_tmux!();
-    tx_tests::require_python3!();
     let cli = Cli::with_plugins(&["dev"]);
 
     let live_env = [
@@ -185,7 +249,6 @@ fn plain_tx_appname_works_directly_from_live_agent_env_with_full_isolation() {
 #[test]
 fn two_dev_instances_do_not_pollute_each_other() {
     tx_tests::require_tmux!();
-    tx_tests::require_python3!();
     let cli = Cli::with_plugins(&["dev"]);
 
     let one_data = PathBuf::from(
@@ -267,7 +330,6 @@ fn remotes_are_never_copied_and_assistant_is_disabled_by_default() {
 #[test]
 fn engine_homes_are_isolated_via_config_yaml_under_plain_tx_appname() {
     tx_tests::require_tmux!();
-    tx_tests::require_python3!();
     let cli = Cli::with_plugins(&["dev"]);
 
     tx_tests::write_plugin(
@@ -491,4 +553,225 @@ fn dev_attach_rejects_missing_or_unknown_instance() {
         "{}",
         String::from_utf8_lossy(&unknown.stderr)
     );
+}
+
+#[test]
+fn fake_engine_sessions_are_persistent_and_support_hook_states() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["dev"]);
+
+    let data_dir = PathBuf::from(
+        run_dev(&cli, &["create", "persist", "--fake-engine"], &[])
+            .trim()
+            .to_owned(),
+    );
+    let scratch = data_dir.join("repos/scratch");
+    let agent_id = run_as_appname(
+        &cli,
+        "persist",
+        &[
+            "create",
+            "worker",
+            "--cwd",
+            scratch.to_str().unwrap(),
+            "--prompt",
+            "stay alive for review",
+        ],
+        &[],
+    )
+    .trim()
+    .to_owned();
+
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &[])).unwrap();
+    let socket = PathBuf::from(listed[0]["socket"].as_str().unwrap());
+
+    let captured = wait_for_pane_text(&socket, "=worker:", "persistent fake-engine session");
+    assert!(captured.contains("tx dev fake agent: worker"), "{captured}");
+    assert!(
+        captured.contains("prompt: stay alive for review"),
+        "{captured}"
+    );
+
+    let start_command = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["-N", "-S"])
+        .arg(&socket)
+        .args(["list-panes", "-t", "=worker:", "-F", "#{pane_start_command}"])
+        .output()
+        .unwrap();
+    assert!(start_command.status.success(), "{start_command:?}");
+    let command_text = String::from_utf8_lossy(&start_command.stdout);
+    assert!(
+        !command_text.contains("sleep 600"),
+        "dev fake engine must not expire after sleep 600:\n{command_text}"
+    );
+    assert!(
+        command_text.contains("--fake-engine-session"),
+        "expected persistent Rust fake-engine session:\n{command_text}"
+    );
+
+    for (hook, expected_state) in [
+        ("Stop", "idle"),
+        ("PermissionRequest", "waiting"),
+        ("UserPromptSubmit", "working"),
+    ] {
+        run_txi_as_appname(
+            &cli,
+            "persist",
+            &["hook", hook],
+            &[("TX_SESSION_ID", &agent_id)],
+        );
+        let shown: serde_json::Value =
+            serde_json::from_str(&run_as_appname(&cli, "persist", &["show", "worker"], &[]))
+                .unwrap();
+        assert_eq!(shown["state"], expected_state, "after {hook}: {shown}");
+    }
+
+    run_as_appname(&cli, "persist", &["stop", "worker"], &[]);
+    let after_stop: serde_json::Value =
+        serde_json::from_str(&run_as_appname(&cli, "persist", &["ls", "--json"], &[])).unwrap();
+    assert!(after_stop.as_array().unwrap().is_empty(), "{after_stop}");
+
+    run_dev(&cli, &["rm", "persist"], &[]);
+}
+
+#[test]
+fn feature_testing_layout_view_replaces_bare_home_and_is_discoverable() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins(&["dev", "ui", "layouts"]);
+
+    let data_dir = PathBuf::from(
+        run_dev(&cli, &["create", "layouttest", "--fake-engine"], &[])
+            .trim()
+            .to_owned(),
+    );
+    let scratch = data_dir.join("repos/scratch");
+    run_as_appname(
+        &cli,
+        "layouttest",
+        &[
+            "create",
+            "worker",
+            "--cwd",
+            scratch.to_str().unwrap(),
+            "--prompt",
+            "feature pane agent",
+        ],
+        &[],
+    );
+
+    let checklist_path = data_dir.join("manual-tests.md");
+    std::fs::write(
+        &checklist_path,
+        "# Manual Test Cases\n\n\
+         1. Inspect feature pane\n\
+            - Steps: Focus the left pane and inspect output.\n\
+            - Keys: prefix+o\n\
+            - Expected: Persistent fake agent banner is visible.\n",
+    )
+    .unwrap();
+
+    let layout_path = PathBuf::from(
+        run_as_appname(&cli, "layouttest", &["layout", "path", "feature-test"], &[])
+            .trim()
+            .to_owned(),
+    );
+    std::fs::create_dir_all(layout_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &layout_path,
+        format!(
+            "panes:\n  - attach: worker\n  - command: tail -n +1 -f {}\n    split: right\n    of: 0\n    size: 45%\n",
+            checklist_path.display()
+        ),
+    )
+    .unwrap();
+
+    let checked = run_as_appname(
+        &cli,
+        "layouttest",
+        &["layout", "check", "feature-test"],
+        &[],
+    );
+    assert_eq!(checked.trim(), "feature-test ok: 2 panes");
+
+    run_as_appname(
+        &cli,
+        "layouttest",
+        &[
+            "layout",
+            "open",
+            "feature-test",
+            "--cwd",
+            scratch.to_str().unwrap(),
+            "--tag",
+            "feature-test",
+            "--detach",
+        ],
+        &[],
+    );
+    run_as_appname(&cli, "layouttest", &["ui", "view", "close", "home"], &[]);
+
+    let views = run_as_appname(&cli, "layouttest", &["ui", "view", "ls"], &[]);
+    assert_eq!(views.trim(), "feature-test-scratch");
+
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_dev(&cli, &["ls", "--json"], &[])).unwrap();
+    let socket = PathBuf::from(listed[0]["socket"].as_str().unwrap());
+
+    let sessions_output = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["-N", "-S"])
+        .arg(&socket)
+        .args([
+            "list-sessions",
+            "-F",
+            "#{@tx-mark}\t#{@tx-view}\t#{@tx-view-kind}\t#{session_name}",
+        ])
+        .output()
+        .unwrap();
+    assert!(sessions_output.status.success(), "{sessions_output:?}");
+    let sessions = String::from_utf8_lossy(&sessions_output.stdout);
+    assert!(
+        sessions
+            .lines()
+            .any(|line| line == "dev:layouttest\t1\tlayout\tfeature-test-scratch"),
+        "expected discoverable feature layout view:\n{sessions}"
+    );
+    assert!(
+        !sessions.lines().any(|line| line.ends_with("\thome\thome")),
+        "bare home should be closed once testing layout is open:\n{sessions}"
+    );
+
+    let panes_output = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["-N", "-S"])
+        .arg(&socket)
+        .args([
+            "list-panes",
+            "-t",
+            "=feature-test-scratch:",
+            "-F",
+            "#{pane_id}",
+        ])
+        .output()
+        .unwrap();
+    assert!(panes_output.status.success(), "{panes_output:?}");
+    let pane_ids: Vec<&str> = std::str::from_utf8(&panes_output.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(pane_ids.len(), 2, "{pane_ids:?}");
+
+    let checklist_pane = wait_for_pane_text(&socket, pane_ids[1], "1. Inspect feature pane");
+    assert!(
+        checklist_pane.contains("Keys: prefix+o"),
+        "{checklist_pane}"
+    );
+    assert!(
+        checklist_pane.contains("Expected: Persistent fake agent banner is visible."),
+        "{checklist_pane}"
+    );
+
+    run_dev(&cli, &["rm", "layouttest"], &[]);
 }

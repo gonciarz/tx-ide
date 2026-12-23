@@ -15,8 +15,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if arguments.first().map(String::as_str) == Some("--tx-probe") {
-        return ExitCode::SUCCESS;
+    match arguments.first().map(String::as_str) {
+        Some("--tx-probe") => return ExitCode::SUCCESS,
+        Some(tx_dev::fake_engine::SERVER_FLAG) => {
+            return ExitCode::from(tx_dev::fake_engine::run_server());
+        }
+        Some(tx_dev::fake_engine::SESSION_FLAG) => {
+            return ExitCode::from(tx_dev::fake_engine::run_session(&arguments[1..]));
+        }
+        Some(tx_dev::fake_engine::CAPTURE_FLAG) => {
+            return ExitCode::from(tx_dev::fake_engine::run_capture(&arguments[1..]));
+        }
+        _ => {}
     }
     let slice = match arguments.first().map(String::as_str) {
         Some("dev") => &arguments[1..],

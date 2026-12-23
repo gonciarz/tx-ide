@@ -7,10 +7,11 @@
 //! interact with it via plain `TX_APPNAME=<name> tx ...` (or plain `tx ...` inside any session of
 //! `<name>`).
 
+pub mod fake_engine;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,16 +33,14 @@ const METADATA_FILE: &str = "dev-instance.json";
 const FAKE_ENGINE_MANIFEST: &str = "\
 api: 1
 id: engine-fake
-description: Stand-in engine for dev instance testing (zero auth, zero API calls).
+description: Persistent stand-in engine for dev instance testing (zero auth, zero API calls).
 engine:
   kind: fake
   bin: engine-fake
+  args: [--fake-engine-server]
   methods: [archive]
   interrupt: { key: Escape, state: idle }
 ";
-
-const FAKE_ENGINE_SCRIPT: &str =
-    include_str!("../../../tx-core/tests/fixtures/engine-fake/bin/engine-fake");
 
 pub const USAGE: &str = "\
 usage: tx dev <subcommand> ...
@@ -52,9 +51,9 @@ Once created, use the instance like any normal tx server with `TX_APPNAME=<name>
 subcommands:
   create <name> [--fake-engine]    bootstrap and start an isolated TX_APPNAME=<name> instance
                                    (default uses host engine logins; --fake-engine installs a
-                                   zero-auth dummy engine and isolates engine config dirs)
+                                   zero-auth persistent dummy engine and isolates engine dirs)
   ls [--json]                      list dev instances and their live status
-  attach <name> [view]             attach this terminal to <name> (default view: home)
+  attach <name> [view]             attach this terminal to <name> (default: testing view or home)
   stop <name>                      stop all agents, watchers, and tmux server (keep files)
   rm <name>                        stop and delete all five XDG directories for <name>
 ";
@@ -623,11 +622,14 @@ fn install_fake_engine(directories: &Directories) -> Result<(), Error> {
         .map_err(|error| Error::failed(format!("{}: {error}", bin_dir.display())))?;
     std::fs::write(plugin_dir.join(MANIFEST_FILE), FAKE_ENGINE_MANIFEST)
         .map_err(|error| Error::failed(format!("write engine-fake manifest: {error}")))?;
-    let script_path = bin_dir.join("engine-fake");
-    std::fs::write(&script_path, FAKE_ENGINE_SCRIPT)
-        .map_err(|error| Error::failed(format!("write engine-fake script: {error}")))?;
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-        .map_err(|error| Error::failed(format!("chmod {}: {error}", script_path.display())))?;
+    let shipped_dev_bin = directories.data.join("shipped/dev/bin/tx-dev");
+    let binary = if shipped_dev_bin.is_file() {
+        shipped_dev_bin
+    } else {
+        std::env::current_exe()
+            .map_err(|error| Error::failed(format!("locate tx-dev binary: {error}")))?
+    };
+    ensure_symlink(&binary, &bin_dir.join("engine-fake"))?;
     Ok(())
 }
 
@@ -907,13 +909,13 @@ fn create_instance(
         overlaid_bins: Vec::new(),
     };
 
-    if options.fake_engine {
-        install_fake_engine(&directories)?;
-    }
-
     let report = sync_shipped(&directories, &metadata)?;
     metadata.tx_bin = report.tx_bin;
     metadata.overlaid_bins = report.overlaid_bins;
+
+    if options.fake_engine {
+        install_fake_engine(&directories)?;
+    }
 
     let (engine_env, unisolated_engines) = discover_engine_homes(&directories, options.fake_engine)?;
 
@@ -1174,6 +1176,34 @@ fn stop_dev_instance(directories: &Directories, metadata: &InstanceMetadata) -> 
     Ok(())
 }
 
+fn choose_default_attach_view(views: &[String]) -> Option<String> {
+    views
+        .iter()
+        .find(|view| !view.is_empty() && view.as_str() != "home")
+        .cloned()
+}
+
+fn default_attach_view(directories: &Directories, metadata: &InstanceMetadata) -> Option<String> {
+    if !server_running(directories) {
+        return None;
+    }
+    let output = build_instance_command(&metadata.tx_bin, &metadata.name)
+        .args(["ui", "view", "ls"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let views: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    choose_default_attach_view(&views)
+}
+
 fn command_attach(arguments: &[String]) -> Result<u8, Error> {
     let (name, view) = match arguments {
         [name] => (name.as_str(), None),
@@ -1188,6 +1218,10 @@ fn command_attach(arguments: &[String]) -> Result<u8, Error> {
             "dev instance {name:?} has no ui plugin installed"
         )));
     }
+    let target_view = match view {
+        Some(explicit) => Some(explicit.to_owned()),
+        None => default_attach_view(&directories, &metadata),
+    };
     let mut command = Command::new(&metadata.tx_bin);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("TX_") {
@@ -1196,7 +1230,7 @@ fn command_attach(arguments: &[String]) -> Result<u8, Error> {
     }
     command.env(APPNAME_ENV, &metadata.name);
     command.args(["ui", "attach"]);
-    if let Some(view) = view {
+    if let Some(view) = target_view {
         command.arg(view);
     }
     let error = command.exec();
@@ -1216,6 +1250,25 @@ fn command_stop(arguments: &[String]) -> Result<u8, Error> {
     Ok(0)
 }
 
+fn remove_dir_settled(directory: &Path) -> Result<(), Error> {
+    for attempt in 0..10 {
+        match std::fs::remove_dir_all(directory) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty && attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(Error::failed(format!(
+                    "remove {}: {error}",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn command_rm(arguments: &[String]) -> Result<u8, Error> {
     let [name] = arguments else {
         return Err(Error::usage("rm takes exactly one instance name"));
@@ -1230,8 +1283,7 @@ fn command_rm(arguments: &[String]) -> Result<u8, Error> {
         &directories.run,
     ] {
         if dir.exists() {
-            std::fs::remove_dir_all(dir)
-                .map_err(|error| Error::failed(format!("remove {}: {error}", dir.display())))?;
+            remove_dir_settled(dir)?;
         }
     }
     println!("removed dev instance {name}");
@@ -1250,5 +1302,19 @@ mod tests {
         for bad in ["", ".", "..", "../escape", "a b", "a/b", DEFAULT_APPNAME] {
             assert!(validate_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn default_attach_view_prefers_feature_view_over_bare_home() {
+        assert_eq!(choose_default_attach_view(&[]), None);
+        assert_eq!(choose_default_attach_view(&["home".to_owned()]), None);
+        assert_eq!(
+            choose_default_attach_view(&["home".to_owned(), "test-timeline-scratch".to_owned()]),
+            Some("test-timeline-scratch".to_owned())
+        );
+        assert_eq!(
+            choose_default_attach_view(&["test-timeline-scratch".to_owned()]),
+            Some("test-timeline-scratch".to_owned())
+        );
     }
 }

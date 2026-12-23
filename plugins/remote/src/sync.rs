@@ -23,7 +23,7 @@ use tx_client::remote::{
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, RemoteHost, TxCore};
 
-use crate::ssh;
+use crate::{proxy, ssh};
 
 const SYNC_LOCK_FILE: &str = ".sync.lock";
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
@@ -159,6 +159,12 @@ pub fn sync_host_artifacts(
         .map_err(|error| format!("write artifacts state: {error}"))
 }
 
+fn remember_agent_names(state: &mut RemoteArtifactsMirrorState, agents: Vec<ssh::RemoteAgent>) {
+    for entry in agents {
+        state.agent_names.insert(entry.id, entry.name);
+    }
+}
+
 /// Applies one streamed sync/watch event to the local host cache or artifact mirror.
 /// Returns `true` when an agent record was added, updated, or removed.
 pub fn apply_sync_event(
@@ -169,11 +175,14 @@ pub fn apply_sync_event(
     event: ssh::ArtifactSyncEvent,
 ) -> bool {
     match event {
-        ssh::ArtifactSyncEvent::LiveAgents(agents)
-        | ssh::ArtifactSyncEvent::EndedAgents(agents) => {
-            for entry in agents {
-                state.agent_names.insert(entry.id, entry.name);
-            }
+        ssh::ArtifactSyncEvent::LiveAgents(agents) => {
+            remember_agent_names(state, agents);
+            false
+        }
+        ssh::ArtifactSyncEvent::EndedAgents(agents) => {
+            let ended_ids = agents.iter().map(|entry| entry.id.as_str()).collect();
+            proxy::close_when_unattached(&Ui::from_core(core), &ended_ids);
+            remember_agent_names(state, agents);
             false
         }
         ssh::ArtifactSyncEvent::AgentRecord(agent) => {
@@ -184,6 +193,10 @@ pub fn apply_sync_event(
                 != Some(agent.name.as_str());
             if agent.state == LlmEngineState::Ended {
                 let _ = remove_cached_agent(core, host_name, agent.id.as_str());
+                proxy::close_when_unattached(
+                    &Ui::from_core(core),
+                    &BTreeSet::from([agent.id.as_str()]),
+                );
             } else {
                 let remote_tag = host.effective_tag(host_name);
                 let _ = upsert_host_cache_agent(core, host_name, &host.ssh, &remote_tag, *agent);
@@ -361,6 +374,7 @@ fn sync_one_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tx_client::views::REMOTE_AGENT_ID_OPTION;
     use tx_core::Agent;
 
     fn test_core(temporary: &tempfile::TempDir, host: &str) -> TxCore {
@@ -409,5 +423,183 @@ mod tests {
         let live = BTreeSet::from(["other".to_owned()]);
         assert!(prune_cached_agents(&core, "vps", &live).unwrap());
         assert!(read_host_cache(&core, "vps").unwrap().agents.is_empty());
+    }
+
+    /// A scratch tmux server holding sessions that stand in for open proxies.
+    struct ProxyServer {
+        core: TxCore,
+        ui: Ui,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ProxyServer {
+        /// `None` where tmux is not installed.
+        fn start() -> Option<Self> {
+            // Directly under /tmp: the socket path has to fit in `sun_path`.
+            let directory = tempfile::Builder::new()
+                .prefix("txrp")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let core = test_core(&directory, "vps");
+            let directories = &core.config().directories;
+            std::fs::create_dir_all(&directories.run).unwrap();
+            let configuration = core.config().tmux_conf_path();
+            std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+            std::fs::write(&configuration, "").unwrap();
+            let ui = Ui::from_core(&core);
+            if ui
+                .run(&["new-session", "-d", "-s", "home", "sleep", "60"])
+                .is_err()
+            {
+                eprintln!("tmux not available; skipping");
+                return None;
+            }
+            Some(Self {
+                core,
+                ui,
+                _directory: directory,
+            })
+        }
+
+        fn open_proxy(&self, session: &str, agent_id: &str) {
+            self.ui
+                .run(&["new-session", "-d", "-s", session, "sleep", "60"])
+                .unwrap();
+            self.ui
+                .set_session_option(session, REMOTE_AGENT_ID_OPTION, agent_id)
+                .unwrap();
+        }
+
+        fn attach(&self, session: &str) -> std::process::Child {
+            let client = self
+                .ui
+                .command(&["-C", "attach-session", "-t", session])
+                .env_remove("TMUX")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let target = format!("={session}:");
+            assert!(eventually(|| {
+                self.ui
+                    .display_message("#{session_attached}", Some(&target))
+                    .as_deref()
+                    == Some("1")
+            }));
+            client
+        }
+
+        fn apply(&self, event: ssh::ArtifactSyncEvent) {
+            apply_sync_event(
+                &self.core,
+                "vps",
+                &RemoteHost::new("example.host"),
+                &mut RemoteArtifactsMirrorState::default(),
+                event,
+            );
+        }
+
+        fn closes(&self, session: &str) -> bool {
+            eventually(|| !self.ui.has_session(session))
+        }
+    }
+
+    impl Drop for ProxyServer {
+        fn drop(&mut self) {
+            self.ui.quiet(&["kill-server"]);
+        }
+    }
+
+    fn eventually(condition: impl Fn() -> bool) -> bool {
+        (0..50).any(|_| {
+            let met = condition();
+            if !met {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            met
+        })
+    }
+
+    fn ended_record(id: &str, name: &str) -> ssh::ArtifactSyncEvent {
+        let mut agent = sample_agent(id, name);
+        agent.state = LlmEngineState::Ended;
+        ssh::ArtifactSyncEvent::AgentRecord(Box::new(agent))
+    }
+
+    fn listed_agent(id: &str, name: &str, state: &str) -> ssh::RemoteAgent {
+        ssh::RemoteAgent {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            state: state.to_owned(),
+            waiting_on: None,
+            working_directory: "/remote/repo".to_owned(),
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ended_agent_closes_only_its_own_proxy_even_after_a_rename() {
+        let Some(server) = ProxyServer::start() else {
+            return;
+        };
+        server.open_proxy("old-name@vps", "a1");
+        server.open_proxy("new-name@vps", "a2");
+
+        server.apply(ended_record("a1", "new-name"));
+
+        assert!(server.closes("old-name@vps"));
+        assert!(server.ui.has_session("new-name@vps"));
+    }
+
+    #[test]
+    fn ended_snapshot_closes_proxies_of_agents_that_ended_while_disconnected() {
+        let Some(server) = ProxyServer::start() else {
+            return;
+        };
+        server.open_proxy("finished@vps", "a1");
+        server.open_proxy("respawned@vps", "a2");
+
+        server.apply(ssh::ArtifactSyncEvent::LiveAgents(vec![listed_agent(
+            "a2",
+            "respawned",
+            "idle",
+        )]));
+        server.apply(ssh::ArtifactSyncEvent::EndedAgents(vec![
+            listed_agent("a1", "finished", "ended"),
+            listed_agent("a3", "respawned", "ended"),
+        ]));
+
+        assert!(server.closes("finished@vps"));
+        assert!(server.ui.has_session("respawned@vps"));
+    }
+
+    #[test]
+    fn empty_live_snapshot_keeps_proxies_open() {
+        let Some(server) = ProxyServer::start() else {
+            return;
+        };
+        server.open_proxy("worker@vps", "a1");
+
+        server.apply(ssh::ArtifactSyncEvent::LiveAgents(Vec::new()));
+        server.apply(ssh::ArtifactSyncEvent::EndedAgents(Vec::new()));
+
+        assert!(server.ui.has_session("worker@vps"));
+    }
+
+    #[test]
+    fn attached_proxy_of_an_ended_agent_closes_once_its_viewer_leaves() {
+        let Some(server) = ProxyServer::start() else {
+            return;
+        };
+        server.open_proxy("worker@vps", "a1");
+        let mut viewer = server.attach("worker@vps");
+
+        server.apply(ended_record("a1", "worker"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(server.ui.has_session("worker@vps"));
+
+        drop(viewer.stdin.take());
+        viewer.wait().unwrap();
+        assert!(server.closes("worker@vps"));
     }
 }

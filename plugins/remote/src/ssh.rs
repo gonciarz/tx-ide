@@ -270,6 +270,15 @@ pub fn run_tx_checked(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The agent's record on `host`, running or ended, via `tx show <agent>`.
+pub fn show_agent(host_name: &str, host: &RemoteHost, agent: &str) -> Result<Agent, SshError> {
+    let stdout = run_tx_checked(host_name, host, &["show", agent])?;
+    serde_json::from_str(&stdout).map_err(|error| SshError::Malformed {
+        host: host_name.to_owned(),
+        detail: format!("`tx show`: {error}"),
+    })
+}
+
 /// Resolves a running agent's tmux targets on `host` via `tx where <agent>`.
 pub fn where_agent(
     host_name: &str,
@@ -606,7 +615,7 @@ done
 
 discover_store_dir() {{
   found=$("$tx_program" artifact path 2>/dev/null || true)
-  if [ -n "$found" ] && [ -d "$found" ]; then
+  if [ -n "$found" ]; then
     printf '%s' "$found"
     return 0
   fi
@@ -1477,5 +1486,64 @@ mod tests {
         // Path traversal in filename or artifact id is rejected.
         let mut bad = io::Cursor::new(b"REV\tart-1\t0\t../evil\t1\nx".as_slice());
         assert!(read_next_sync_event("vps", &mut bad).is_err());
+    }
+
+    /// A stand-in `tx` whose data directory has a core log but no artifact store yet.
+    fn write_stub_tx(directory: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let program = directory.join("tx");
+        let record = serde_json::json!({
+            "version": 2, "id": "a1", "name": "worker", "engine": "claude",
+            "working_directory": "/remote/repo", "roles": [], "state": "ended",
+            "created_at": 100.0, "last_modified_at": 100.0, "tags": []
+        });
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  'artifact path') echo '{}/plugins/artifacts' ;;\n  *--json) echo '[]' ;;\n  'show a1') echo '{record}' ;;\nesac\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[test]
+    fn watcher_streams_agent_events_before_the_host_has_any_artifact() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("log.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let mut host = RemoteHost::new("example.host");
+        host.tx = write_stub_tx(directory.path()).display().to_string();
+        let mut watcher = Command::new("sh")
+            .args(["-c", &build_artifact_sync_script(&host, None, true)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = watcher.stdin.take().unwrap();
+        stdin.write_all(&encode_manifest(&[])).unwrap();
+        let mut stdout = io::BufReader::new(watcher.stdout.take().unwrap());
+        let (sender, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(event)) = read_next_sync_event("vps", &mut stdout) {
+                let _ = sender.send(event);
+            }
+        });
+        let next_event = || events.recv_timeout(std::time::Duration::from_secs(5));
+        while next_event().unwrap() != ArtifactSyncEvent::Synced {}
+
+        std::fs::write(&log, "{\"type\":\"stopped\",\"id\":\"a1\",\"msg\":\"\"}\n").unwrap();
+        let event = next_event();
+        drop(stdin);
+        let _ = watcher.kill();
+        let _ = watcher.wait();
+
+        assert!(
+            matches!(&event, Ok(ArtifactSyncEvent::AgentRecord(agent)) if agent.name == "worker"),
+            "{event:?}"
+        );
     }
 }

@@ -56,15 +56,14 @@ impl Verb for Kill {
             let _ = writeln!(io.stderr, "usage: tx kill <name>");
             return Ok(2);
         };
-        let ui = Ui::from_core(core);
         if tx_client::remote::split_target(token).is_some() {
-            tx_client::remote::stop_agent(core, &ui, token).map_err(VerbError::Failed)?;
+            tx_client::remote::stop_agent(core, token).map_err(VerbError::Failed)?;
             write_out(io, &format!("Killed '{token}'\n"))?;
             return Ok(0);
         }
         let name = match resolve_or_not_found(core, token)? {
             Some(id) => core.stop_agent(&id)?.name,
-            None => match views::close(&ui, token) {
+            None => match views::close(&Ui::from_core(core), token) {
                 Ok(()) => token.clone(),
                 Err(ViewError::NotFound(_) | ViewError::NotAView(_)) => {
                     let _ = writeln!(io.stderr, "session '{token}' not found");

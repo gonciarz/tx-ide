@@ -61,9 +61,10 @@ tx remote open <host>:<agent> [--show focus|open|attach-to|popup] [--detach]
 tx remote attach <host>:<agent>                   # open and attach directly outside tmux
 tx remote send [--via <label>] <host>:<agent> -- "<message>"
 tx remote interrupt <host>:<agent>
-tx remote stop <host>:<agent>                     # stops the agent on the remote host
+tx remote stop <host>:<agent>                     # stops the remote agent, closes its proxy
 tx remote disconnect <host>                       # drops SSH; open local proxies keep scrollback
 ```
 
 Closing a local proxy session (`q` while disconnected or `tx process close <agent>@<host>`)
-only closes the local proxy — it never stops the remote agent.
+only closes the local proxy — it never stops the remote agent. When the remote agent ends, its
+proxy closes on its own; if someone is attached, it shows the ended notice until they leave.

@@ -1358,19 +1358,14 @@ pub fn send_message(core: &TxCore, target: &str, text: &str) -> Result<(), Strin
     run_remote_verb(core, &["send", target, "--", text]).map(drop)
 }
 
-/// Stops `<host>:<agent>` on its remote host through `tx remote stop` and closes any open local
-/// proxy session for it.
-pub fn stop_agent(core: &TxCore, ui: &Ui, target: &str) -> Result<(), String> {
-    let (host, agent) = parse_target(target)?;
+/// Stops `<host>:<agent>` on its remote host through `tx remote stop`, which also closes its
+/// local proxy sessions.
+pub fn stop_agent(core: &TxCore, target: &str) -> Result<(), String> {
+    let _ = parse_target(target)?;
     if core.verb(REMOTE_VERB).is_none() {
         return Err("remote plugin is not active".to_owned());
     }
-    run_remote_verb(core, &["stop", target])?;
-    let session = proxy_session_name(host, agent);
-    if ui.has_session(&session) {
-        let _ = views::close(ui, &session);
-    }
-    Ok(())
+    run_remote_verb(core, &["stop", target]).map(drop)
 }
 
 fn run_remote_verb(core: &TxCore, arguments: &[&str]) -> Result<String, String> {

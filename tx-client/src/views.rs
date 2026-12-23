@@ -17,6 +17,8 @@ pub const HOME_FLOOR_OPTION: &str = "@tx-home-floor";
 pub const REMOTE_HOST_OPTION: &str = "@tx-remote-host";
 /// Remote agent name (e.g. `tx-assistant`) on a [`ViewKind::Remote`] proxy session.
 pub const REMOTE_AGENT_OPTION: &str = "@tx-remote-agent";
+/// The remote agent's id on a [`ViewKind::Remote`] proxy session: still its agent after a rename.
+pub const REMOTE_AGENT_ID_OPTION: &str = "@tx-remote-agent-id";
 /// Connection state (`connecting`, `connected`, `disconnected`, `ended`) on a remote proxy.
 pub const REMOTE_STATE_OPTION: &str = "@tx-remote-state";
 /// Display tag (e.g. `remote:studio`) on a remote proxy session.

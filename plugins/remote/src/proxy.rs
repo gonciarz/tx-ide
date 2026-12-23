@@ -5,8 +5,9 @@
 //! tracks local `SIGWINCH` resizes (`refresh-client -C`), and on SSH disconnect preserves local
 //! tmux scrollback while it reconnects on its own with growing delays. After `tx remote
 //! disconnect` / `disable`, or when the agent is gone, it waits for `r` / `Enter` or `q` instead.
+//! The proxy of an ended agent closes once nobody is attached to it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Child;
@@ -14,8 +15,8 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use tx_client::tmux::Ui;
-use tx_client::views::REMOTE_STATE_OPTION;
-use tx_core::{RemoteHost, TxCore};
+use tx_client::views::{self, REMOTE_AGENT_ID_OPTION, REMOTE_STATE_OPTION};
+use tx_core::{LlmEngineState, RemoteHost, TxCore};
 
 use crate::control::{
     ControlLine, build_hydrate_sequence, format_cancel_mode_guard, format_send_keys_hex,
@@ -206,6 +207,51 @@ fn local_state(core: &TxCore, host_name: &str, agent: &str) -> Option<String> {
     )
 }
 
+/// Every open proxy session with the id of its remote agent.
+fn open_proxies(ui: &Ui) -> Vec<(String, String)> {
+    let format = format!("#{{session_name}}\t#{{{REMOTE_AGENT_ID_OPTION}}}");
+    let (_, listing) = ui.quiet(&["list-sessions", "-F", &format]);
+    listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(session, agent_id)| (session.to_owned(), agent_id.to_owned()))
+        .collect()
+}
+
+/// Closes the proxies of the remote agent `agent_id`, attached or not.
+pub fn close(ui: &Ui, agent_id: &str) {
+    for (session, proxied_id) in open_proxies(ui) {
+        if proxied_id == agent_id {
+            let _ = views::close(ui, &session);
+        }
+    }
+}
+
+/// Closes the proxies of the ended remote agents `agent_ids`: at once where nobody is attached,
+/// else when the last viewer leaves, so that a viewer can still read the ended notice.
+pub fn close_when_unattached(ui: &Ui, agent_ids: &BTreeSet<&str>) {
+    for (session, proxied_id) in open_proxies(ui) {
+        if agent_ids.contains(proxied_id.as_str()) {
+            let _ = ui.set_session_option(&session, "destroy-unattached", "on");
+        }
+    }
+}
+
+/// Closes this proxy when its host confirms that the agent ended. An agent whose program exits by
+/// itself is only marked ended once something asks for it, so no event announces it.
+fn close_if_agent_ended(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) {
+    let ui = Ui::from_core(core);
+    let session = crate::proxy_session_name(host_name, agent);
+    let Some(agent_id) = ui.session_option(&session, REMOTE_AGENT_ID_OPTION) else {
+        return;
+    };
+    let ended = ssh::show_agent(host_name, host, &agent_id)
+        .is_ok_and(|record| record.state == LlmEngineState::Ended);
+    if ended {
+        close_when_unattached(&ui, &BTreeSet::from([agent_id.as_str()]));
+    }
+}
+
 enum SessionEnd {
     Disconnected(String),
     Ended(String),
@@ -258,6 +304,9 @@ pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Re
             return Ok(0);
         }
         announced = true;
+        if state_label == "ended" {
+            close_if_agent_ended(core, host_name, host, agent);
+        }
         let mut decision = wait_for_reconnect_or_close(stdin_fd, retry_after);
         retry_delay = (retry_delay * 2).min(LONGEST_RETRY_DELAY);
         if matches!(decision, WaitDecision::Retry)

@@ -19,11 +19,11 @@ use tx_client::remote::{
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_client::views::{
-    self, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, REMOTE_TAG_OPTION,
-    ViewKind, ViewRequest,
+    self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION,
+    REMOTE_TAG_OPTION, ViewKind, ViewRequest,
 };
 use tx_core::host::args::Global;
-use tx_core::{RemoteHost, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::{config_edit, parse_target, proxy, proxy_session_name, ssh, sync};
 
@@ -78,8 +78,8 @@ impl Verb for RemoteVerb {
             "attach" => open_remote_agent(core, io, rest, true),
             "create" => create_remote_agent(core, io, rest),
             "send" => send_remote_message(core, io, rest),
-            "interrupt" => forward_single_target(core, io, rest, "interrupt"),
-            "stop" => forward_single_target(core, io, rest, "stop"),
+            "interrupt" => interrupt_remote_agent(core, io, rest),
+            "stop" => stop_remote_agent(core, io, rest),
             "disconnect" => disconnect_host(core, io, rest),
             "help" | "--help" | "-h" => {
                 let _ = write!(io.stdout, "{REMOTE_USAGE}");
@@ -773,15 +773,13 @@ fn open_remote_agent(
     let session = proxy_session_name(host_name, agent);
     if !ui.has_session(&session) {
         // Validate the remote agent is live before creating a local proxy session.
-        ssh::where_agent(host_name, &host, agent)
+        let record = ssh::show_agent(host_name, &host, agent)
             .map_err(|error| VerbError::Failed(error.to_string()))?;
+        if record.state == LlmEngineState::Ended {
+            return Err(VerbError::Failed(format!("{target_token} is not running")));
+        }
         let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
         let remote_tag = host.effective_tag(host_name);
-        let tags: Vec<String> = tx_client::remote::cached_agents(core)
-            .into_iter()
-            .find(|entry| entry.host == host_name && entry.agent.name == agent)
-            .map(|entry| entry.agent.tags)
-            .unwrap_or_default();
         let working_directory = core.config().directories.data.clone();
         views::open(
             &ui,
@@ -791,7 +789,7 @@ fn open_remote_agent(
                 program: &argv[0],
                 arguments: &argv[1..],
                 working_directory: &working_directory,
-                tags: &tags,
+                tags: &record.tags,
                 parent_id: None,
                 bound: Some(&format!("{host_name}:{agent}")),
             },
@@ -802,6 +800,7 @@ fn open_remote_agent(
         for (option, value) in [
             (REMOTE_HOST_OPTION, host_name),
             (REMOTE_AGENT_OPTION, agent),
+            (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
             (REMOTE_TAG_OPTION, remote_tag.as_str()),
             (REMOTE_STATE_OPTION, "connecting"),
             ("@tx-name", display_name.as_str()),
@@ -986,19 +985,60 @@ fn send_remote_message(core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> R
     Ok(output.status.code().unwrap_or(1))
 }
 
-fn forward_single_target(
+/// The host and agent of a verb whose only argument is `<host>:<agent>`; `None` once the usage
+/// has been printed.
+fn resolve_single_target<'a>(
     core: &TxCore,
     io: &mut VerbIo<'_>,
-    argv: &[String],
+    argv: &'a [String],
     verb: &str,
-) -> Result<i32, VerbError> {
+) -> Result<Option<(&'a str, RemoteHost, &'a str)>, VerbError> {
     let [target_token] = argv else {
         let _ = writeln!(io.stderr, "usage: tx remote {verb} <host>:<agent>");
-        return Ok(2);
+        return Ok(None);
     };
     let (host_name, agent) = parse_target(target_token).map_err(VerbError::Failed)?;
     let host = resolve_enabled_host(core, host_name)?;
-    let output = ssh::run_tx(host_name, &host, &[verb, agent])
+    Ok(Some((host_name, host, agent)))
+}
+
+fn interrupt_remote_agent(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    argv: &[String],
+) -> Result<i32, VerbError> {
+    let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "interrupt")? else {
+        return Ok(2);
+    };
+    forward_verb(core, io, host_name, &host, &["interrupt", agent])
+}
+
+fn stop_remote_agent(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    argv: &[String],
+) -> Result<i32, VerbError> {
+    let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
+        return Ok(2);
+    };
+    let agent_id = ssh::show_agent(host_name, &host, agent)
+        .map_err(|error| VerbError::Failed(error.to_string()))?
+        .id;
+    let status = forward_verb(core, io, host_name, &host, &["stop", agent_id.as_str()])?;
+    if status == 0 {
+        proxy::close(&Ui::from_core(core), agent_id.as_str());
+    }
+    Ok(status)
+}
+
+fn forward_verb(
+    core: &TxCore,
+    io: &mut VerbIo<'_>,
+    host_name: &str,
+    host: &RemoteHost,
+    arguments: &[&str],
+) -> Result<i32, VerbError> {
+    let output = ssh::run_tx(host_name, host, arguments)
         .map_err(|error| VerbError::Failed(error.to_string()))?;
     let _ = io.stdout.write_all(&output.stdout);
     let _ = io.stderr.write_all(&output.stderr);

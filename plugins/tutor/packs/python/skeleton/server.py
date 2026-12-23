@@ -1,7 +1,8 @@
 """Your HTTP server. It starts tiny; each tx tutor lesson grows it a little."""
 
 import os
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -18,9 +19,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+# Not HTTPServer: it asks DNS for this machine's name before it listens, which can take many seconds.
+class Server(TCPServer):
+    allow_reuse_address = True  # lets you restart right after Ctrl-C
+
+
 def main():
     port = int(os.environ.get("PORT", "8000"))
-    server = HTTPServer(("127.0.0.1", port), Handler)
+    server = Server(("127.0.0.1", port), Handler)
     print(f"Serving on http://127.0.0.1:{port} (Ctrl-C to stop)", flush=True)
     try:
         server.serve_forever()

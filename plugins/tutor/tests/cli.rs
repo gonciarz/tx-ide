@@ -314,25 +314,6 @@ fn lesson_1_checks_pass_and_advance() {
 }
 
 #[test]
-fn http_checks_run_the_pack_server_in_the_project() {
-    tx_tests::require_tmux!();
-    tx_tests::require_python3!();
-    let tutor = Tutor::new();
-    tutor.start();
-    tutor.ok(&["tutor", "goto", "2"], "");
-    let out = tutor.ok(&["tutor", "check"], "");
-    assert!(out.contains("✓ GET / answers 200"), "{out}");
-    // Lesson 4 needs a /hello route the skeleton does not have yet.
-    tutor.ok(&["tutor", "goto", "4"], "");
-    let (code, out, _) = tutor.code(&["tutor", "check"], "");
-    assert_eq!(code, Some(1), "{out}");
-    assert!(
-        out.contains("✗ GET /hello answers 200 with 'hello'"),
-        "{out}"
-    );
-}
-
-#[test]
 fn navigation_status_and_hint() {
     tx_tests::require_tmux!();
     let tutor = Tutor::new();

@@ -233,6 +233,8 @@ mod tests {
 
     const RAW: &str = "HTTP/1.0 404 Not Found\r\nServer: x\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"error\": \"nope\"}";
 
+    const SKELETON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/packs/python/skeleton");
+
     fn check(toml: &str) -> HttpCheck {
         toml::from_str(&format!("label = \"l\"\npath = \"/\"\n{toml}")).unwrap()
     }
@@ -335,21 +337,30 @@ mod tests {
     }
 
     #[test]
-    fn a_server_gets_its_port_from_the_environment() {
+    fn the_pack_server_starts_without_waiting_for_dns() {
         if Command::new("python3").arg("--version").output().is_err() {
             eprintln!("skipped: python3 not on PATH");
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("index.html"), "tutor").unwrap();
+        // Python imports `sitecustomize` at startup: here it makes every reverse lookup hang.
+        let slow_dns = tempfile::tempdir().unwrap();
+        std::fs::write(
+            slow_dns.path().join("sitecustomize.py"),
+            "import socket, time\nsocket.gethostbyaddr = lambda name: time.sleep(60)\n",
+        )
+        .unwrap();
         let run = [
-            "sh".into(),
-            "-c".into(),
-            "exec python3 -m http.server --bind 127.0.0.1 \"$PORT\"".into(),
+            "env".into(),
+            format!("PYTHONPATH={}", slow_dns.path().display()),
+            "python3".into(),
+            "server.py".into(),
         ];
-        let server = Server::start(&run, dir.path(), None).unwrap();
-        let response = request(server.port, "GET", "/index.html", None).unwrap();
-        assert_eq!((response.status, response.body.as_str()), (200, "tutor"));
+        let server = Server::start(&run, Path::new(SKELETON), None).unwrap();
+        let response = request(server.port, "GET", "/", None).unwrap();
+        assert_eq!(
+            (response.status, response.body.as_str()),
+            (200, "Welcome to your tx tutor server!\n")
+        );
     }
 
     #[test]
@@ -364,11 +375,11 @@ mod tests {
             "sh".into(),
             "-c".into(),
             format!(
-                "sleep 60 & echo $! > '{}' ; exec python3 -m http.server --bind 127.0.0.1 \"$PORT\"",
+                "sleep 60 & echo $! > '{}' ; exec python3 server.py",
                 pid_path.display()
             ),
         ];
-        let server = Server::start(&run, dir.path(), None).unwrap();
+        let server = Server::start(&run, Path::new(SKELETON), None).unwrap();
         let grandchild_pid: i32 = std::fs::read_to_string(&pid_path)
             .unwrap()
             .trim()

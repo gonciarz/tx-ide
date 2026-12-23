@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use tx_client::settings::Values;
 use tx_core::Agent;
@@ -134,4 +134,69 @@ fn snapshot_after_keys_matches_main() {
         ui::buffer_text(terminal.backend().buffer()),
         expected("snapshot-120x40-4h-sys-jj.txt")
     );
+}
+
+/// Each numbered row on the screen: its number and the name or header beside it.
+fn numbered_rows(app: &mut App) -> Vec<(usize, String)> {
+    let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+    terminal.draw(|frame| ui::render(app, frame)).unwrap();
+    let label_width = usize::from(app.geometry.label_width);
+    ui::buffer_text(terminal.backend().buffer())
+        .lines()
+        .filter_map(|line| {
+            let label: String = line.chars().take(label_width).collect();
+            let (number, name) = label.trim_start().split_once(' ')?;
+            Some((number.parse().ok()?, name.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn press(app: &mut App, keys: &str) {
+    for key in keys.chars() {
+        app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+    }
+}
+
+#[test]
+fn a_rows_number_is_the_presses_that_reach_it() {
+    let built = build();
+    let start = || {
+        let mut app = App::new(
+            built.payload.clone(),
+            built.now,
+            Values::new(),
+            window("1d"),
+        );
+        press(&mut app, "s");
+        numbered_rows(&mut app);
+        app
+    };
+    let mut last = start();
+    press(&mut last, "99j");
+    let rows = numbered_rows(&mut last);
+    assert!(last.row_scroll > 0, "the rows must not all fit");
+    assert_eq!(rows.last().unwrap().0, 0);
+
+    // The wheel takes the cursor off the screen: the numbers still count from it.
+    let wheel = MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: last.geometry.lanes.x,
+        row: last.geometry.lanes.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    for _ in 0..last.row_scroll {
+        last.handle_mouse(wheel);
+    }
+    let rows = numbered_rows(&mut last);
+    assert!(rows.iter().all(|(number, _)| *number > 0), "{rows:?}");
+
+    for (number, name) in rows {
+        for keys in [format!("{number}k"), "k".repeat(number)] {
+            let mut app = start();
+            press(&mut app, "99j");
+            press(&mut app, &keys);
+            let reached = numbered_rows(&mut app);
+            assert!(reached.contains(&(0, name.clone())), "{keys}: {reached:?}");
+        }
+    }
 }

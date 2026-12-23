@@ -94,7 +94,8 @@ fn group_headers(cli: &Cli, now: &str) -> Vec<String> {
     let args = ["timeline", "--snapshot", "--last", "4h", "--now", now];
     stdout(&utc(cli, &args))
         .lines()
-        .filter_map(|line| line.split_once(" (").map(|(name, _)| name.to_owned()))
+        .filter_map(|line| line.split_once(" (")?.0.split_whitespace().nth(1))
+        .map(str::to_owned)
         .filter(|name| ["ALPHA", "BETA", "TX-SYSTEM"].contains(&name.as_str()))
         .collect()
 }

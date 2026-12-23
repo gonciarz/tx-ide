@@ -28,6 +28,8 @@ pub const ZOOM_LEVELS: [f64; 12] = [
 /// At or below this many minutes per column the exact turn spans (`work`) are drawn instead of
 /// the coarse 3 h-gap segments — the HTML view's 60 px/h switch.
 pub const FINE_TIER_MAX: f64 = 10.0;
+/// The largest count a movement key takes; no timeline has as many rows.
+const MAX_COUNT: usize = 9_999;
 /// Display metadata for a single lane row with its resolved outline level and fold state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneRow {
@@ -90,6 +92,8 @@ pub struct App {
     pub left: f64,
     pub follow: bool,
     pub cursor: Option<Cursor>,
+    /// The digits typed before a movement key, as in Vim: `5j`.
+    count: Option<usize>,
     /// Edge index into `payload.edges`: the selected message.
     pub message: Option<usize>,
     pub row_scroll: usize,
@@ -156,6 +160,7 @@ impl App {
             left: 0.0,
             follow: true,
             cursor: None,
+            count: None,
             message: None,
             row_scroll: 0,
             show_sys: false,
@@ -651,26 +656,35 @@ impl App {
             .position(|group| group.key == key)
     }
 
-    fn move_cursor(&mut self, delta: i64) {
+    /// Where the cursor is in `rows`.
+    pub fn cursor_position(&self, rows: &[RowItem]) -> Option<usize> {
+        rows.iter()
+            .position(|row| Some(row.cursor()) == self.cursor)
+    }
+
+    /// One row down (`delta` 1) or up (-1), around the ends; with a `count` that many rows,
+    /// stopping at the ends.
+    fn move_cursor(&mut self, delta: i64, count: Option<usize>) {
         let rows = self.rows();
         if rows.is_empty() {
             self.cursor = None;
             return;
         }
-        let position = rows
-            .iter()
-            .position(|row| Some(row.cursor()) == self.cursor)
-            .map_or(0, |position| {
-                (position as i64 + delta).rem_euclid(rows.len() as i64) as usize
-            });
+        let length = rows.len() as i64;
+        let position = self.cursor_position(&rows).map_or(0, |position| {
+            let position = position as i64;
+            let target = match count {
+                None => (position + delta).rem_euclid(length),
+                Some(count) => (position + delta * count as i64).clamp(0, length - 1),
+            };
+            target as usize
+        });
         self.cursor = Some(rows[position].cursor());
         self.ensure_cursor_row_visible();
     }
 
     fn ensure_cursor_row_visible(&mut self) {
-        let Some(cursor) = self.cursor else { return };
-        let rows = self.rows();
-        let Some(row) = rows.iter().position(|row| row.cursor() == cursor) else {
+        let Some(row) = self.cursor_position(&self.rows()) else {
             return;
         };
         let height = usize::from(self.geometry.lanes.height.max(1));
@@ -788,6 +802,18 @@ impl App {
             self.handle_search_key(key);
             return;
         }
+        let count = self.count.take();
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let KeyCode::Char(character) = key.code
+            && let Some(digit) = character.to_digit(10)
+            && (digit > 0 || count.is_some())
+        {
+            let count = count.unwrap_or(0) * 10 + digit as usize;
+            self.count = Some(count.min(MAX_COUNT));
+            return;
+        }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let quarter = self.canvas_width() * self.minutes_per_column() / 4.0;
@@ -804,8 +830,8 @@ impl App {
             KeyCode::Char('l') => self.open_level(),
             KeyCode::Char('+' | '=' | ']') => self.zoom_by(-1),
             KeyCode::Char('-' | '[') => self.zoom_by(1),
-            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1),
+            KeyCode::Char('j') | KeyCode::Down => self.move_cursor(1, count),
+            KeyCode::Char('k') | KeyCode::Up => self.move_cursor(-1, count),
             KeyCode::Char('J') => self.move_cursor_row(1),
             KeyCode::Char('K') => self.move_cursor_row(-1),
             KeyCode::Enter => self.goto_peek = self.cursor_lane().is_some(),
@@ -830,6 +856,7 @@ impl App {
             KeyCode::BackTab | KeyCode::Char(',') => self.select_message(-1),
             KeyCode::Char('n') => self.jump_to_now(),
             KeyCode::Char('g') => self.pan(-self.left),
+            KeyCode::Esc if count.is_some() => {}
             KeyCode::Esc => {
                 if self.message.is_some() {
                     self.message = None;
@@ -1649,8 +1676,11 @@ impl App {
             "  r host"
         };
         let message_hint = self.messenger.key_hint();
+        let count = self
+            .count
+            .map_or_else(String::new, |count| format!("{count}  "));
         format!(
-            "h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
+            "{count}h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -1945,6 +1975,69 @@ mod tests {
         }
         app.handle_key(KeyEvent::from(KeyCode::Enter));
         assert_eq!(app.cursor, Some(Cursor::Lane(2)));
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for key in keys.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(key)));
+        }
+    }
+
+    /// The rows are four headers, each with its one lane.
+    #[test]
+    fn a_count_moves_that_many_rows_and_stops_at_the_ends() {
+        let mut app = app_with(four_groups());
+        assert_eq!(app.cursor, Some(Cursor::Lane(0)));
+        press(&mut app, "3j");
+        assert_eq!(app.cursor, Some(Cursor::Group(2)));
+        press(&mut app, "2k");
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+        press(&mut app, "10j");
+        assert_eq!(app.cursor, Some(Cursor::Lane(3)));
+        press(&mut app, "1j");
+        assert_eq!(app.cursor, Some(Cursor::Lane(3)));
+        press(&mut app, "99999999999999999999999999k");
+        assert_eq!(app.cursor, Some(Cursor::Group(0)));
+        press(&mut app, "2");
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+        press(&mut app, "0j");
+        assert_eq!(app.cursor, Some(Cursor::Lane(1)));
+    }
+
+    #[test]
+    fn any_other_key_clears_the_count_and_does_its_job() {
+        let mut app = app_with(four_groups());
+        press(&mut app, "12");
+        assert!(app.hint_line().starts_with("12  "));
+        press(&mut app, "s");
+        assert!(app.show_sys);
+        assert!(app.hint_line().starts_with("h/l"));
+        press(&mut app, "j");
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+
+        app.search = "a".into();
+        press(&mut app, "3");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.search, "a");
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.search, "");
+
+        app.cursor = Some(Cursor::Group(0));
+        press(&mut app, "3J");
+        assert_eq!(visible_groups(&app), ["beta", "alpha", "gamma", "delta"]);
+        press(&mut app, "/12");
+        assert_eq!(app.search, "12");
+    }
+
+    /// Terminals send Ctrl-] as Ctrl-5.
+    #[test]
+    fn a_digit_with_ctrl_or_alt_is_no_count() {
+        let mut app = app_with(four_groups());
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            app.handle_key(KeyEvent::new(KeyCode::Char('5'), modifiers));
+            assert_eq!(app.count, None);
+        }
     }
 
     #[test]

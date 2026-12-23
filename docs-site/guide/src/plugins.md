@@ -386,7 +386,8 @@ markers; `timeline health` prints, per agent record, what the timeline can read 
 agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
 `timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
+popup. The number left of each row is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
+the first or last row, and Esc clears it. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
 kept per `--key`. On a session, J/K past the first or last place in its group move it and the
 sessions nested under it to the group above or below: its group tag changes, and so does a
 group override (prefix+e, `tx group`) that would keep it where it was. A session that stays behind but takes its group

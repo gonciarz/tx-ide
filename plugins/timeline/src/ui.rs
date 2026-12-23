@@ -35,6 +35,7 @@ const CURSOR_FALLBACK: Color = Color::Indexed(236);
 
 struct LabelLayout {
     label_width: u16,
+    number_width: u16,
     name_offset: u16,
     name_room: usize,
     show_engine: bool,
@@ -92,7 +93,9 @@ fn compute_label_layout(app: &App, rows: &[RowItem], total_width: u16) -> LabelL
             RowItem::Group { .. } => false,
         });
     let ascii = active().glyph_tier == GlyphTier::Ascii;
-    let left_offset: usize = if app.settings.state_marker { 2 } else { 0 };
+    // Room for the farthest row's number, so the column stays put while the cursor moves.
+    let number_width = rows.len().saturating_sub(1).to_string().len() + 1;
+    let left_offset = number_width + if app.settings.state_marker { 2 } else { 0 };
     let want_engine = app.settings.engine_icons;
     let want_attached = any_attached;
     let desired_trailing = trailing_columns(want_engine, want_attached);
@@ -142,6 +145,7 @@ fn compute_label_layout(app: &App, rows: &[RowItem], total_width: u16) -> LabelL
         usize::from(label_width).saturating_sub(left_offset + used_trailing + used_host + gap);
     LabelLayout {
         label_width,
+        number_width: number_width as u16,
         name_offset: left_offset as u16,
         name_room,
         show_engine,
@@ -470,11 +474,15 @@ fn draw_rows(app: &App, rows: &[RowItem], buffer: &mut Buffer, layout: &LabelLay
         }
     }
 
+    let cursor_position = app.cursor_position(rows);
     let mut lane_row: Vec<Option<u16>> = vec![None; app.payload.lanes.len()];
-    for (y, row) in &visible {
+    for (position, (y, row)) in (app.row_scroll..).zip(&visible) {
+        if let Some(cursor) = cursor_position {
+            draw_row_number(app, buffer, *y, position.abs_diff(cursor), layout);
+        }
         match row {
             RowItem::Group { index, total } => {
-                draw_group_header(app, buffer, *y, *index, *total, group_shown[*index])
+                draw_group_header(app, buffer, *y, *index, *total, group_shown[*index], layout)
             }
             RowItem::Lane(lane_entry) => {
                 lane_row[lane_entry.index] = Some(*y);
@@ -634,6 +642,23 @@ fn apply_selection_fill(app: &App, buffer: &mut Buffer, y: u16) {
     }
 }
 
+/// How many presses of `j` or `k` away a row is: 0 on the cursor's own, as in Vim.
+fn draw_row_number(app: &App, buffer: &mut Buffer, y: u16, number: usize, layout: &LabelLayout) {
+    let style = if number == 0 {
+        active().bold(Role::Text)
+    } else {
+        active().style(Role::Muted)
+    };
+    let digits = usize::from(layout.number_width - 1);
+    buffer.set_stringn(
+        app.geometry.lanes.x,
+        y,
+        format!("{number:>digits$}"),
+        usize::from(app.geometry.lanes.width),
+        style,
+    );
+}
+
 fn draw_group_header(
     app: &App,
     buffer: &mut Buffer,
@@ -641,6 +666,7 @@ fn draw_group_header(
     index: usize,
     total_count: usize,
     shown_count: usize,
+    layout: &LabelLayout,
 ) {
     let group = &app.payload.groups[index];
     let theme = active();
@@ -651,10 +677,10 @@ fn draw_group_header(
         format!("{} ({total_count})", group.key.to_uppercase())
     };
     buffer.set_stringn(
-        app.geometry.lanes.x,
+        app.geometry.lanes.x + layout.number_width,
         y,
         &text,
-        usize::from(app.geometry.lanes.width),
+        usize::from(app.geometry.lanes.width.saturating_sub(layout.number_width)),
         style,
     );
     if app.cursor == Some(Cursor::Group(index)) {
@@ -730,7 +756,7 @@ fn draw_lane(
         };
         put(
             buffer,
-            app.geometry.lanes.x,
+            app.geometry.lanes.x + layout.number_width,
             y,
             indicator,
             indicator_style.add_modifier(indicator_weight),
@@ -1173,7 +1199,7 @@ mod tests {
             .lines()
             .position(|line| line.contains("WORK (3)"))
             .unwrap() as u16;
-        assert!(buffer[(0, group_row)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(2, group_row)].modifier.contains(Modifier::BOLD));
         assert!(text.contains("● agy-dev     ✦ ◫"), "{text}");
         assert!(text.contains("● claude-lead ✳"), "{text}");
         assert!(text.contains("● codex-qa    ⬡"), "{text}");
@@ -1271,19 +1297,19 @@ mod tests {
         let without_left_state = buffer_text(terminal.backend().buffer());
         let agy_line = without_left_state
             .lines()
-            .find(|line| line.starts_with("agy-dev"))
-            .unwrap_or_else(|| panic!("expected flush-left agy-dev:\n{without_left_state}"));
+            .find(|line| line.starts_with("0 agy-dev"))
+            .unwrap_or_else(|| panic!("expected agy-dev right after its number:\n{without_left_state}"));
         assert!(agy_line.ends_with("│●"), "{agy_line}");
         assert!(
             without_left_state
                 .lines()
-                .any(|line| line.starts_with("claude-lead") && line.ends_with("│●")),
+                .any(|line| line.starts_with("1 claude-lead") && line.ends_with("│●")),
             "{without_left_state}"
         );
         assert!(
             without_left_state
                 .lines()
-                .any(|line| line.starts_with("codex-qa") && line.ends_with("│●")),
+                .any(|line| line.starts_with("2 codex-qa") && line.ends_with("│●")),
             "{without_left_state}"
         );
     }
@@ -1401,12 +1427,12 @@ mod tests {
             .lines()
             .position(|line| line.contains("idle-live-agent"))
             .unwrap() as u16;
-        assert!(!buffer[(2, idle_row)].modifier.contains(Modifier::DIM));
+        assert!(!buffer[(4, idle_row)].modifier.contains(Modifier::DIM));
         let ended_row = text
             .lines()
             .position(|line| line.contains("ended-agent"))
             .unwrap() as u16;
-        assert!(buffer[(2, ended_row)].modifier.contains(Modifier::DIM));
+        assert!(buffer[(4, ended_row)].modifier.contains(Modifier::DIM));
 
         // Enabling `host_column` shows the dimmed trailing host column without truncating names.
         app.set_for_run("host_column", true.into());

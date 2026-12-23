@@ -7,7 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -730,16 +730,7 @@ impl Viewer {
             return;
         }
         if let Some(url) = link_at(&self.frame_lines, row, column, self.frame_width) {
-            let opener = std::env::var("TX_OPEN").unwrap_or_else(|_| {
-                if cfg!(target_os = "macos") {
-                    "open".to_owned()
-                } else {
-                    "xdg-open".to_owned()
-                }
-            });
-            let _ = Command::new(opener)
-                .arg(&url)
-                .stdout(Stdio::null())
+            let _ = tx_client::browser::command(&url)
                 .stderr(Stdio::null())
                 .spawn();
             self.opened = Some((url, tx_core::events::now()));

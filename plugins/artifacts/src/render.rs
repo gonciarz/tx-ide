@@ -73,8 +73,9 @@ pub fn render_artifacts(
 }
 
 /// Metadata + the full touch log; `dirty`, `resolved_group`, `worktree_present` (a diff's
-/// worktree still exists) and `pending` (close steps waiting on views) are computed by the
-/// caller.
+/// worktree still exists), `url` (an html page's) and `pending` (close steps waiting on views)
+/// are computed by the caller.
+#[allow(clippy::too_many_arguments)]
 pub fn render_artifact_show(
     artifact: &Artifact,
     dirty: bool,
@@ -82,6 +83,7 @@ pub fn render_artifact_show(
     now: f64,
     resolved_group: &str,
     worktree_present: Option<bool>,
+    url: Option<&str>,
     pending: &[String],
 ) -> String {
     let working = if dirty {
@@ -113,6 +115,11 @@ pub fn render_artifact_show(
         format!("{}  ({})", artifact.display_name(), artifact.id),
         format!("  kind:       {kind}"),
         format!("  filename:   {}", artifact.filename),
+    ];
+    if let Some(url) = url {
+        lines.push(format!("  url:        {url}"));
+    }
+    lines.extend([
         format!("  created:    {} ago", reltime(created, now)),
         format!(
             "  updated:    {} ago",
@@ -121,7 +128,7 @@ pub fn render_artifact_show(
         format!("  group:      {group}"),
         format!("  revisions:  {}", artifact.history().len()),
         format!("  working:    {working}"),
-    ];
+    ]);
     if artifact.archived {
         lines.push("  archived:   yes (hidden from prefix+A and ls)".into());
     }
@@ -177,7 +184,16 @@ mod tests {
 
     #[test]
     fn show_lists_every_touch() {
-        let text = render_artifact_show(&artifact(), true, &HashMap::new(), NOW, "feat", None, &[]);
+        let text = render_artifact_show(
+            &artifact(),
+            true,
+            &HashMap::new(),
+            NOW,
+            "feat",
+            None,
+            None,
+            &[],
+        );
         assert_eq!(
             text,
             "plan.md  (0123456789abcdef)\n  kind:       document\n  filename:   plan.md\n  \

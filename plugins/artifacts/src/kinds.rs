@@ -16,7 +16,8 @@
 //! A diff whose worktree is gone is opened in a temporary detached worktree at `base` (made from
 //! the repository recorded at create, else a sibling checkout of the gone worktree, one per
 //! open) with the patch applied; `close` removes it. When no checkout of the repository can be
-//! found, the patch itself is opened as text. Any other kind is opened by the plugin that
+//! found, the patch itself is opened as text. An html page is a document that opens in the
+//! browser on its working copy's `file://` URL ([`open_in_browser`]) instead of a view. Any other kind is opened by the plugin that
 //! registers the verb named after it.
 
 use std::ffi::OsStr;
@@ -47,6 +48,8 @@ pub enum KindError {
         dir: PathBuf,
         detail: String,
     },
+    #[error("opening {url} in the browser: {detail}")]
+    Browser { url: String, detail: String },
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -114,7 +117,7 @@ fn diffview_arguments(base: &str, current: &Path) -> Vec<String> {
 pub fn view_suffix(kind: &Kind) -> &'static str {
     match kind {
         Kind::Diff { .. } => "-diff",
-        Kind::Document { .. } | Kind::Other { .. } => "",
+        Kind::Document { .. } | Kind::Html | Kind::Other { .. } => "",
     }
 }
 
@@ -161,7 +164,7 @@ fn rev_parse(worktree: &Path, reference: &str) -> Result<String, KindError> {
 /// The kind's content at create: a document's source file, a diff's patch.
 pub fn create_content(kind: &Kind, source: Option<&Path>) -> Result<Vec<u8>, KindError> {
     match kind {
-        Kind::Document { .. } | Kind::Other { .. } => {
+        Kind::Document { .. } | Kind::Html | Kind::Other { .. } => {
             let source = source.expect("a document is created from a file");
             fs::read(source).map_err(io_at(source))
         }
@@ -172,7 +175,7 @@ pub fn create_content(kind: &Kind, source: Option<&Path>) -> Result<Vec<u8>, Kin
 /// Derived content brought up to date: a diff's patch. A document is edited in place (`None`).
 pub fn refresh(kind: &Kind) -> Result<Option<Vec<u8>>, KindError> {
     match kind {
-        Kind::Document { .. } | Kind::Other { .. } => Ok(None),
+        Kind::Document { .. } | Kind::Html | Kind::Other { .. } => Ok(None),
         Kind::Diff { worktree, base, .. } => patch(worktree, base).map(Some),
     }
 }
@@ -207,6 +210,38 @@ pub fn patch(worktree: &Path, base: &str) -> Result<Vec<u8>, KindError> {
         out.extend_from_slice(&output.stdout);
     }
     Ok(out)
+}
+
+/// The `file://` URL of a working copy, its path percent-encoded outside the unreserved
+/// characters and `/`.
+pub fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+/// Open `url` with the browser opener (`tx_client::browser`), waiting for the opener to exit.
+/// Its stderr is discarded rather than piped: a browser the opener starts inherits the pipe, and
+/// reading it would wait for that browser to quit.
+pub fn open_in_browser(url: &str) -> Result<(), KindError> {
+    let failed = |detail: String| KindError::Browser {
+        url: url.to_owned(),
+        detail,
+    };
+    let status = tx_client::browser::command(url)
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| failed(error.to_string()))?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(failed(format!("the opener {status}")))
 }
 
 /// Open a document or a saved patch directly, without creating a checkout.
@@ -425,6 +460,18 @@ mod tests {
             }
         );
         assert_eq!(view_suffix(&kind), "");
+    }
+
+    #[test]
+    fn file_urls_encode_what_a_url_cannot_hold() {
+        assert_eq!(
+            file_url(Path::new("/data/a1/current.html")),
+            "file:///data/a1/current.html"
+        );
+        assert_eq!(
+            file_url(Path::new("/my data/é#1/current.html")),
+            "file:///my%20data/%C3%A9%231/current.html"
+        );
     }
 
     #[test]

@@ -34,7 +34,7 @@ const OPTIONAL_ARTIFACT_KEYS: [&str; 2] = ["kind", "archived"];
 const TOUCH_KEYS: [&str; 4] = ["session_id", "at", "rev", "changes"];
 
 /// What an artifact is, with the structured facts its kind needs. The plugin derives the open
-/// behaviour of a document and a diff from this in code; any other kind is opened by convention
+/// behaviour of a document, a diff and an html page from this in code; any other kind is opened by convention
 /// through the verb named after it (`tx <kind> open <id>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -51,6 +51,9 @@ pub enum Kind {
         #[serde(default)]
         repository: Option<PathBuf>,
     },
+    /// A hand-edited HTML page, versioned like a document; it opens in the browser on its
+    /// working copy rather than in a view.
+    Html,
     /// A kind another plugin owns; `facts` are its subfields, kept as written.
     #[serde(untagged)]
     Other {
@@ -61,11 +64,12 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The kind's name: `document`, `diff`, or the other plugin's word.
+    /// The kind's name: `document`, `diff`, `html`, or the other plugin's word.
     pub fn name(&self) -> &str {
         match self {
             Self::Document { .. } => "document",
             Self::Diff { .. } => "diff",
+            Self::Html => "html",
             Self::Other { kind, .. } => kind,
         }
     }
@@ -78,7 +82,7 @@ impl Kind {
     pub fn worktree(&self) -> Option<&Path> {
         match self {
             Self::Diff { worktree, .. } => Some(worktree),
-            Self::Document { .. } | Self::Other { .. } => None,
+            Self::Document { .. } | Self::Html | Self::Other { .. } => None,
         }
     }
 
@@ -594,6 +598,7 @@ mod tests {
                 base: "b28bae8af3042e3e".into(),
                 repository: Some("/w/main/.git".into()),
             },
+            Kind::Html,
             Kind::Other {
                 kind: "tour".into(),
                 facts: json!({"worktree": "/w/tree", "stops": "stops.lua"})
@@ -619,6 +624,11 @@ mod tests {
             let back = Artifact::from_value(&value).unwrap();
             assert_eq!(back, artifact, "{kind:?}");
         }
+        assert_eq!(
+            serde_json::to_value(&Kind::Html).unwrap(),
+            json!({"kind": "html"})
+        );
+        assert_eq!(Kind::Html.describe(), "html");
         let tour: Kind = serde_json::from_value(json!({"kind": "tour", "stops": "s.lua"})).unwrap();
         assert_eq!(tour.name(), "tour");
         assert_eq!(tour.describe(), "tour");

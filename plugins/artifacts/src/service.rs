@@ -560,6 +560,19 @@ impl ArtifactService {
         Ok((artifact, opened))
     }
 
+    /// The `file://` URL of an html artifact's working copy.
+    pub fn url(&self, artifact: &Artifact) -> String {
+        kinds::file_url(&self.files.current_path(artifact))
+    }
+
+    /// Open an html artifact's working copy in the browser and log the open; the URL opened.
+    pub fn open_in_browser(&self, artifact: &Artifact, session_id: &str) -> Result<String> {
+        let url = self.url(artifact);
+        kinds::open_in_browser(&url)?;
+        self.opened(&artifact.id, session_id)?;
+        Ok(url)
+    }
+
     // ----- close steps ---------------------------------------------------------------------
 
     fn cleanup_path(&self, artifact: &Artifact) -> PathBuf {

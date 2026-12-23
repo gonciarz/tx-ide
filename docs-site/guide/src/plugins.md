@@ -350,7 +350,10 @@ Tier `extra`; it ships as a bundle (`plugins/tutor/plugin.yaml`) and runs as the
 keeps durable, versioned deliverables under `<data>/plugins/artifacts/`. A `document` opens in an
 editor process using `plugins.artifacts.settings.editor`. A `diff` opens in Diffview, rebuilding
 a temporary checkout if necessary. Without the nvim runtime or Diffview, or when using
-another editor, it opens the saved patch as text. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
+another editor, it opens the saved patch as text. An `html` page (`artifact create page.html --kind
+html`) opens in the browser on its working copy's `file://` URL, through `$TX_OPEN` when set, else
+`open` on macOS and `xdg-open` elsewhere; it has no view, so in prefix+A Enter, a and p all open the
+browser. Any other kind is opened by the plugin whose verb is named after it, as `<kind> open <id>`:
 a `tour` by `tour`, run as that plugin's program where it is a bundle. `group` reads or sets a
 session's effort group. prefix+A lists the artifacts an agent touched, plus its parent and
 children, in a popup that fits the pane it was pressed in (a pane too small for it gets the popup

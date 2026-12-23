@@ -15,6 +15,8 @@
 //! session: the artifact's most recent live non-`user` toucher, else its creator, else the view's
 //! parent agent; in another view, to its parent agent.
 
+use std::fmt::Display;
+
 use tx_client::remote::{
     RemoteAgentArtifacts, RemoteArtifactSummary, parse_remote_artifact_bound, proxy_session_name,
     remote_artifact_bound,
@@ -30,6 +32,7 @@ use tx_client::views::{
 use tx_core::{Agent, AgentId, LlmEngineState, TxCore, VerbError, VerbIo};
 
 use crate::artifact::{Artifact, Kind, USER_ACTOR};
+use crate::kinds;
 use crate::picker::{self, CHROME_ROWS, HINT, Item, row_label, visible_width};
 use crate::render::{actor_label, updated_at};
 use crate::service::ArtifactService;
@@ -807,6 +810,12 @@ impl Nav<'_> {
             None if show == Show::Focus => return Ok(self.not_open(client, artifact_id)),
             None => {
                 let artifact = self.artifacts.require(artifact_id).map_err(failed)?;
+                if artifact.kind == Kind::Html {
+                    let opened = self
+                        .artifacts
+                        .open_in_browser(&artifact, &record.id.to_string());
+                    return Ok(self.browser_opened(client, opened));
+                }
                 if let Kind::Other { kind, .. } = &artifact.kind {
                     let Some(shown) =
                         self.open_by_convention(client, kind, artifact_id, &record.tags)?
@@ -876,6 +885,11 @@ impl Nav<'_> {
                             }
                         },
                     };
+                if fetched.kind == Kind::Html.name() {
+                    let url = kinds::file_url(&fetched.local_path);
+                    let opened = kinds::open_in_browser(&url).map(|()| url);
+                    return Ok(self.browser_opened(client, opened));
+                }
                 let tags = self.remote_agent_tags(host, agent);
                 views::open_remote(
                     self.core,
@@ -890,6 +904,18 @@ impl Nav<'_> {
             }
         };
         self.show_with_owner(Some(agent), client, pane, show, &shown)
+    }
+
+    /// An html artifact has no view to show: report the URL the browser was given, or why the
+    /// opener failed, on the client's status line.
+    fn browser_opened(&self, client: &str, opened: Result<String, impl Display>) -> i32 {
+        let (message, code) = match opened {
+            Ok(url) => (format!("opened in the browser: {url}"), 0),
+            Err(error) => (error.to_string(), 1),
+        };
+        self.ui
+            .display_status(client, &format!("{}: {message}", self.label()));
+        code
     }
 
     fn remote_agent_tags(&self, host: &str, agent: &str) -> Vec<String> {

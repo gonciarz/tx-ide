@@ -19,10 +19,14 @@ use crate::service::{ArtifactError, ArtifactService};
 use crate::views::{self, Opener};
 use crate::{PLUGIN_ID, service};
 
-const HELP_ROWS: [(&str, &str); 15] = [
+const HELP_ROWS: [(&str, &str); 16] = [
     (
         "create <file> [--title T] [--group G] [--kind document]",
         "register a new document from a file",
+    ),
+    (
+        "create <file.html> --kind html [--title T] [--group G]",
+        "register a self-contained HTML page that opens in the browser",
     ),
     (
         "create --kind diff [--title T] [--cwd W] [--base SHA]",
@@ -50,9 +54,12 @@ const HELP_ROWS: [(&str, &str); 15] = [
     ),
     (
         "open <id> [--tag T] [--cwd D]",
-        "document/diff: an nvim process bound to the artifact (reuses an open one); else `tx <kind> open`",
+        "document/diff: an nvim process bound to the artifact (reuses an open one); html: the browser; else `tx <kind> open`",
     ),
-    ("path [<id>]", "print the artifact directory (or the store root when omitted)"),
+    (
+        "path [<id>]",
+        "print the artifact directory (or the store root when omitted)",
+    ),
     (
         "archive <id>",
         "hide a finished artifact from prefix+A and ls (content kept)",
@@ -286,7 +293,7 @@ impl Ctx<'_, '_> {
         let group = args.option("group").map(str::to_owned);
         let actor = self.artifacts.actor().to_owned();
         match args.option("kind").unwrap_or("document") {
-            "document" => {
+            kind @ ("document" | "html") => {
                 let [file] = try_outcome!(positionals(&args, 1, 0)) else {
                     unreachable!("one positional");
                 };
@@ -302,15 +309,41 @@ impl Ctx<'_, '_> {
                 let content = read_file(path)?;
                 let filename = path
                     .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
+                    .expect("a file has a name")
+                    .to_string_lossy()
+                    .into_owned();
+                let kind = if kind == "html" {
+                    let extension = path
+                        .extension()
+                        .map(|extension| extension.to_string_lossy());
+                    if !extension.is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("html")
+                            || extension.eq_ignore_ascii_case("htm")
+                    }) {
+                        return Ok(Outcome::Usage(format!(
+                            "an html artifact is a .html or .htm file, not {filename}"
+                        )));
+                    }
+                    Kind::Html
+                } else {
+                    Kind::Document {
+                        file: filename.clone(),
+                    }
+                };
                 let artifact = try_outcome!(
                     self.artifacts
-                        .create(&actor, &content, title, filename, group)
+                        .create_with_kind(&actor, kind, &content, title, filename, group)
                 );
-                self.print(&format!(
-                    "Created artifact {} ({})",
-                    artifact.id, artifact.filename
-                ))?;
+                let created = if artifact.kind == Kind::Html {
+                    format!(
+                        "Created html artifact {} ({})",
+                        artifact.id,
+                        self.artifacts.url(&artifact)
+                    )
+                } else {
+                    format!("Created artifact {} ({})", artifact.id, artifact.filename)
+                };
+                self.print(&created)?;
             }
             "diff" => {
                 try_outcome!(positionals(&args, 0, 0));
@@ -335,7 +368,7 @@ impl Ctx<'_, '_> {
             }
             other => {
                 return Ok(Outcome::Usage(format!(
-                    "unknown kind '{other}' (document or diff; another kind is created by its own \
+                    "unknown kind '{other}' (document, diff or html; another kind is created by its own \
                      plugin, `tx {other} create`)"
                 )));
             }
@@ -596,6 +629,7 @@ impl Ctx<'_, '_> {
             .into_iter()
             .map(|(view, cleanup)| format!("view {view}: {}", cleanup.describe()))
             .collect();
+        let url = (artifact.kind == Kind::Html).then(|| self.artifacts.url(&artifact));
         let text = render_artifact_show(
             &artifact,
             dirty,
@@ -603,6 +637,7 @@ impl Ctx<'_, '_> {
             tx_core::events::now(),
             &resolved,
             worktree_present,
+            url.as_deref(),
             &pending,
         );
         self.print(&text)?;
@@ -665,6 +700,22 @@ impl Ctx<'_, '_> {
         if let Kind::Other { kind, .. } = &artifact.kind {
             let kind = kind.clone();
             return self.open_by_convention(&kind, &artifact_id);
+        }
+        if artifact.kind == Kind::Html {
+            if args.option("tag").is_some() || args.option("cwd").is_some() {
+                return Ok(Outcome::Usage(
+                    "--tag and --cwd belong to a view; an html artifact opens in the browser"
+                        .into(),
+                ));
+            }
+            let url = try_outcome!(
+                self.artifacts
+                    .open_in_browser(&artifact, self.artifacts.actor())
+            );
+            self.print(&format!(
+                "Opened html artifact {artifact_id} in the browser ({url})"
+            ))?;
+            return Ok(Outcome::Code(0));
         }
         let tags = match args.option("tag") {
             Some(raw) => {

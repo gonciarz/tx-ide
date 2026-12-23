@@ -41,9 +41,10 @@ gives its own name.
 
 ## Delivery
 
-Core types the envelope into the pane with `tmux send-keys -l` (literal, with a trailing `;`
-escaped so tmux cannot read it as a command separator), waits 300 ms so the engine registers the
-text as input rather than a shortcut, then presses Enter. The whole delivery holds the target's
+Core pastes the envelope into the pane through a private tmux buffer (`paste-buffer -p`), waits
+300 ms so the engine registers the text as input rather than a shortcut, then presses Enter. An
+engine that turned bracketed paste on gets the text between paste markers, so a long message stays
+one input however many reads the terminal splits it into. The whole delivery holds the target's
 lock, so two senders never interleave keystrokes. The receipt means "submitted": not read, not
 completed, not retried. The pause is the main throughput limit, roughly three messages a second
 per recipient. The message also lands in `log.jsonl` as a `message-sent` event; a plugin can be handed the same events through `on-event` (see [Writing plugins](writing-plugins.md#an-event-sink-on-event)).

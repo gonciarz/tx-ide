@@ -96,8 +96,8 @@ to `cwd`, refusing anything that escapes it), then starts `program args…` with
 - `Exited` and `Stopped` are terminal. Reads never touch tmux. `list-sessions` is the only
   liveness signal; any failure of it other than "no server" is `InspectionFailed`, and the
   operation writes nothing.
-- Messages are typed verbatim (`send-keys -l`, trailing `;` handled), then `Enter` after a
-  300 ms pause. The whole delivery holds `<id>.lock`, so concurrent senders never interleave.
+- Messages are pasted verbatim (`paste-buffer -p`: bracketed when the engine asks for it), then
+  `Enter` after a 300 ms pause. The whole delivery holds `<id>.lock`, so concurrent senders never interleave.
 - A corrupt, misnamed or non-UTF-8 record file fails `list_agents` by file name instead of
   being hidden. FIFOs, directories and sockets named `*.json` are ignored.
 

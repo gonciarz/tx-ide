@@ -11,7 +11,7 @@ verbs:
     bin: tx-remote
     args: [remote]
   - name: _remote-proxy
-    usage: "_remote-proxy <host> <agent>   local tmux stdio proxy for a remote agent (internal)"
+    usage: "_remote-proxy <host> <agent> <agent_id>   local tmux stdio proxy for a remote agent (internal)"
     bin: tx-remote
     args: [_remote-proxy]
   - name: _remote-sync

@@ -294,7 +294,9 @@ fragment asks `_label-program` once, when the server's configuration loads, and 
 program for the border label directly, not through `tx`.
 
 **`kill`**: `kill <name>` stops an agent through core, closes a program or closes a view by name.
-Prefix+X asks for confirmation before stopping the active process and protects views.
+Given the local proxy of a remote agent, it stops the agent on its host.
+Prefix+X asks for confirmation before stopping the active process and protects views. An error
+stays in the pane until you press `q`.
 Tier `core`; its program is `tx-kill`.
 
 **`nuke`**: `nuke` starts the IDE again from scratch: every running agent is stopped through

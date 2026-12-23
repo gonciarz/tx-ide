@@ -1,10 +1,12 @@
 //! tx-core plugin `kill`: prefix+X confirms, then runs `tx kill` on the session in the active
 //! pane. `tx kill <name>` kills an agent's tmux session through core (the record is marked
 //! ended first), or a view's under the views guard (never an agent's tmux session behind core's
-//! back). Publishes `keys/kill.tmux` and its helper script.
+//! back). A remote agent's local proxy stands for its agent, which is stopped on its host.
+//! Publishes `keys/kill.tmux` and its helper script.
 
 use std::sync::Arc;
 
+use tx_client::remote;
 use tx_client::tmux::Ui;
 use tx_client::views::{self, ViewError};
 use tx_core::{AgentId, CoreError, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
@@ -56,21 +58,29 @@ impl Verb for Kill {
             let _ = writeln!(io.stderr, "usage: tx kill <name>");
             return Ok(2);
         };
-        if tx_client::remote::split_target(token).is_some() {
-            tx_client::remote::stop_agent(core, token).map_err(VerbError::Failed)?;
-            write_out(io, &format!("Killed '{token}'\n"))?;
-            return Ok(0);
-        }
-        let name = match resolve_or_not_found(core, token)? {
-            Some(id) => core.stop_agent(&id)?.name,
-            None => match views::close(&Ui::from_core(core), token) {
-                Ok(()) => token.clone(),
-                Err(ViewError::NotFound(_) | ViewError::NotAView(_)) => {
-                    let _ = writeln!(io.stderr, "session '{token}' not found");
-                    return Ok(1);
-                }
-                Err(error) => return Err(VerbError::Failed(error.to_string())),
-            },
+        let ui = Ui::from_core(core);
+        let name = if let Some(target) = remote::proxy_target(&ui, token) {
+            remote::stop_agent(core, &target).map_err(VerbError::Failed)?;
+            // Stopping finds proxies by agent id, which one opened by an older tx has not got.
+            if ui.has_session(token) {
+                views::close(&ui, token).map_err(|error| VerbError::Failed(error.to_string()))?;
+            }
+            token.clone()
+        } else if remote::split_target(token).is_some() {
+            remote::stop_agent(core, token).map_err(VerbError::Failed)?;
+            token.clone()
+        } else {
+            match resolve_or_not_found(core, token)? {
+                Some(id) => core.stop_agent(&id)?.name,
+                None => match views::close(&ui, token) {
+                    Ok(()) => token.clone(),
+                    Err(ViewError::NotFound(_) | ViewError::NotAView(_)) => {
+                        let _ = writeln!(io.stderr, "session '{token}' not found");
+                        return Ok(1);
+                    }
+                    Err(error) => return Err(VerbError::Failed(error.to_string())),
+                },
+            }
         };
         write_out(io, &format!("Killed '{name}'\n"))?;
         Ok(0)

@@ -777,8 +777,28 @@ pub fn repository_at(repository: &Path) -> PathBuf {
     repository.to_path_buf()
 }
 
-impl Drop for Cli {
-    fn drop(&mut self) {
+impl Cli {
+    /// Ends the sandbox's servers and the programs that detached from them, and waits until they
+    /// are gone. For a test with stand-in executables: a program that outlives the sandbox finds
+    /// the real ones on its PATH.
+    pub fn end_background_programs(&self) {
+        self.kill_servers();
+        let sandbox = self.dir.path().to_string_lossy().into_owned();
+        let _ = Command::new("pkill").args(["-f", &sandbox]).status();
+        let ended = self.wait_for(10, || {
+            let running = Command::new("pgrep")
+                .args(["-f", &sandbox])
+                .output()
+                .unwrap();
+            running.stdout.is_empty()
+        });
+        assert!(
+            ended || std::thread::panicking(),
+            "programs of {sandbox} still run"
+        );
+    }
+
+    fn kill_servers(&self) {
         for sock in [self.state().join("tmux.sock"), self.outer_sock()] {
             let _ = Command::new("tmux")
                 .arg("-S")
@@ -786,6 +806,12 @@ impl Drop for Cli {
                 .arg("kill-server")
                 .output();
         }
+    }
+}
+
+impl Drop for Cli {
+    fn drop(&mut self) {
+        self.kill_servers();
     }
 }
 

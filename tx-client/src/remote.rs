@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tx_core::{Agent, AgentId, TxCore, validate_remote_name};
 
 use crate::tmux::Ui;
-use crate::views;
+use crate::views::{self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION};
 
 pub const REMOTE_VERB: &str = "remote";
 pub const REMOTE_SYNC_VERB: &str = "_remote-sync";
@@ -1356,6 +1356,16 @@ pub fn send_message(core: &TxCore, target: &str, text: &str) -> Result<(), Strin
         return Err("remote plugin is not active".to_owned());
     }
     run_remote_verb(core, &["send", target, "--", text]).map(drop)
+}
+
+/// The `<host>:<agent>` target of the agent behind the local proxy `session`; `None` when it is
+/// not a proxy. By id where the proxy has one, since the agent may have been renamed.
+pub fn proxy_target(ui: &Ui, session: &str) -> Option<String> {
+    let host = ui.session_option(session, REMOTE_HOST_OPTION)?;
+    let agent = ui
+        .session_option(session, REMOTE_AGENT_ID_OPTION)
+        .or_else(|| ui.session_option(session, REMOTE_AGENT_OPTION))?;
+    Some(format!("{host}:{agent}"))
 }
 
 /// Stops `<host>:<agent>` on its remote host through `tx remote stop`, which also closes its

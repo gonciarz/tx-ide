@@ -1,4 +1,4 @@
-//! Thin zero-VT local tmux pane proxy (`tx _remote-proxy <host> <agent>`).
+//! Thin zero-VT local tmux pane proxy (`tx _remote-proxy <host> <agent> <agent id>`).
 //!
 //! Hydrates history + visible screen + cursor + alt-screen once via remote `tmux -C`, streams raw
 //! `%output` bytes straight to local tmux stdout, forwards raw stdin via chunked `send-keys -H`,
@@ -237,18 +237,24 @@ pub fn close_when_unattached(ui: &Ui, agent_ids: &BTreeSet<&str>) {
     }
 }
 
+/// Takes back [`close_when_unattached`] for a proxy whose agent runs again.
+fn keep_when_unattached(ui: &Ui, session: &str) {
+    ui.quiet(&[
+        "set-option",
+        "-u",
+        "-t",
+        &format!("={session}:"),
+        "destroy-unattached",
+    ]);
+}
+
 /// Closes this proxy when its host confirms that the agent ended. An agent whose program exits by
 /// itself is only marked ended once something asks for it, so no event announces it.
-fn close_if_agent_ended(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) {
-    let ui = Ui::from_core(core);
-    let session = crate::proxy_session_name(host_name, agent);
-    let Some(agent_id) = ui.session_option(&session, REMOTE_AGENT_ID_OPTION) else {
-        return;
-    };
-    let ended = ssh::show_agent(host_name, host, &agent_id)
+fn close_if_agent_ended(core: &TxCore, host_name: &str, host: &RemoteHost, agent_id: &str) {
+    let ended = ssh::show_agent(host_name, host, agent_id)
         .is_ok_and(|record| record.state == LlmEngineState::Ended);
     if ended {
-        close_when_unattached(&ui, &BTreeSet::from([agent_id.as_str()]));
+        close_when_unattached(&Ui::from_core(core), &BTreeSet::from([agent_id]));
     }
 }
 
@@ -258,8 +264,15 @@ enum SessionEnd {
 }
 
 /// Runs the local proxy loop for `host_name:agent` until the user explicitly closes it (`q` /
-/// `Ctrl-D` while disconnected) or local stdin closes.
-pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Result<i32, String> {
+/// `Ctrl-D` while disconnected) or local stdin closes. Connects by `agent_id`, so that a reconnect
+/// follows a rename and never reaches another agent that took the name.
+pub fn run(
+    core: &TxCore,
+    host_name: &str,
+    host: &RemoteHost,
+    agent: &str,
+    agent_id: &str,
+) -> Result<i32, String> {
     let stdin_fd = io::stdin().as_raw_fd();
     let stdout_fd = io::stdout().as_raw_fd();
     let _raw_guard = RawTerminal::enter(stdin_fd).map_err(|error| format!("termios: {error}"))?;
@@ -275,6 +288,7 @@ pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Re
             host_name,
             host,
             agent,
+            agent_id,
             stdin_fd,
             stdout_fd,
             &winch_pipe,
@@ -305,7 +319,7 @@ pub fn run(core: &TxCore, host_name: &str, host: &RemoteHost, agent: &str) -> Re
         }
         announced = true;
         if state_label == "ended" {
-            close_if_agent_ended(core, host_name, host, agent);
+            close_if_agent_ended(core, host_name, host, agent_id);
         }
         let mut decision = wait_for_reconnect_or_close(stdin_fd, retry_after);
         retry_delay = (retry_delay * 2).min(LONGEST_RETRY_DELAY);
@@ -387,12 +401,13 @@ fn connect_and_stream(
     host_name: &str,
     host: &RemoteHost,
     agent: &str,
+    agent_id: &str,
     stdin_fd: RawFd,
     stdout_fd: RawFd,
     winch_pipe: &WinchPipe,
     clear_existing: bool,
 ) -> Result<SessionEnd, String> {
-    let location = match ssh::where_agent(host_name, host, agent) {
+    let location = match ssh::where_agent(host_name, host, agent_id) {
         Ok(location) => location,
         Err(error @ ssh::SshError::Unreachable { .. }) => {
             return Ok(SessionEnd::Disconnected(error.to_string()));
@@ -573,6 +588,10 @@ fn stream_child(
         write_all_stdout(&chunk).map_err(|error| format!("stdout: {error}"))?;
     }
     set_local_state(core, host_name, agent, "connected");
+    keep_when_unattached(
+        &Ui::from_core(core),
+        &crate::proxy_session_name(host_name, agent),
+    );
     tx_client::remote::ensure_artifact_watcher(core, host_name);
     if tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none() {
         tx_client::remote::trigger_artifacts_refresh(core, host_name, Some(agent));

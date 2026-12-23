@@ -48,7 +48,7 @@ subcommands:
   send [--via <name> | --from-agent <name>] <host>:<agent> [--] <text...>
                                                  send a message to a remote agent
   interrupt <host>:<agent>                       interrupt a remote agent's turn
-  stop <host>:<agent>                            stop a remote agent on its host
+  stop <host>:<agent>                            stop a remote agent on its host and close its proxy
   disconnect <host>                              close the SSH control connection for <host>
 ";
 
@@ -101,16 +101,16 @@ impl Verb for RemoteProxyVerb {
     }
 
     fn usage(&self) -> &'static str {
-        "_remote-proxy <host> <agent>   local tmux stdio proxy for a remote agent (internal)"
+        "_remote-proxy <host> <agent> <agent_id>   local tmux stdio proxy for a remote agent (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [host_name, agent] = argv else {
-            let _ = writeln!(io.stderr, "usage: tx _remote-proxy <host> <agent>");
+        let [host_name, agent, agent_id] = argv else {
+            let _ = writeln!(io.stderr, "usage: tx _remote-proxy <host> <agent> <agent_id>");
             return Ok(2);
         };
         let host = resolve_enabled_host(core, host_name)?;
-        proxy::run(core, host_name, &host, agent).map_err(VerbError::Failed)
+        proxy::run(core, host_name, &host, agent, agent_id).map_err(VerbError::Failed)
     }
 }
 
@@ -778,7 +778,7 @@ fn open_remote_agent(
         if record.state == LlmEngineState::Ended {
             return Err(VerbError::Failed(format!("{target_token} is not running")));
         }
-        let argv = tx_argv(core, &["_remote-proxy", host_name, agent]);
+        let argv = tx_argv(core, &["_remote-proxy", host_name, agent, record.id.as_str()]);
         let remote_tag = host.effective_tag(host_name);
         let working_directory = core.config().directories.data.clone();
         views::open(
@@ -802,7 +802,6 @@ fn open_remote_agent(
             (REMOTE_AGENT_OPTION, agent),
             (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
             (REMOTE_TAG_OPTION, remote_tag.as_str()),
-            (REMOTE_STATE_OPTION, "connecting"),
             ("@tx-name", display_name.as_str()),
         ] {
             ui.set_session_option(&session, option, value)
@@ -1021,14 +1020,18 @@ fn stop_remote_agent(
     let Some((host_name, host, agent)) = resolve_single_target(core, io, argv, "stop")? else {
         return Ok(2);
     };
-    let agent_id = ssh::show_agent(host_name, &host, agent)
-        .map_err(|error| VerbError::Failed(error.to_string()))?
-        .id;
-    let status = forward_verb(core, io, host_name, &host, &["stop", agent_id.as_str()])?;
-    if status == 0 {
-        proxy::close(&Ui::from_core(core), agent_id.as_str());
+    let record = ssh::show_agent(host_name, &host, agent)
+        .map_err(|error| VerbError::Failed(error.to_string()))?;
+    if record.state == LlmEngineState::Ended {
+        let _ = writeln!(io.stdout, "{}\tended", record.id);
+    } else {
+        let status = forward_verb(core, io, host_name, &host, &["stop", record.id.as_str()])?;
+        if status != 0 {
+            return Ok(status);
+        }
     }
-    Ok(status)
+    proxy::close(&Ui::from_core(core), record.id.as_str());
+    Ok(0)
 }
 
 fn forward_verb(

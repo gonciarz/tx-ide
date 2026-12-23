@@ -20,5 +20,8 @@ libc.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+tx-tests.workspace = true
+
 [lints]
 workspace = true

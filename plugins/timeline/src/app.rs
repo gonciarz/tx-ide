@@ -369,8 +369,30 @@ impl App {
         })
     }
 
-    /// All filtered lanes in each group, ordered with resolved outline levels (before folding).
-    fn group_lane_levels(&self) -> Vec<(usize, Vec<(usize, u8)>)> {
+    /// Whether every filter in effect (window, system, idle, ended, host, search) lets `lane` show.
+    fn lane_shown(&self, lane: &Lane) -> bool {
+        let latest = lane
+            .activities
+            .iter()
+            .map(|span| span.end)
+            .fold(lane.b, f64::max);
+        let in_window = latest >= self.observation_start() && lane.a <= self.now;
+        (in_window || (!self.settings.hide_inactive && lane.live))
+            && (self.show_sys || lane.hub() || !lane.sys)
+            && (!self.hide_idle || !self.lane_dim(lane))
+            && (!self.settings.hide_ended || lane.live)
+            && self
+                .host_filter
+                .as_deref()
+                .is_none_or(|host| lane.host_label() == host)
+            && self.lane_matches(lane)
+    }
+
+    /// The `included` lanes of each group, ordered with resolved outline levels (before folding).
+    fn group_lane_levels(
+        &self,
+        included: impl Fn(&Lane) -> bool,
+    ) -> Vec<(usize, Vec<(usize, u8)>)> {
         let mut groups = Vec::new();
         for (group_index, group) in self.payload.groups.iter().enumerate() {
             let lanes: Vec<usize> = self
@@ -378,27 +400,7 @@ impl App {
                 .lanes
                 .iter()
                 .enumerate()
-                .filter(|(_, lane)| lane.group == group.key)
-                .filter(|(_, lane)| {
-                    if !self.settings.hide_inactive && lane.live {
-                        return true;
-                    }
-                    let latest = lane
-                        .activities
-                        .iter()
-                        .map(|span| span.end)
-                        .fold(lane.b, f64::max);
-                    latest >= self.observation_start() && lane.a <= self.now
-                })
-                .filter(|(_, lane)| self.show_sys || lane.hub() || !lane.sys)
-                .filter(|(_, lane)| !self.hide_idle || !self.lane_dim(lane))
-                .filter(|(_, lane)| !self.settings.hide_ended || lane.live)
-                .filter(|(_, lane)| {
-                    self.host_filter
-                        .as_deref()
-                        .is_none_or(|host| lane.host_label() == host)
-                })
-                .filter(|(_, lane)| self.lane_matches(lane))
+                .filter(|(_, lane)| lane.group == group.key && included(lane))
                 .map(|(index, _)| index)
                 .collect();
             if !lanes.is_empty() {
@@ -515,7 +517,7 @@ impl App {
     pub fn rows(&self) -> Vec<RowItem> {
         let searching = !self.search.is_empty();
         let mut items = Vec::new();
-        for (group_index, lanes) in self.group_lane_levels() {
+        for (group_index, lanes) in self.group_lane_levels(|lane| self.lane_shown(lane)) {
             items.push(RowItem::Group {
                 index: group_index,
                 total: lanes.len(),
@@ -799,10 +801,11 @@ impl App {
         })
     }
 
-    fn cursor_group_lanes(&self) -> Option<CursorGroup> {
+    /// The `included` lanes of the cursor lane's group, and where the cursor lane sits in them.
+    fn cursor_group_lanes(&self, included: impl Fn(&Lane) -> bool) -> Option<CursorGroup> {
         let cursor = self.cursor?;
         let (group, lanes) = self
-            .group_lane_levels()
+            .group_lane_levels(included)
             .into_iter()
             .find(|(_, lanes)| lanes.iter().any(|&(index, _)| index == cursor))?;
         let position = lanes.iter().position(|&(index, _)| index == cursor)?;
@@ -873,7 +876,7 @@ impl App {
             group: group_index,
             position: cursor_pos,
             mut lanes,
-        }) = self.cursor_group_lanes()
+        }) = self.cursor_group_lanes(|lane| self.lane_shown(lane))
         else {
             return;
         };
@@ -944,6 +947,10 @@ impl App {
 
     /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
     /// enforcing the strict outline guards.
+    ///
+    /// What is on screen decides the lane's level and what it can nest under. The unfiltered
+    /// outline, which may hold the lane at another level under a hidden session, gives the
+    /// nested sessions that shift with it (hidden ones too) and the order to save.
     fn step_cursor_level(&mut self, delta: i8) {
         let Some(row) = self.cursor_lane_row() else {
             return;
@@ -952,52 +959,76 @@ impl App {
         if new_level == row.level {
             return;
         }
-        let sid = self.payload.lanes[row.index].sid.clone();
         let target = self.payload.lanes[row.index].target();
-        if new_level > row.level {
-            let Some(previous) = self.previous_visible_in_group(row.index) else {
-                self.notice = Some(format!("{target}: no session above to nest under"));
-                return;
-            };
-            if previous.hidden_children > 0 && new_level > previous.level {
-                let parent_name = self.payload.lanes[previous.index].target();
-                self.notice =
-                    Some(format!("{target}: unfold {parent_name} first to nest under it"));
-                return;
-            }
-            if new_level > (previous.level + 1).min(MAX_LEVEL) {
-                self.notice = Some(format!(
-                    "{target}: cannot set level {new_level} directly below level {}",
-                    previous.level
-                ));
-                return;
-            }
-        } else if let Some(CursorGroup {
+        if new_level > row.level
+            && let Some(refusal) = self.nesting_refusal(row.index, new_level)
+        {
+            self.notice = Some(format!("{target}: {refusal}"));
+            return;
+        }
+        let Some(CursorGroup {
             group: group_index,
             position: cursor_pos,
             mut lanes,
-        }) = self.cursor_group_lanes()
+        }) = self.cursor_group_lanes(|_| true)
+        else {
+            return;
+        };
+        let unfiltered_level = lanes[cursor_pos].1;
+        let block_end = span_deeper(&lanes, cursor_pos + 1, unfiltered_level);
+        let shifted = |level: u8| level + new_level - unfiltered_level;
+        if let Some(&(too_deep, _)) = lanes[cursor_pos..block_end]
+            .iter()
+            .find(|&&(_, level)| shifted(level) > MAX_LEVEL)
         {
-            // Outdenting: drop this lane (and its deeper children) below any remaining siblings
-            // of its old parent so it never accidentally captures them.
-            let own_block_end = span_deeper(&lanes, cursor_pos + 1, row.level);
-            let parent_block_end = span_deeper(&lanes, own_block_end, new_level);
-            if parent_block_end > own_block_end {
-                for &(child_index, child_level) in &lanes[cursor_pos + 1..own_block_end] {
-                    let child_sid = &self.payload.lanes[child_index].sid;
-                    if self.identity.level_of(child_sid).is_some() {
-                        self.identity
-                            .set_level(child_sid, (child_level - 1).max(MIN_LEVEL));
-                    }
-                }
-                lanes[cursor_pos..parent_block_end].rotate_left(own_block_end - cursor_pos);
-                self.save_group_order(group_index, &lanes);
-            }
+            self.notice = Some(format!(
+                "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
+                self.outline_name(too_deep)
+            ));
+            return;
         }
-        self.identity.set_level(&sid, new_level);
+
+        for &(index, level) in &lanes[cursor_pos..block_end] {
+            self.identity
+                .set_level(&self.payload.lanes[index].sid, shifted(level));
+        }
+        // Outdenting: drop the block below any remaining siblings of its old parent so it never
+        // accidentally captures them.
+        let parent_block_end = span_deeper(&lanes, block_end, new_level);
+        if new_level < row.level && parent_block_end > block_end {
+            lanes[cursor_pos..parent_block_end].rotate_left(block_end - cursor_pos);
+            self.save_group_order(group_index, &lanes);
+        }
         self.identity_dirty = true;
         self.ensure_cursor_row_visible();
         self.status = Some(format!("{target}: level {new_level}"));
+    }
+
+    /// Why the visible lane above `lane` cannot take it in at `new_level`, if it can't.
+    fn nesting_refusal(&self, lane: usize, new_level: u8) -> Option<String> {
+        let Some(above) = self.previous_visible_in_group(lane) else {
+            return Some("no session above to nest under".to_owned());
+        };
+        if above.hidden_children > 0 && new_level > above.level {
+            let above_name = self.payload.lanes[above.index].target();
+            return Some(format!("unfold {above_name} first to nest under it"));
+        }
+        (new_level > above.level + 1).then(|| {
+            format!(
+                "cannot set level {new_level} directly below level {}",
+                above.level
+            )
+        })
+    }
+
+    /// The lane's name for a notice, marked when a filter or a fold keeps it off screen.
+    fn outline_name(&self, index: usize) -> String {
+        let name = self.payload.lanes[index].target();
+        if self.visible_lanes().contains(&index) {
+            name
+        } else {
+            format!("{name} (hidden)")
+        }
     }
 
     fn keep_cursor_visible(&mut self) {
@@ -1913,7 +1944,7 @@ mod tests {
         assert_eq!(app.identity.level_of("sid-second"), Some(2));
         assert!(app.notice.as_deref().unwrap().contains("cannot set level 3"));
 
-        // `third` below L2: `L` -> 2, `L` -> 3; outdenting `second` clamps `third` to 2.
+        // `third` below L2: `L` -> 2, `L` -> 3; outdenting `second` carries `third` to 2.
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
@@ -1945,6 +1976,186 @@ mod tests {
         app.cursor = Some(0);
         app.handle_key(KeyEvent::from(KeyCode::Char('h')));
         assert_eq!(app.visible_lanes(), vec![0, 3, 5, 1]);
+    }
+
+    /// Lanes `one`(0), `lead`(2), `worker`(3), `helper`(4) in alpha at levels 1, 1, 2, 3, all
+    /// stored; `two`(1) is alone in beta.
+    fn nested_app() -> App {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            lane("worker", "alpha", 30.0, 500.0),
+            lane("helper", "alpha", 40.0, 500.0),
+        ]);
+        let mut app = app_with(world);
+        app.identity.set_level("sid-worker", 2);
+        app.identity.set_level("sid-helper", 3);
+        app
+    }
+
+    fn visible_levels(app: &App) -> Vec<(usize, u8)> {
+        app.rows()
+            .into_iter()
+            .filter_map(|item| match item {
+                RowItem::Lane(row) => Some((row.index, row.level)),
+                RowItem::Group { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn indent_and_outdent_carry_the_nested_sessions() {
+        let mut app = nested_app();
+        app.identity.set_level("sid-helper", 2);
+
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 2), (3, 3), (4, 3), (1, 1)]
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 1), (3, 2), (4, 2), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn indent_carries_nested_sessions_without_a_stored_level() {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("lead", "alpha", 20.0, 500.0),
+            child_lane("worker", "alpha", "one", 30.0),
+        ]);
+        let mut app = app_with(world);
+        app.identity.set_group_order(
+            "alpha",
+            vec!["sid-one".into(), "sid-lead".into(), "sid-worker".into()],
+        );
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 2), (1, 1)]);
+
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 2), (3, 3), (1, 1)]);
+    }
+
+    #[test]
+    fn level_change_carries_folded_sessions() {
+        let mut app = nested_app();
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(visible_levels(&app), vec![(0, 1), (2, 1), (3, 1), (1, 1)]);
+        assert_eq!(app.identity.level_of("sid-helper"), Some(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 1), (3, 1), (4, 2), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn indent_past_the_depth_limit_of_a_nested_session_changes_nothing() {
+        let mut app = nested_app();
+        let before = app.identity.clone();
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.identity, before);
+        assert!(!app.identity_dirty);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("lead: nested helper cannot go deeper than level 3")
+        );
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('h')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("lead: nested helper (hidden) cannot go deeper than level 3")
+        );
+    }
+
+    #[test]
+    fn level_change_carries_nested_sessions_hidden_by_a_filter() {
+        let mut app = nested_app();
+        app.payload.lanes[4].live = false;
+        app.set_for_run("hide_ended", true.into());
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (2, 1), (3, 1), (4, 2), (1, 1)]
+        );
+
+        app.cursor = Some(3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        app.set_for_run("hide_ended", true.into());
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("lead: nested helper (hidden) cannot go deeper than level 3")
+        );
+    }
+
+    /// The visible outline decides the level: `kid` shows at level 1 although the unfiltered
+    /// outline has it at level 2, under the `boss` that spawned it and ended before the window.
+    #[test]
+    fn level_change_starts_from_the_level_on_screen() {
+        let mut world = payload();
+        let mut boss = lane("boss", "alpha", 10.0, 20.0);
+        boss.live = false;
+        world.lanes.extend([
+            boss,
+            lane("peer", "alpha", 20.0, 500.0),
+            child_lane("kid", "alpha", "boss", 30.0),
+            child_lane("helper", "alpha", "kid", 40.0),
+        ]);
+        let mut app = app_with(world);
+        let start = vec![(0, 1), (3, 1), (4, 1), (5, 2), (1, 1)];
+        assert_eq!(visible_levels(&app), start);
+
+        app.cursor = Some(4);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert!(!app.identity_dirty);
+        assert_eq!(app.status, None);
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+        assert_eq!(app.notice, None);
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (3, 1), (4, 2), (5, 3), (1, 1)]
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        assert_eq!(visible_levels(&app), start);
+    }
+
+    #[test]
+    fn outdent_keeps_the_place_of_sessions_hidden_by_a_filter() {
+        let mut world = payload();
+        world.lanes.extend([
+            child_lane("worker-1", "alpha", "one", 20.0),
+            child_lane("worker-2", "alpha", "one", 30.0),
+            child_lane("worker-3", "alpha", "one", 40.0),
+        ]);
+        world.lanes[3].live = false;
+        let mut app = app_with(world);
+        app.identity.set_group_order(
+            "alpha",
+            ["sid-one", "sid-worker-2", "sid-worker-1", "sid-worker-3"]
+                .map(String::from)
+                .to_vec(),
+        );
+        app.set_for_run("hide_ended", true.into());
+        app.cursor = Some(2);
+        app.handle_key(KeyEvent::from(KeyCode::Char('H')));
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(
+            visible_levels(&app),
+            vec![(0, 1), (3, 2), (4, 2), (2, 1), (1, 1)]
+        );
     }
 
     #[test]

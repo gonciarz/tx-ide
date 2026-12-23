@@ -402,6 +402,40 @@ pub fn get(server: &Server, name: &str) -> Result<Option<Session>, SessionError>
         .find(|session| session.name == name))
 }
 
+/// Tmux socket, session id, and first pane id of a live managed session (view or process),
+/// matching `tx where`'s format for core agents.
+pub fn location(
+    server: &Server,
+    name: &str,
+) -> Result<Option<crate::ExecutionLocation>, SessionError> {
+    if get(server, name)?.is_none() {
+        return Ok(None);
+    }
+    let output = match server.tmux.run(&[
+        "list-panes".into(),
+        "-t".into(),
+        format!("{}:", exact(name)).into(),
+        "-F".into(),
+        "#{session_id}\t#{pane_id}".into(),
+    ]) {
+        Ok(output) => output,
+        Err(TmuxError::Failed { stderr, .. }) if is_no_server(&stderr) || server_quit(&stderr) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Some((session_target, pane_target)) =
+        output.lines().next().and_then(|line| line.split_once('\t'))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(crate::ExecutionLocation {
+        socket: server.tmux.socket().to_owned(),
+        session_target: session_target.to_owned(),
+        pane_target: pane_target.to_owned(),
+    }))
+}
+
 /// Close a managed session while protecting core agent records.
 /// For editors opened with [`NVIM_SOCKET_OPTION`], asks Neovim to `:qa!` cleanly over its
 /// RPC socket before killing the tmux session so its `--embed` backend is never orphaned at

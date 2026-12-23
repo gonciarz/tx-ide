@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use serde_json::json;
 use tx_client::remote::{
-    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_WATCH_VERB,
-    cache_directory, ensure_artifact_watcher, extension_of, is_valid_artifact_id,
-    parse_remote_artifact_bound, read_artifacts_mirror_state, read_host_cache,
-    remote_artifact_record_path, remote_artifacts_cache_directory, remove_host_cache,
-    scan_mirrored_artifacts_manifest, stop_artifact_watcher, watch_connected_path,
-    watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
+    FetchedRemoteArtifact, REMOTE_ARTIFACT_FETCH_VERB, REMOTE_ARTIFACT_OPEN_VERB,
+    REMOTE_ARTIFACT_WATCH_VERB, REMOTE_PROXY_VERB, cache_directory, ensure_artifact_watcher,
+    extension_of, is_valid_artifact_id, parse_remote_artifact_bound, read_artifacts_mirror_state,
+    read_host_cache, remote_artifact_record_path, remote_artifacts_cache_directory,
+    remove_host_cache, scan_mirrored_artifacts_manifest, stop_artifact_watcher,
+    watch_connected_path, watch_lock_path, watch_pid_path, write_artifacts_mirror_state,
     write_remote_agent_artifacts_cache,
 };
 use tx_client::show::Show;
@@ -97,20 +97,83 @@ pub struct RemoteProxyVerb;
 
 impl Verb for RemoteProxyVerb {
     fn name(&self) -> &'static str {
-        "_remote-proxy"
+        REMOTE_PROXY_VERB
     }
 
     fn usage(&self) -> &'static str {
-        "_remote-proxy <host> <agent> <agent_id>   local tmux stdio proxy for a remote agent (internal)"
+        "_remote-proxy (<host> <agent> <agent_id> | <host> <session> --view <local_session>)   local tmux stdio proxy for a remote session (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        let [host_name, agent, agent_id] = argv else {
-            let _ = writeln!(io.stderr, "usage: tx _remote-proxy <host> <agent> <agent_id>");
-            return Ok(2);
+        let (host_name, remote_target, local_session, agent_name) = match argv {
+            [host_name, agent, agent_id] => (
+                host_name.as_str(),
+                agent_id.as_str(),
+                proxy_session_name(host_name, agent),
+                Some(agent.as_str()),
+            ),
+            [host_name, remote_session, flag, local_session] if flag == "--view" => (
+                host_name.as_str(),
+                remote_session.as_str(),
+                local_session.clone(),
+                None,
+            ),
+            _ => {
+                let _ = writeln!(
+                    io.stderr,
+                    "usage: tx {REMOTE_PROXY_VERB} (<host> <agent> <agent_id> | <host> <session> --view <local_session>)"
+                );
+                return Ok(2);
+            }
         };
         let host = resolve_enabled_host(core, host_name)?;
-        proxy::run(core, host_name, &host, agent, agent_id).map_err(VerbError::Failed)
+        proxy::run(
+            core,
+            host_name,
+            &host,
+            remote_target,
+            &local_session,
+            agent_name,
+        )
+        .map_err(VerbError::Failed)
+    }
+}
+
+pub struct RemoteArtifactOpenVerb;
+
+impl Verb for RemoteArtifactOpenVerb {
+    fn name(&self) -> &'static str {
+        REMOTE_ARTIFACT_OPEN_VERB
+    }
+
+    fn usage(&self) -> &'static str {
+        "_remote-artifact-open <host> <artifact_id>   open a remote diff artifact view on its host (internal)"
+    }
+
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+        let [host_name, artifact_id] = argv else {
+            let _ = writeln!(
+                io.stderr,
+                "usage: tx {REMOTE_ARTIFACT_OPEN_VERB} <host> <artifact_id>"
+            );
+            return Ok(2);
+        };
+        if !is_valid_artifact_id(artifact_id) {
+            return Err(VerbError::Failed(format!(
+                "invalid remote artifact id {artifact_id:?}"
+            )));
+        }
+        let host = resolve_enabled_host(core, host_name)?;
+        let opened = ssh::open_artifact(host_name, &host, artifact_id)
+            .map_err(|error| VerbError::Failed(error.to_string()))?;
+        if let Err(error) = ssh::where_session(host_name, &host, &opened.view_name) {
+            if !opened.already_open {
+                let _ = ssh::run_tx(host_name, &host, &["process", "close", &opened.view_name]);
+            }
+            return Err(VerbError::Failed(error.to_string()));
+        }
+        let _ = writeln!(io.stdout, "{}", opened.view_name);
+        Ok(0)
     }
 }
 

@@ -41,12 +41,19 @@ pub enum SshError {
     Malformed { host: String, detail: String },
 }
 
-/// Server-local tmux targets of a running agent on a remote host (`tx where <agent>`).
+/// Server-local tmux targets of a running agent or managed session (`tx where <target>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteLocation {
     pub socket: String,
     pub session_target: String,
     pub pane_target: String,
+}
+
+/// Result of running `tx artifact open <id>` on a remote host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedRemoteArtifact {
+    pub view_name: String,
+    pub already_open: bool,
 }
 
 /// One agent returned by remote `tx ls --json`.
@@ -325,13 +332,13 @@ pub fn show_agent(host_name: &str, host: &RemoteHost, agent: &str) -> Result<Age
     })
 }
 
-/// Resolves a running agent's tmux targets on `host` via `tx where <agent>`.
-pub fn where_agent(
+/// Resolves a running agent or managed session's tmux targets on `host` via `tx where <target>`.
+pub fn where_session(
     host_name: &str,
     host: &RemoteHost,
-    agent: &str,
+    target: &str,
 ) -> Result<RemoteLocation, SshError> {
-    let stdout = run_tx_checked(host_name, host, &["where", agent])?;
+    let stdout = run_tx_checked(host_name, host, &["where", target])?;
     parse_where_output(host_name, &stdout)
 }
 
@@ -1271,10 +1278,50 @@ fn remote_command_error(host_name: &str, output: &Output) -> SshError {
     } else {
         format!("ssh exited with {}", output.status)
     };
-    SshError::Remote {
-        host: host_name.to_owned(),
-        message,
+    let host = host_name.to_owned();
+    match output.status.code() {
+        Some(SSH_CONNECTION_FAILED) => SshError::Unreachable { host, message },
+        _ => SshError::Remote { host, message },
     }
+}
+
+/// Opens (or reuses) a remote artifact view on `host` via `tx artifact open <id>`.
+pub fn open_artifact(
+    host_name: &str,
+    host: &RemoteHost,
+    artifact_id: &str,
+) -> Result<OpenedRemoteArtifact, SshError> {
+    let stdout = run_tx_checked(host_name, host, &["artifact", "open", artifact_id])?;
+    parse_artifact_open_output(host_name, &stdout)
+}
+
+pub fn parse_artifact_open_output(
+    host_name: &str,
+    stdout: &str,
+) -> Result<OpenedRemoteArtifact, SshError> {
+    let line = stdout.lines().next().unwrap_or("").trim();
+    let Some((_, after_prefix)) = line.split_once("process '") else {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("unexpected `tx artifact open` line: {line:?}"),
+        });
+    };
+    let Some((view_name, _)) = after_prefix.split_once('\'') else {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("unterminated process name in `tx artifact open` line: {line:?}"),
+        });
+    };
+    if view_name.is_empty() {
+        return Err(SshError::Malformed {
+            host: host_name.to_owned(),
+            detail: format!("empty process name in `tx artifact open` line: {line:?}"),
+        });
+    }
+    Ok(OpenedRemoteArtifact {
+        view_name: view_name.to_owned(),
+        already_open: line.contains("is already open in"),
+    })
 }
 
 /// Spawns one persistent `ssh -T` process attached to the remote agent's tmux session in control
@@ -1363,6 +1410,34 @@ mod tests {
             }
         );
         assert!(parse_where_output("studio", "garbage").is_err());
+    }
+
+    #[test]
+    fn parses_tx_artifact_open_output() {
+        assert_eq!(
+            parse_artifact_open_output(
+                "vps",
+                "Opened diff artifact abc123 in nvim process 'review-diff' (base 1234567 in /srv/repo)\n",
+            )
+            .unwrap(),
+            OpenedRemoteArtifact {
+                view_name: "review-diff".to_owned(),
+                already_open: false,
+            }
+        );
+        assert_eq!(
+            parse_artifact_open_output(
+                "vps",
+                "Artifact abc123 is already open in nvim process 'review-diff'\n",
+            )
+            .unwrap(),
+            OpenedRemoteArtifact {
+                view_name: "review-diff".to_owned(),
+                already_open: true,
+            }
+        );
+        assert!(parse_artifact_open_output("vps", "garbage").is_err());
+        assert!(parse_artifact_open_output("vps", "Opened in process ''").is_err());
     }
 
     #[test]

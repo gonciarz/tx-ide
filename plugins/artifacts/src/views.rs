@@ -7,10 +7,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use tx_client::remote::{FetchedRemoteArtifact, remote_artifact_bound};
+use tx_client::remote::{FetchedRemoteArtifact, REMOTE_PROXY_VERB, remote_artifact_bound};
 use tx_client::tmux::Ui;
 use tx_client::views::{
-    self, REMOTE_ARTIFACT_OWNER_OPTION, View, ViewKind, ViewRequest, sanitize,
+    self, REMOTE_ARTIFACT_OWNER_OPTION, REMOTE_HOST_OPTION, REMOTE_STATE_OPTION, View, ViewKind,
+    ViewRequest, sanitize,
 };
 use tx_core::{Agent, AgentId, TxCore, VerbError};
 
@@ -230,8 +231,27 @@ pub fn remote_refresh_lua(watch_directory: &Path, local_path: &Path) -> String {
     )
 }
 
-/// Opens a read-only local editor view on a mirrored remote artifact copy, ensuring the per-host
-/// real-time watcher is running and wiring instant local `fs_event` reload in Neovim.
+fn remote_proxy_argv(
+    core: &TxCore,
+    host: &str,
+    remote_session: &str,
+    local_session: &str,
+) -> Vec<String> {
+    let mut argv = vec![tx_core::sdk::tx_bin().to_string_lossy().into_owned()];
+    argv.extend(core.config().cli_arguments());
+    argv.extend([
+        REMOTE_PROXY_VERB.to_owned(),
+        host.to_owned(),
+        remote_session.to_owned(),
+        "--view".to_owned(),
+        local_session.to_owned(),
+    ]);
+    argv
+}
+
+/// Opens a local view for a remote artifact, ensuring the per-host real-time watcher is running.
+/// Remote diff artifacts open on the remote host and attach via a local tmux proxy; other kinds
+/// open read-only on the local mirror with instant `fs_event` reload in Neovim.
 pub fn open_remote(
     core: &TxCore,
     ui: &Ui,
@@ -244,11 +264,43 @@ pub fn open_remote(
     tx_client::remote::ensure_artifact_watcher(core, host);
     let name = remote_view_name(ui, artifact);
     let bound = remote_artifact_bound(host, &artifact.id);
-    let local_path = artifact.local_path.to_string_lossy().into_owned();
     let working_directory = artifact
         .local_path
         .parent()
         .unwrap_or_else(|| Path::new("/tmp"));
+    let owner = format!("{host}:{owner_agent}");
+
+    if artifact.kind == "diff" {
+        let remote_session =
+            tx_client::remote::open_remote_artifact_view(core, host, &artifact.id)
+                .map_err(VerbError::Failed)?;
+        let proxy_argv = remote_proxy_argv(core, host, &remote_session, &name);
+        let view = views::open(
+            ui,
+            &ViewRequest {
+                name: &name,
+                kind: ViewKind::Diff,
+                program: &proxy_argv[0],
+                arguments: &proxy_argv[1..],
+                working_directory,
+                tags,
+                parent_id: None,
+                bound: Some(&bound),
+            },
+        )
+        .map_err(failed)?;
+        for (option, value) in [
+            (REMOTE_ARTIFACT_OWNER_OPTION, owner.as_str()),
+            (REMOTE_HOST_OPTION, host),
+            (REMOTE_STATE_OPTION, "connecting"),
+        ] {
+            ui.set_session_option(&view.name, option, value)
+                .map_err(failed)?;
+        }
+        return Ok(view);
+    }
+
+    let local_path = artifact.local_path.to_string_lossy().into_owned();
     let arguments = if views::is_nvim(editor) {
         vec![
             "-R".to_owned(),
@@ -275,8 +327,62 @@ pub fn open_remote(
         },
     )
     .map_err(failed)?;
-    let owner = format!("{host}:{owner_agent}");
     ui.set_session_option(&view.name, REMOTE_ARTIFACT_OWNER_OPTION, &owner)
         .map_err(failed)?;
     Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Stdio;
+
+    use tx_core::{CoreConfig, Directories};
+
+    use super::*;
+
+    #[test]
+    fn remote_diff_errors_when_remote_unavailable_and_builds_proxy_argv() {
+        if Command::new("tmux")
+            .arg("-V")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("txrd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let directories = Directories::under(root.path());
+        fs::create_dir_all(&directories.data).unwrap();
+        fs::create_dir_all(&directories.config).unwrap();
+        fs::create_dir_all(&directories.run).unwrap();
+        fs::write(directories.data.join("tmux.conf"), "").unwrap();
+        let core = TxCore::open(CoreConfig::new(directories)).unwrap();
+        let ui = Ui::from_core(&core);
+
+        let fetched = FetchedRemoteArtifact {
+            host: "vps".to_owned(),
+            id: "diff-1".to_owned(),
+            kind: "diff".to_owned(),
+            title: Some("Review".to_owned()),
+            filename: "diff.patch".to_owned(),
+            local_path: root.path().join("current.patch"),
+            changed: false,
+        };
+        let error = open_remote(&core, &ui, "vps", "worker", &fetched, &[], "nvim").unwrap_err();
+        assert!(error.to_string().contains("remote plugin is not active"));
+        assert!(
+            remote_proxy_argv(&core, "vps", "remote-diff", "Review-diff").ends_with(&[
+                REMOTE_PROXY_VERB.to_owned(),
+                "vps".to_owned(),
+                "remote-diff".to_owned(),
+                "--view".to_owned(),
+                "Review-diff".to_owned(),
+            ])
+        );
+    }
 }

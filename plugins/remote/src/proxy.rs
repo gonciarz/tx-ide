@@ -192,19 +192,15 @@ fn write_all_stdout(bytes: &[u8]) -> io::Result<()> {
     stdout.flush()
 }
 
-fn set_local_state(core: &TxCore, host_name: &str, agent: &str, state: &str) {
+fn set_local_state(core: &TxCore, session: &str, state: &str) {
     let ui = Ui::from_core(core);
-    let session = crate::proxy_session_name(host_name, agent);
-    if ui.has_session(&session) {
-        let _ = ui.set_session_option(&session, REMOTE_STATE_OPTION, state);
+    if ui.has_session(session) {
+        let _ = ui.set_session_option(session, REMOTE_STATE_OPTION, state);
     }
 }
 
-fn local_state(core: &TxCore, host_name: &str, agent: &str) -> Option<String> {
-    Ui::from_core(core).session_option(
-        &crate::proxy_session_name(host_name, agent),
-        REMOTE_STATE_OPTION,
-    )
+fn local_state(core: &TxCore, session: &str) -> Option<String> {
+    Ui::from_core(core).session_option(session, REMOTE_STATE_OPTION)
 }
 
 /// Every open proxy session with the id of its remote agent.
@@ -263,32 +259,38 @@ enum SessionEnd {
     Ended(String),
 }
 
-/// Runs the local proxy loop for `host_name:agent` until the user explicitly closes it (`q` /
-/// `Ctrl-D` while disconnected) or local stdin closes. Connects by `agent_id`, so that a reconnect
-/// follows a rename and never reaches another agent that took the name.
+/// Runs the local proxy loop for `remote_target` on `host_name` under `local_session`.
+///
+/// For remote agents (`agent_name` is `Some`), `remote_target` is the remote `agent_id` (so
+/// reconnect follows renames) and ended sessions wait for reconnect or close. For managed remote
+/// views (`agent_name` is `None`), `remote_target` is the remote session name and the proxy exits
+/// cleanly as soon as the remote session ends.
 pub fn run(
     core: &TxCore,
     host_name: &str,
     host: &RemoteHost,
-    agent: &str,
-    agent_id: &str,
+    remote_target: &str,
+    local_session: &str,
+    agent_name: Option<&str>,
 ) -> Result<i32, String> {
     let stdin_fd = io::stdin().as_raw_fd();
     let stdout_fd = io::stdout().as_raw_fd();
     let _raw_guard = RawTerminal::enter(stdin_fd).map_err(|error| format!("termios: {error}"))?;
     let winch_pipe = WinchPipe::install().map_err(|error| format!("sigwinch: {error}"))?;
+    let label = format!("{host_name}:{}", agent_name.unwrap_or(remote_target));
 
     let mut clear_on_hydrate = false;
     let mut retry_delay = FIRST_RETRY_DELAY;
     let mut announced = false;
     loop {
-        set_local_state(core, host_name, agent, "connecting");
+        set_local_state(core, local_session, "connecting");
         let outcome = connect_and_stream(
             core,
             host_name,
             host,
-            agent,
-            agent_id,
+            remote_target,
+            local_session,
+            agent_name,
             stdin_fd,
             stdout_fd,
             &winch_pipe,
@@ -296,7 +298,11 @@ pub fn run(
         );
         clear_on_hydrate = true;
 
-        let state = local_state(core, host_name, agent);
+        if agent_name.is_none() && matches!(outcome, Ok(SessionEnd::Ended(_))) {
+            return Ok(0);
+        }
+
+        let state = local_state(core, local_session);
         if state.as_deref() == Some("connected") {
             retry_delay = FIRST_RETRY_DELAY;
             announced = false;
@@ -310,23 +316,22 @@ pub fn run(
             Ok(SessionEnd::Disconnected(reason)) => ("disconnected", reason, None),
             Err(error) => ("disconnected", error, None),
         };
-        set_local_state(core, host_name, agent, state_label);
+        set_local_state(core, local_session, state_label);
         if (retry_after.is_none() || !announced)
-            && write_all_stdout(notice(host_name, agent, &banner, retry_after.is_some()).as_bytes())
-                .is_err()
+            && write_all_stdout(notice(&label, &banner, retry_after.is_some()).as_bytes()).is_err()
         {
             return Ok(0);
         }
         announced = true;
-        if state_label == "ended" {
-            close_if_agent_ended(core, host_name, host, agent_id);
+        if state_label == "ended" && agent_name.is_some() {
+            close_if_agent_ended(core, host_name, host, remote_target);
         }
         let mut decision = wait_for_reconnect_or_close(stdin_fd, retry_after);
         retry_delay = (retry_delay * 2).min(LONGEST_RETRY_DELAY);
         if matches!(decision, WaitDecision::Retry)
-            && local_state(core, host_name, agent).as_deref() == Some("disconnected")
+            && local_state(core, local_session).as_deref() == Some("disconnected")
         {
-            if write_all_stdout(notice(host_name, agent, "disconnected", false).as_bytes()).is_err() {
+            if write_all_stdout(notice(&label, "disconnected", false).as_bytes()).is_err() {
                 return Ok(0);
             }
             decision = wait_for_reconnect_or_close(stdin_fd, None);
@@ -337,13 +342,13 @@ pub fn run(
     }
 }
 
-fn notice(host_name: &str, agent: &str, banner: &str, retrying: bool) -> String {
+fn notice(label: &str, banner: &str, retrying: bool) -> String {
     let hint = if retrying {
         "reconnecting, press r or Enter to retry now"
     } else {
         "press r or Enter to reconnect"
     };
-    format!("\r\n\x1b[0m\x1b[2m[{host_name}:{agent} {banner} — {hint}, q to close]\x1b[0m")
+    format!("\r\n\x1b[0m\x1b[2m[{label} {banner} — {hint}, q to close]\x1b[0m")
 }
 
 enum WaitDecision {
@@ -400,14 +405,15 @@ fn connect_and_stream(
     core: &TxCore,
     host_name: &str,
     host: &RemoteHost,
-    agent: &str,
-    agent_id: &str,
+    remote_target: &str,
+    local_session: &str,
+    agent_name: Option<&str>,
     stdin_fd: RawFd,
     stdout_fd: RawFd,
     winch_pipe: &WinchPipe,
     clear_existing: bool,
 ) -> Result<SessionEnd, String> {
-    let location = match ssh::where_agent(host_name, host, agent_id) {
+    let location = match ssh::where_session(host_name, host, remote_target) {
         Ok(location) => location,
         Err(error @ ssh::SshError::Unreachable { .. }) => {
             return Ok(SessionEnd::Disconnected(error.to_string()));
@@ -419,7 +425,8 @@ fn connect_and_stream(
     let result = stream_child(
         core,
         host_name,
-        agent,
+        local_session,
+        agent_name,
         &location.pane_target,
         &mut child,
         stdin_fd,
@@ -481,7 +488,8 @@ fn read_control_block(
 fn stream_child(
     core: &TxCore,
     host_name: &str,
-    agent: &str,
+    local_session: &str,
+    agent_name: Option<&str>,
     pane_target: &str,
     child: &mut Child,
     stdin_fd: RawFd,
@@ -587,13 +595,12 @@ fn stream_child(
     for chunk in buffered_output.drain(..) {
         write_all_stdout(&chunk).map_err(|error| format!("stdout: {error}"))?;
     }
-    set_local_state(core, host_name, agent, "connected");
-    keep_when_unattached(
-        &Ui::from_core(core),
-        &crate::proxy_session_name(host_name, agent),
-    );
+    set_local_state(core, local_session, "connected");
+    keep_when_unattached(&Ui::from_core(core), local_session);
     tx_client::remote::ensure_artifact_watcher(core, host_name);
-    if tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none() {
+    if let Some(agent) = agent_name
+        && tx_client::remote::read_mirrored_agent_artifacts(core, host_name, agent).is_none()
+    {
         tx_client::remote::trigger_artifacts_refresh(core, host_name, Some(agent));
     }
 

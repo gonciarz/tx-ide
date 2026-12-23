@@ -385,6 +385,11 @@ fn agent_session_round_trip() {
         "process", "open", "notes", "--kind", "shell", "--", "sleep", "600",
     ]);
     let view_pane = cli.tmux_out(&["display-message", "-p", "-t", "=notes:", "#{pane_id}"]);
+    let view_where = cli.ok(&["where", "notes"]);
+    let view_fields: Vec<&str> = view_where.trim().split('\t').collect();
+    assert_eq!(view_fields[0], cli.sock().to_str().unwrap());
+    assert!(view_fields[1].starts_with('$'), "{view_where}");
+    assert_eq!(view_fields[2], view_pane);
     let output = cli.run(
         &["send", "--via", "ignored", "ag-2", "from notes"],
         &[("TMUX", &fake_tmux), ("TMUX_PANE", &view_pane)],

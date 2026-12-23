@@ -930,7 +930,18 @@ fn built_in(core: &TxCore, invocation: Invocation) -> Result<ExitCode, Failure> 
             writeln!(out, "{}\t{}", receipt.recipient, receipt.pane).ok();
         }
         Verb::Where { target } => {
-            let location = core.get_execution_location(&core.resolve(&target)?)?;
+            let location = match core.resolve(&target) {
+                Ok(id) => core.get_execution_location(&id)?,
+                Err(CoreError::NotFound(_)) => {
+                    let server = crate::host::sessions::Server::from_core(core);
+                    crate::host::sessions::location(&server, &target)
+                        .map_err(|error| {
+                            Failure::Verb(crate::VerbError::Failed(error.to_string()))
+                        })?
+                        .ok_or_else(|| CoreError::NotFound(target.clone()))?
+                }
+                Err(error) => return Err(error.into()),
+            };
             writeln!(
                 out,
                 "{}\t{}\t{}",

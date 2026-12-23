@@ -11,7 +11,7 @@ verbs:
     bin: tx-remote
     args: [remote]
   - name: _remote-proxy
-    usage: "_remote-proxy <host> <agent> <agent_id>   local tmux stdio proxy for a remote agent (internal)"
+    usage: "_remote-proxy (<host> <agent> <agent_id> | <host> <session> --view <local_session>)   local tmux stdio proxy for a remote session (internal)"
     bin: tx-remote
     args: [_remote-proxy]
   - name: _remote-sync
@@ -22,6 +22,10 @@ verbs:
     usage: "_remote-artifact-fetch <host> <artifact_id> [--if-changed]   fetch a remote artifact into local cache (internal)"
     bin: tx-remote
     args: [_remote-artifact-fetch]
+  - name: _remote-artifact-open
+    usage: "_remote-artifact-open <host> <artifact_id>   open a remote diff artifact view on its host (internal)"
+    bin: tx-remote
+    args: [_remote-artifact-open]
   - name: _remote-artifact-watch
     usage: "_remote-artifact-watch <host>   stream real-time remote artifact updates into local mirror (internal)"
     bin: tx-remote

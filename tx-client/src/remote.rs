@@ -23,8 +23,10 @@ use crate::tmux::Ui;
 use crate::views::{self, REMOTE_AGENT_ID_OPTION, REMOTE_AGENT_OPTION, REMOTE_HOST_OPTION};
 
 pub const REMOTE_VERB: &str = "remote";
+pub const REMOTE_PROXY_VERB: &str = "_remote-proxy";
 pub const REMOTE_SYNC_VERB: &str = "_remote-sync";
 pub const REMOTE_ARTIFACT_FETCH_VERB: &str = "_remote-artifact-fetch";
+pub const REMOTE_ARTIFACT_OPEN_VERB: &str = "_remote-artifact-open";
 pub const REMOTE_ARTIFACT_WATCH_VERB: &str = "_remote-artifact-watch";
 pub const REMOTE_ARTIFACT_BOUND_PREFIX: &str = "remote-artifact:";
 const REMOTES_CACHE_DIR: &str = "remotes";
@@ -1293,6 +1295,40 @@ pub fn fetch_artifact(
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("tx {REMOTE_ARTIFACT_FETCH_VERB}: invalid json: {error}"))
+}
+
+/// Opens a remote diff artifact on `host` via `tx _remote-artifact-open`, ensuring a live remote
+/// Diffview tmux session is ready to proxy locally.
+pub fn open_remote_artifact_view(
+    core: &TxCore,
+    host: &str,
+    artifact_id: &str,
+) -> Result<String, String> {
+    validate_remote_name(host)?;
+    if !is_valid_artifact_id(artifact_id) {
+        return Err(format!("invalid remote artifact id {artifact_id:?}"));
+    }
+    if core.verb(REMOTE_ARTIFACT_OPEN_VERB).is_none() {
+        return Err("remote plugin is not active".to_owned());
+    }
+    let output = Command::new(tx_core::sdk::tx_bin())
+        .args(core.config().cli_arguments())
+        .args([REMOTE_ARTIFACT_OPEN_VERB, host, artifact_id])
+        .env_remove("TX_SESSION_ID")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("tx {REMOTE_ARTIFACT_OPEN_VERB}: {error}"))?;
+    if !output.status.success() {
+        return Err(stderr_summary(
+            &output.stderr,
+            "tx _remote-artifact-open failed",
+        ));
+    }
+    let session = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if session.is_empty() {
+        return Err("tx _remote-artifact-open returned no session name".to_owned());
+    }
+    Ok(session)
 }
 
 /// Ensures the local tmux proxy session for `<host>:<agent>` exists, returning its local tmux

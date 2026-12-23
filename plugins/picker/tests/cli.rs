@@ -102,6 +102,68 @@ fn pick_nests_into_a_view_pane() {
     );
 }
 
+/// The voice command only counts its runs; the paste stands in for the transcription.
+#[test]
+fn shift_m_dictates_a_message_to_the_highlighted_agent() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "picker"]);
+    let toggles = cli.dir.path().join("toggles");
+    cli.write_yaml(&format!(
+        "plugins:\n  ui: {{ settings: {{ voice: [sh, -c, 'echo toggle >> {}'] }} }}\n",
+        toggles.display()
+    ));
+    cli.create_fake("inner");
+    let pick = format!("{} {} pick", tx_tests::tx_bin().display(), cli.arguments());
+    let started = cli.tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "Picker",
+        "-x",
+        "160",
+        "-y",
+        "30",
+        &pick,
+    ]);
+    assert!(started.status.success());
+    let shows = |target: &str, text: &str| {
+        let shown = cli.wait_for(10, || {
+            cli.tmux_out(&["capture-pane", "-p", "-t", target])
+                .contains(text)
+        });
+        assert!(
+            shown,
+            "{target} never showed {text:?}: {}",
+            cli.tmux_out(&["capture-pane", "-p", "-t", target])
+        );
+    };
+    let toggled = |times: usize| {
+        cli.wait_for(5, || {
+            std::fs::read_to_string(&toggles).is_ok_and(|runs| runs.lines().count() == times)
+        })
+    };
+    shows("=Picker:", "m/M message");
+    shows("=Picker:", "inner");
+
+    cli.tmux(&["send-keys", "-t", "=Picker:", "M"]);
+    shows("=Picker:", "M finish & send");
+    assert!(toggled(1), "M did not start the dictation");
+
+    cli.tmux(&["send-keys", "-t", "=Picker:", "M"]);
+    shows("=Picker:", "transcribing…");
+    assert!(toggled(2), "the second M did not stop the dictation");
+
+    cli.tmux(&["set-buffer", "ship it"]);
+    cli.tmux(&["paste-buffer", "-p", "-t", "=Picker:"]);
+    shows("=Picker:", "→ inner: sent");
+    shows("=inner:", "<from-user>ship it</from-user>");
+}
+
 #[test]
 fn pick_with_explicit_client_and_pane_nests_over_existing_remote_proxy() {
     tx_tests::require_tmux!();

@@ -48,7 +48,7 @@ const VOICE_AUTO_SUBMIT_DELAY: Duration = Duration::from_millis(350);
 
 /// How the operator opened the message drawer: typed (`m`) or voice-dictated (`M`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageMode {
+pub enum MessageMode {
     Text,
     Voice,
 }
@@ -133,7 +133,9 @@ pub struct MessageBox {
     scroll_row: usize,
     last_content_width: usize,
     voice_state: VoiceState,
-    voice_config: Option<VoiceConfig>,
+    /// The dictation whose transcript has not arrived: closing the drawer cancels it, or it would
+    /// be pasted into whatever is underneath.
+    dictation: Option<VoiceConfig>,
 }
 
 impl MessageBox {
@@ -145,7 +147,7 @@ impl MessageBox {
             scroll_row: 0,
             last_content_width: 0,
             voice_state: VoiceState::Idle,
-            voice_config: None,
+            dictation: None,
         }
     }
 
@@ -160,7 +162,7 @@ impl MessageBox {
                 crate::voice::trigger(voice)?;
                 Ok(Self {
                     voice_state: VoiceState::Recording,
-                    voice_config: Some(voice.clone()),
+                    dictation: Some(voice.clone()),
                     ..Self::new(target_name)
                 })
             }
@@ -186,25 +188,24 @@ impl MessageBox {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match (key.code, control) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
-                self.cancel_active_voice();
+                self.cancel_dictation();
                 return MessageAction::Cancel;
             }
             (KeyCode::Char('M'), false)
                 if !alt && self.voice_state == VoiceState::Recording =>
             {
                 self.voice_state = VoiceState::Transcribing;
-                if let Some(config) = &self.voice_config {
+                if let Some(config) = &self.dictation {
                     let _ = crate::voice::trigger(config);
                 }
                 return MessageAction::Stay;
             }
             (KeyCode::Enter, _) => {
+                self.cancel_dictation();
                 let text = self.text();
                 if text.trim().is_empty() {
-                    self.cancel_active_voice();
                     return MessageAction::Cancel;
                 }
-                self.voice_state = VoiceState::Idle;
                 return MessageAction::Submit(text);
             }
             _ => {}
@@ -269,14 +270,10 @@ impl MessageBox {
         MessageAction::Stay
     }
 
-    fn cancel_active_voice(&mut self) {
-        let active = matches!(
-            self.voice_state,
-            VoiceState::Recording | VoiceState::Transcribing
-        );
+    fn cancel_dictation(&mut self) {
         self.voice_state = VoiceState::Idle;
-        if active && let Some(config) = &self.voice_config {
-            crate::voice::cancel(config);
+        if let Some(config) = self.dictation.take() {
+            crate::voice::cancel(&config);
         }
     }
 
@@ -313,12 +310,14 @@ impl MessageBox {
         }
         match self.voice_state {
             VoiceState::Transcribing => {
+                self.dictation = None;
                 if self.text().trim().is_empty() {
                     self.voice_state = VoiceState::Idle;
                 } else {
                     self.voice_state = VoiceState::PendingSubmit(now + VOICE_AUTO_SUBMIT_DELAY);
                 }
             }
+            // It may be the clipboard, so the dictation still counts as running.
             VoiceState::Recording => self.voice_state = VoiceState::Idle,
             VoiceState::PendingSubmit(_) | VoiceState::Idle => {}
         }
@@ -629,13 +628,20 @@ impl Drop for RawOverlayGuard {
     }
 }
 
-/// Paint [`MessageBox::render_drawer`] at the bottom of the current terminal without clearing
-/// existing content or switching to the alternate screen.
-pub fn run_drawer_overlay(target_name: &str) -> io::Result<Option<String>> {
-    run_drawer_overlay_box(MessageBox::new(target_name))
+/// Ask the operator for a message to `target_name`: `Ok(None)` on cancel, `Err` when the terminal
+/// or, in voice mode, the dictation command fails.
+fn prompt_message(
+    core: &TxCore,
+    target_name: &str,
+    mode: MessageMode,
+) -> Result<Option<String>, String> {
+    let message_box = MessageBox::open(target_name, mode, &crate::voice::from_core(core))?;
+    run_drawer_overlay(message_box).map_err(|error| format!("terminal: {error}"))
 }
 
-fn run_drawer_overlay_box(mut message_box: MessageBox) -> io::Result<Option<String>> {
+/// Paint [`MessageBox::render_drawer`] at the bottom of the current terminal without clearing
+/// existing content or switching to the alternate screen.
+fn run_drawer_overlay(mut message_box: MessageBox) -> io::Result<Option<String>> {
     let _guard = RawOverlayGuard::enter()?;
     let mut max_drawn_height: u16 = 0;
     let mut stdout = io::stdout();
@@ -675,15 +681,13 @@ fn run_drawer_overlay_box(mut message_box: MessageBox) -> io::Result<Option<Stri
     }
 }
 
-/// Validate `target` (rejecting views, missing, and ended agents), open the bottom drawer overlay,
-/// deliver as `<from-user>`, and show confirmation on tmux's status line when inside tmux.
+/// Validate `target` (rejecting views, missing, and ended agents), open the bottom drawer overlay
+/// in `mode`, deliver as `<from-user>`, and show confirmation on tmux's status line when inside tmux.
 /// Returns `Ok(Some(confirmation))` on send, `Ok(None)` on cancel, or `Err(reason)` on failure.
-pub fn compose(core: &TxCore, target: &str) -> Result<Option<String>, String> {
+pub fn compose(core: &TxCore, target: &str, mode: MessageMode) -> Result<Option<String>, String> {
     let ui = Ui::from_core(core);
     if crate::remote::split_target(target).is_some() {
-        let Some(text) =
-            run_drawer_overlay(target).map_err(|error| format!("terminal: {error}"))?
-        else {
+        let Some(text) = prompt_message(core, target, mode)? else {
             return Ok(None);
         };
         crate::remote::send_message(core, target, &text)
@@ -708,9 +712,7 @@ pub fn compose(core: &TxCore, target: &str) -> Result<Option<String>, String> {
     if agent.state == LlmEngineState::Ended {
         return Err(format!("\"{}\" has ended", agent.name));
     }
-    let Some(text) =
-        run_drawer_overlay(&agent.name).map_err(|error| format!("terminal: {error}"))?
-    else {
+    let Some(text) = prompt_message(core, &agent.name, mode)? else {
         return Ok(None);
     };
     send_as_operator(core, &id, &text, resolve_via(core))
@@ -994,6 +996,77 @@ mod tests {
             MessageAction::Stay
         );
         assert_eq!(message_box.text(), "review firstM");
+    }
+
+    /// The arguments a stand-in `handy` got by the time `count` calls arrived, sorted: each call is
+    /// a process of its own.
+    fn handy_calls(log: &std::path::Path, count: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut calls: Vec<String> = std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            if calls.len() >= count || Instant::now() > deadline {
+                calls.sort();
+                return calls;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Dictates into a drawer with a stand-in `handy`, plays `play`, and returns `handy`'s calls.
+    fn handy_calls_after(count: usize, play: impl FnOnce(&mut MessageBox)) -> Vec<String> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("calls");
+        let handy = directory.path().join("handy");
+        std::fs::write(
+            &handy,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&handy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let voice = VoiceConfig::Command(vec![handy.display().to_string(), "--toggle".to_owned()]);
+        let mut message_box = MessageBox::open("worker", MessageMode::Voice, &voice).unwrap();
+        play(&mut message_box);
+        handy_calls(&log, count)
+    }
+
+    #[test]
+    fn closing_the_drawer_after_typing_cancels_the_running_dictation() {
+        for close in [key(KeyCode::Esc), ctrl('c'), key(KeyCode::Enter)] {
+            let calls = handy_calls_after(2, |message_box| {
+                type_text(message_box, "ok");
+                message_box.handle_key(close);
+            });
+            assert_eq!(calls, ["--cancel", "--toggle"], "{close:?}");
+        }
+    }
+
+    #[test]
+    fn sending_typed_text_while_transcribing_cancels_the_dictation() {
+        let calls = handy_calls_after(3, |message_box| {
+            type_text(message_box, "M");
+            type_text(message_box, "ok");
+            assert_eq!(
+                message_box.handle_key(key(KeyCode::Enter)),
+                MessageAction::Submit("ok".to_owned())
+            );
+        });
+        assert_eq!(calls, ["--cancel", "--toggle", "--toggle"]);
+    }
+
+    #[test]
+    fn sending_the_transcript_cancels_nothing() {
+        let calls = handy_calls_after(2, |message_box| {
+            type_text(message_box, "M");
+            message_box.handle_paste("ship it");
+            assert_eq!(message_box.dictation, None);
+            message_box.handle_key(key(KeyCode::Enter));
+        });
+        assert_eq!(calls, ["--toggle", "--toggle"]);
     }
 
     #[test]

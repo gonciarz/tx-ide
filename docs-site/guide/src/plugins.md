@@ -311,8 +311,11 @@ Tier `ui` (it requires `ui`); its program is `tx-nuke`.
 newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
 tag. Enter attaches the pick where the picker was opened (nested into the launching view's pane,
 else the terminal switched to it). As on a timeline lane, f focuses the pane already showing it, a
-picks a pane to attach it into, p opens it in a full-screen popup (alt-f, alt-a and alt-p while
-searching).
+picks a pane to attach it into, p opens it in a full-screen popup, m writes it a message and M
+dictates one (alt-f, alt-a, alt-p, alt-m and alt-M while searching). M needs Handy or a command in
+`plugins.ui.settings.voice`; press it again to finish and send. A custom command
+cannot be cancelled, so a transcript that arrives after the drawer has closed can reach the picker
+as key presses.
 Tier `ui` (it requires `ui` and needs `fzf`); its program is `tx-picker`. The picker's own verbs that fzf runs as children (the reload once a
 second, the Esc handler, the roles) run `tx-picker` directly, one process each, not through `tx`;
 `kill` and `_edit-tag` start with `tx`.

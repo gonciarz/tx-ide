@@ -22,7 +22,7 @@ use std::time::Duration;
 use tx_core::events::now;
 use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
-use tx_client::message::compose;
+use tx_client::message::{MessageMode, Messenger, compose};
 use tx_client::render::{
     BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_hostw,
     picker_namew_with_host, picker_rows_with_host, role_of,
@@ -125,12 +125,13 @@ fn tty_columns() -> Option<i64> {
 
 /// Which binds of other plugins' verbs the picker offers: `t` and ctrl-t need `_edit-tag`, `d`
 /// and `y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`; without them those keys are
-/// ignored.
+/// ignored. `message_hint` is how the footer names the message keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binds {
     pub edit_tag: bool,
     pub kill: bool,
     pub artifacts: bool,
+    pub message_hint: &'static str,
 }
 
 impl Binds {
@@ -139,6 +140,7 @@ impl Binds {
             edit_tag: core.verb("_edit-tag").is_some(),
             kill: core.verb("kill").is_some(),
             artifacts: core.verb("ui").is_some() && core.verb("_artifact-menu").is_some(),
+            message_hint: Messenger::from_core(core).key_hint(),
         }
     }
 }
@@ -183,6 +185,7 @@ pub fn fzf_args_with_hosts(
     let reload = format!("reload({own} _list)");
     let chips = r#"IFS= read -r _c < "$TX_CHIPS_FILE" && printf '%s\n' "$_c""#;
     let choose = |choice: Choice| format!("print({})+accept", choice.name());
+    let message = |mode, searching| choose(Choice::Message { mode, searching });
     let header_cols = if hostw > 0 {
         format!(
             "{:<namew$}   {:<hostw$}  {:<LOCATION_W$} {:<7} {:<6} {:<ROLE_W$} TAGS",
@@ -209,13 +212,21 @@ pub fn fzf_args_with_hosts(
     );
     let unbind_normal = toggle_normal_keys("unbind");
     let (prompt, start_mode, footer) = if query.is_empty() {
-        (NORMAL_PROMPT, String::new(), normal_footer())
+        (
+            NORMAL_PROMPT,
+            String::new(),
+            normal_footer(binds.message_hint),
+        )
     } else {
-        (SEARCH_PROMPT, format!("+{unbind_normal}"), search_footer())
+        (
+            SEARCH_PROMPT,
+            format!("+{unbind_normal}"),
+            search_footer(binds.message_hint),
+        )
     };
     let enter_search = format!(
         "change-prompt({SEARCH_PROMPT})+{unbind_normal}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({focus_cmd})+change-footer:{}",
-        search_footer()
+        search_footer(binds.message_hint)
     );
     let mut args: Vec<String> = [
         "fzf".to_owned(),
@@ -252,8 +263,10 @@ pub fn fzf_args_with_hosts(
         format!("--bind=alt-a:{}", choose(Choice::Show(Show::AttachTo))),
         format!("--bind=p:{}", choose(Choice::Show(Show::Popup))),
         format!("--bind=alt-p:{}", choose(Choice::Show(Show::Popup))),
-        format!("--bind=m:{}", choose(Choice::Message { searching: false })),
-        format!("--bind=alt-m:{}", choose(Choice::Message { searching: true })),
+        format!("--bind=m:{}", message(MessageMode::Text, false)),
+        format!("--bind=alt-m:{}", message(MessageMode::Text, true)),
+        format!("--bind=M:{}", message(MessageMode::Voice, false)),
+        format!("--bind=alt-M:{}", message(MessageMode::Voice, true)),
         format!("--bind=focus:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
         // The roles panel runs in the picker's own terminal (fzf hands it over for the
         // duration): a tmux popup cannot nest inside the prefix+t picker popup.
@@ -572,7 +585,7 @@ impl Verb for Pick {
                 load_actions.push(format!(
                     "change-prompt({SEARCH_PROMPT})+{}+change-footer({})",
                     toggle_normal_keys("unbind"),
-                    search_footer()
+                    search_footer(binds.message_hint)
                 ));
             }
             if let Some(target) = focus_target.take()
@@ -586,9 +599,9 @@ impl Verb for Pick {
                 load_actions.push("unbind(load)".to_owned());
                 // In the footer: the cursor landing on its row redraws the header.
                 let keys = if start_in_search {
-                    search_footer()
+                    search_footer(binds.message_hint)
                 } else {
-                    normal_footer()
+                    normal_footer(binds.message_hint)
                 };
                 load_actions.push(format!("change-footer:{banner}\n{keys}"));
             } else if !load_actions.is_empty() {
@@ -610,11 +623,11 @@ impl Verb for Pick {
                 return Ok(0);
             }
             let name = selection.split('\t').next().unwrap_or_default();
-            if let Choice::Message { searching } = choice {
+            if let Choice::Message { mode, searching } = choice {
                 query = returned_query.to_owned();
                 start_in_search = searching || !query.is_empty();
                 focus_target = Some(name.to_owned());
-                status_banner = match compose(core, name) {
+                status_banner = match compose(core, name, mode) {
                     Ok(Some(confirmation)) => Some(format!(
                         "{}{BOLD} {confirmation}{RESET}",
                         active().ansi_fg(Role::Working)
@@ -718,13 +731,13 @@ impl Verb for Pick {
 }
 
 /// What a pick does: Enter attaches it where the picker was opened, `m`/`alt-m` opens the bottom
-/// message drawer, `A`/`alt-A` opens its artifacts popup, and the other keys show it as other
-/// lists of agents do.
+/// message drawer, `M`/`alt-M` opens it dictating, `A`/`alt-A` opens its artifacts popup, and the
+/// other keys show it as other lists of agents do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Attach,
     Show(Show),
-    Message { searching: bool },
+    Message { mode: MessageMode, searching: bool },
     Artifacts { searching: bool },
 }
 
@@ -732,8 +745,22 @@ impl Choice {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "attach" => Some(Self::Attach),
-            "message" => Some(Self::Message { searching: false }),
-            "message-search" => Some(Self::Message { searching: true }),
+            "message" => Some(Self::Message {
+                mode: MessageMode::Text,
+                searching: false,
+            }),
+            "message-search" => Some(Self::Message {
+                mode: MessageMode::Text,
+                searching: true,
+            }),
+            "voice-message" => Some(Self::Message {
+                mode: MessageMode::Voice,
+                searching: false,
+            }),
+            "voice-message-search" => Some(Self::Message {
+                mode: MessageMode::Voice,
+                searching: true,
+            }),
             "artifacts" => Some(Self::Artifacts { searching: false }),
             "artifacts-search" => Some(Self::Artifacts { searching: true }),
             _ => Show::parse(text).map(Self::Show),
@@ -744,8 +771,12 @@ impl Choice {
         match self {
             Self::Attach => "attach",
             Self::Show(show) => show.name(),
-            Self::Message { searching: false } => "message",
-            Self::Message { searching: true } => "message-search",
+            Self::Message { mode, searching } => match (mode, searching) {
+                (MessageMode::Text, false) => "message",
+                (MessageMode::Text, true) => "message-search",
+                (MessageMode::Voice, false) => "voice-message",
+                (MessageMode::Voice, true) => "voice-message-search",
+            },
             Self::Artifacts { searching: false } => "artifacts",
             Self::Artifacts { searching: true } => "artifacts-search",
         }
@@ -926,13 +957,14 @@ impl Verb for PickerKey {
         "_picker-key esc   the picker's Esc handler (internal)"
     }
 
-    fn run(&self, _core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
+    fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
         if argv != ["esc"] {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
             return Ok(2);
         }
         let searching = std::env::var("FZF_PROMPT").is_ok_and(|prompt| prompt == SEARCH_PROMPT);
-        writeln!(io.stdout, "{}", picker_keys::esc(searching))
+        let message_hint = Messenger::from_core(core).key_hint();
+        writeln!(io.stdout, "{}", picker_keys::esc(searching, message_hint))
             .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
         Ok(0)
     }
@@ -1108,6 +1140,7 @@ mod tests {
         edit_tag: true,
         kill: true,
         artifacts: true,
+        message_hint: "m/M message",
     };
 
     fn args(binds: Binds) -> Vec<String> {
@@ -1181,7 +1214,7 @@ mod tests {
         let unbind = toggle_normal_keys("unbind");
         let search = format!(
             "change-prompt(  / )+{unbind}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({focus})+change-footer:{}",
-            search_footer()
+            search_footer(ALL.message_hint)
         );
         let mut expected: Vec<String> = vec![
             "fzf".into(),
@@ -1199,7 +1232,7 @@ mod tests {
             "--with-shell=sh -c".into(),
             theme.fzf_color_arg(false),
             format!("--header={}\n{HEADER}", chips_line(&["shell"])),
-            format!("--footer={}", normal_footer()),
+            format!("--footer={}", normal_footer(ALL.message_hint)),
             "--query=".into(),
             format!(
                 "--bind=start:execute-silent(( while sleep 1; do curl -fsS -XPOST \"localhost:$FZF_PORT\" -d \"{reload}\" >/dev/null 2>&1 || exit 0; done ) &)"
@@ -1215,6 +1248,8 @@ mod tests {
             "--bind=alt-p:print(popup)+accept".into(),
             "--bind=m:print(message)+accept".into(),
             "--bind=alt-m:print(message-search)+accept".into(),
+            "--bind=M:print(voice-message)+accept".into(),
+            "--bind=alt-M:print(voice-message-search)+accept".into(),
             format!("--bind=focus:transform-header({focus})+execute-silent(: >\"$TX_ARM_FILE\")"),
             format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({focus})"),
             format!(
@@ -1253,7 +1288,7 @@ mod tests {
     fn a_query_starts_in_search_mode() {
         let actual = fzf_args("/x/tx-picker", "/x/tx", "/dev/ttys1", 12, "foo", &[], ALL);
         assert!(actual.contains(&"--prompt=  / ".to_owned()));
-        assert!(actual.contains(&format!("--footer={}", search_footer())));
+        assert!(actual.contains(&format!("--footer={}", search_footer(ALL.message_hint))));
         let start = bind_of(&actual, "start").unwrap();
         assert!(start.ends_with(&format!(") &)+{}", toggle_normal_keys("unbind"))));
     }
@@ -1274,8 +1309,7 @@ mod tests {
     fn fzf_args_without_edit_tag_ignores_t() {
         let actual = args(Binds {
             edit_tag: false,
-            kill: true,
-            artifacts: true,
+            ..ALL
         });
         assert_eq!(bind_of(&actual, "ctrl-t"), None, "{actual:?}");
         assert_eq!(bind_of(&actual, "t"), Some("ignore"));
@@ -1288,11 +1322,7 @@ mod tests {
 
     #[test]
     fn fzf_args_without_kill_ignores_d_and_y() {
-        let actual = args(Binds {
-            edit_tag: true,
-            kill: false,
-            artifacts: true,
-        });
+        let actual = args(Binds { kill: false, ..ALL });
         assert!(actual.contains(&"--bind=d:ignore,y:ignore".to_owned()));
         assert!(!actual.iter().any(|arg| arg.contains("/s kill ")));
         assert_eq!(actual.len(), args(ALL).len() - 1);
@@ -1304,9 +1334,8 @@ mod tests {
     #[test]
     fn fzf_args_without_artifacts_ignores_shift_a() {
         let actual = args(Binds {
-            edit_tag: true,
-            kill: true,
             artifacts: false,
+            ..ALL
         });
         assert_eq!(bind_of(&actual, "A"), Some("ignore"));
         assert_eq!(bind_of(&actual, "alt-A"), None, "{actual:?}");
@@ -1338,6 +1367,15 @@ mod tests {
             split_choice(&format!("artifacts-search\n{row}")),
             (Choice::Artifacts { searching: true }, row)
         );
+        for mode in [MessageMode::Text, MessageMode::Voice] {
+            for searching in [false, true] {
+                let message = Choice::Message { mode, searching };
+                assert_eq!(
+                    split_choice(&format!("{}\n{row}", message.name())),
+                    (message, row)
+                );
+            }
+        }
         assert_eq!(split_choice(row), (Choice::Attach, row));
         assert_eq!(split_choice("popup\n"), (popup, ""));
         assert_eq!(split_choice("popup"), (popup, ""));

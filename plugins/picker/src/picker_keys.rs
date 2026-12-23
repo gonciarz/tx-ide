@@ -7,9 +7,9 @@ use tx_client::theme::{Role, active};
 pub const NORMAL_PROMPT: &str = "  › ";
 pub const SEARCH_PROMPT: &str = "  / ";
 
-const ACTION_KEYS: [&str; 19] = [
+const ACTION_KEYS: [&str; 20] = [
     "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "y", "n", "a", "p", "f",
-    "m", "A",
+    "m", "M", "A",
 ];
 
 /// Every printable key but the action keys, and space: bound to `ignore` in normal mode.
@@ -35,27 +35,28 @@ pub fn toggle_normal_keys(action: &str) -> String {
     )
 }
 
-pub fn normal_footer() -> String {
+/// `message_hint` is [`tx_client::message::Messenger::key_hint`], in both footers.
+pub fn normal_footer(message_hint: &str) -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · m message · A artifacts · / search · d kill · t tags · q"
+        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · {message_hint} · A artifacts · / search · d kill · t tags · q"
     )
 }
 
-pub fn search_footer() -> String {
+pub fn search_footer(message_hint: &str) -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter here · alt-f focus · alt-a attach · alt-p popup · alt-m message · alt-A artifacts"
+        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter here · alt-f focus · alt-a attach · alt-p popup · alt-{message_hint} · alt-A artifacts"
     )
 }
 
 /// Esc: back to normal mode while searching, else close the picker.
-pub fn esc(searching: bool) -> String {
+pub fn esc(searching: bool, message_hint: &str) -> String {
     if searching {
         format!(
             "change-prompt({NORMAL_PROMPT})+{}+change-footer:{}",
             toggle_normal_keys("rebind"),
-            normal_footer()
+            normal_footer(message_hint)
         )
     } else {
         "abort".to_owned()
@@ -68,9 +69,18 @@ mod tests {
 
     #[test]
     fn esc_leaves_search_then_closes() {
-        assert!(esc(true).starts_with("change-prompt(  › )+rebind("));
-        assert!(esc(true).contains("NORMAL"));
-        assert_eq!(esc(false), "abort");
+        let leave = esc(true, "m/M message");
+        assert!(leave.starts_with("change-prompt(  › )+rebind("));
+        assert!(leave.ends_with(&normal_footer("m/M message")));
+        assert_eq!(esc(false, "m/M message"), "abort");
+    }
+
+    #[test]
+    fn footers_show_the_message_hint() {
+        assert!(normal_footer("m/M message").contains("· m/M message ·"));
+        assert!(search_footer("m/M message").contains("· alt-m/M message ·"));
+        assert!(normal_footer("m message").contains("· m message ·"));
+        assert!(search_footer("m message").contains("· alt-m message ·"));
     }
 
     #[test]
@@ -79,7 +89,7 @@ mod tests {
         for digit in '0'..='9' {
             assert!(ignored.contains(&digit.to_string()), "{digit}");
         }
-        for key in ["j", "/", "a", "p", "f", "m", "A", "d", "y"] {
+        for key in ["j", "/", "a", "p", "f", "m", "M", "A", "d", "y"] {
             assert!(!ignored.contains(&key.to_owned()), "{key}");
         }
         assert!(ignored.contains(&"space".to_owned()));
@@ -88,7 +98,7 @@ mod tests {
     #[test]
     fn toggling_puts_parens_in_brackets() {
         let unbind = toggle_normal_keys("unbind");
-        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,A,"));
+        assert!(unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,y,n,a,p,f,m,M,A,"));
         assert!(unbind.ends_with("+unbind[(,)]"));
     }
 }

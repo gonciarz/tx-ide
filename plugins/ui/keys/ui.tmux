@@ -13,7 +13,7 @@
 #   prefix C-a      send the active prefix to the pane
 #   prefix | / -    split right / below in the pane's working directory
 #   C-h/j/k/l       seamless nav: nvim splits <-> panes <-> nested sessions (bin/tmux-nav)
-#   C-u / C-d       PageUp / PageDown in agent panes (Claude Code / Codex)
+#   C-u / C-d       scroll an agent's conversation, in any engine
 #   C-Tab / C-S-Tab next / previous window
 #   M-1..9          select-pane
 #   User0..8        select-window (the terminal must send ESC W <digit>; not a setting)
@@ -74,26 +74,34 @@ split_below:Split top and bottom:split-window -v -c "#{pane_current_path}"
 PREFIX
 
 # --- Agent scrolling ---
-# Agent scroll: inside an agent (Claude Code / Codex) pane, the scroll keys (C-u/C-d) scroll the
-# TUI buffer (PageUp/PageDown). Outside one, they pass through (default copy-mode-vi behavior).
-# Match the literal "claude" or "codex" command, or a version-string-shaped command (an agent TUI
-# shows its version while loading: "2.1.138"). Kept in LOCKSTEP with the Python agent-pane
-# predicates (spawn.infer_role / reconcile._is_agent_command) — same set of engine binaries,
-# enforced by review across the boundary.
-agent_pane='#{||:#{==:#{pane_current_command},claude},#{||:#{==:#{pane_current_command},codex},#{m:[0-9]*.[0-9]*.[0-9]*,#{pane_current_command}}}}'
-while read -r action page; do
+# The scroll keys (C-u/C-d) in an agent's pane, whatever its engine. tx pins the agent's pane in
+# its session (@tx-agent-pane); the command names add a claude or codex started by hand (a
+# version-string command is Claude Code's). An editor the agent opened keeps the keys, and so does
+# any other pane.
+#   alternate screen or mouse reporting: the program keeps its own history, so PageUp / PageDown
+#                                        (half a page in Claude Code, a page in the others)
+#   otherwise: the history is tmux's, so half a page in copy mode, which the bottom leaves (-e);
+#              a key moved off C-u/C-d is not in the copy-mode table and runs this there too.
+# The keys never reach an inline engine: Codex, Cursor and Antigravity quit on C-d.
+agent_pane='#{&&:#{!=:#{pane_current_command},nvim},#{||:#{==:#{pane_id},#{@tx-agent-pane}},#{||:#{==:#{pane_current_command},claude},#{||:#{==:#{pane_current_command},codex},#{m:[0-9]*.[0-9]*.[0-9]*,#{pane_current_command}}}}}}'
+own_history='#{||:#{alternate_on},#{mouse_any_flag}}'
+while read -r action page halfpage; do
   key=$(tmux show-option -gqv "@tx-key-ui-$action")
   [ -n "$key" ] || continue
   cat >>"$CONF" <<EOF2
 bind -n '$key' if -F '$agent_pane' {
-  send-keys $page
+  if -F '$own_history' {
+    send-keys $page
+  } {
+    copy-mode -e ; send-keys -X $halfpage
+  }
 } {
   send-keys '$key'
 }
 EOF2
 done <<'SCROLLSPEC'
-scroll_up PageUp
-scroll_down PageDown
+scroll_up PageUp halfpage-up
+scroll_down PageDown halfpage-down
 SCROLLSPEC
 
 # --- Nav keys (C-h/j/k/l: nvim splits <-> panes <-> nested sessions) ---

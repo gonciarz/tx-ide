@@ -270,9 +270,20 @@ replace `l` for last-window only if you install them.
 | prefix+? | a keyboard of the prefix keys: tx's, tmux's and free ones | `keymap` · `open` |
 | prefix+/ | one line to the assistant, with the focus envelope | `assistant` · `ask` |
 | C-h C-j C-k C-l | move between nvim splits and panes, out of nested sessions too; the prefix and then the key sends the key itself | `ui` · `pane_left`, `pane_down`, `pane_up`, `pane_right` |
-| C-u C-d | page an agent's scrollback (elsewhere the key itself) | `ui` · `scroll_up`, `scroll_down` |
+| C-u C-d | [scroll an agent's conversation](#scrolling-an-agents-conversation) (elsewhere the key itself) | `ui` · `scroll_up`, `scroll_down` |
 | C-Tab C-S-Tab | next / previous window | `ui` · `window_next`, `window_previous` |
 | M-1 … M-9 | select pane 1-9 | `ui` · `select_pane` (`M-`: modifiers only, the digit is added) |
+
+### Scrolling an agent's conversation
+
+`C-u` / `C-d` work in the pane of any tx agent, local or remote, also when a view shows it:
+
+- **Inline** (the engine draws on the terminal's own screen): tmux scrolls its history by half a
+  page in copy mode, and scrolling down to the end leaves it. The keys never reach the engine, so
+  `C-d` cannot quit it.
+- **Fullscreen** (alternate screen or mouse reporting): the engine gets `PageUp` / `PageDown`.
+  Claude Code moves half a page, Codex and Antigravity a page. Antigravity has its own half-page
+  keys, `Shift+Up` / `Shift+Down`.
 
 The keys for a local model server have no default: `engine-neywa` · `talk`, `talk_assistant` and
 `talk_cancel` ([push to talk](plugins.md#engines)), and `tune` · `models`

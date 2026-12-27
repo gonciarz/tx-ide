@@ -117,7 +117,7 @@ pub const FORCED: [&str; 8] = [
     "the worktree's .cursor/hooks.json, replaced by tx's on every launch: a project's own hooks \
      there do not run",
     "after tx interrupt, the interrupted prompt put back in the input: the next message is \
-     appended to it (clear it with C-u, once per line)",
+     appended to it (clear it with Backspace)",
 ];
 
 /// Cursor's directory: `CURSOR_CONFIG_DIR`, else `$HOME/.cursor`. Chats live under

@@ -36,7 +36,7 @@ pub fn build_envelope(sender: &EnvelopeSender<'_>, text: &str) -> String {
 
 /// Delivers `input` into `pane`: cancels any active copy-mode or view-mode first so keys reach
 /// the running program, pastes text via bracketed paste, then after `pause` presses `Enter` if it
-/// is to be submitted; a key is pressed at once.
+/// is to be submitted, leaving such a mode again first; a key is pressed at once.
 pub fn deliver(tmux: &Tmux, pane: &str, input: &Input, pause: Duration) -> Result<(), TmuxError> {
     tmux.cancel_mode(pane)?;
     match input {
@@ -44,6 +44,8 @@ pub fn deliver(tmux: &Tmux, pane: &str, input: &Input, pause: Duration) -> Resul
             tmux.paste_text(pane, text)?;
             if *submit {
                 std::thread::sleep(pause);
+                // Scrolled back meanwhile, the pane would take `Enter` for itself.
+                tmux.cancel_mode(pane)?;
                 tmux.send_enter(pane)?;
             }
             Ok(())
@@ -233,6 +235,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recipient.received("after-copy-mode\n"), "after-copy-mode\n");
+    }
+
+    /// The operator may scroll the pane back between the paste and `Enter`.
+    #[test]
+    fn deliver_submits_when_the_pane_is_scrolled_during_the_pause() {
+        let Some(recipient) = Recipient::start("head -n 1") else {
+            return;
+        };
+        let Recipient { tmux, pane, .. } = &recipient;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                deliver(tmux, pane, &Input::line("scrolled"), Duration::from_secs(2)).unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(
+                Command::new("tmux")
+                    .args(tmux.argv(&["copy-mode".into(), "-t".into(), pane.clone().into()]))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        });
+        assert_eq!(recipient.received("scrolled\n"), "scrolled\n");
     }
 
     /// The message of issue #108. macOS hands a program at most 1022 bytes of terminal input per

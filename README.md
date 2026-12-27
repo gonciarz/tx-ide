@@ -256,7 +256,7 @@ re-bind keys.
 | `prefix+s` | switch views or local tx instances in a tree (`ui`) |
 | `prefix+S` | refresh pane labels, then `choose-tree` (`labels`) |
 | `C-h` / `C-j` / `C-k` / `C-l` | move between nvim splits, panes and nested sessions (`ui`) |
-| `C-u` / `C-d` | page an agent's scrollback (`ui`) |
+| `C-u` / `C-d` | scroll an agent's conversation (`ui`) |
 | `C-Tab` / `C-S-Tab`, `M-1..9` | next / previous window; pane 1-9 (`ui`) |
 | prefix prefix `d` | leave a nested agent or view; it keeps running |
 

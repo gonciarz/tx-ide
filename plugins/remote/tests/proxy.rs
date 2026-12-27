@@ -401,3 +401,55 @@ fn a_proxy_comes_back_by_itself_when_tx_was_missing_for_a_moment() {
     proxied.wait_for_state("connected");
     assert!(!unavailable.exists());
 }
+
+/// The proxy passes on the bytes it reads, past the host's key bindings, so the scroll keys have to
+/// be handled where the terminal is: Codex, Cursor and Antigravity quit on `C-d`.
+#[test]
+fn the_scroll_keys_stay_on_this_machine_for_an_inline_remote_agent() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let proxied = Proxied::open();
+    // Not `ok`: on tmux 3.5 `update` exits 1 over the theme hooks, after it has bound the keys.
+    proxied.local.run(&["update"], &[], "");
+    assert!(
+        proxied.local.wait_for(5, || proxied
+            .local
+            .tmux_out(&["list-keys", "-T", "root", "C-d"])
+            .contains("C-d")),
+        "the scroll keys were never bound"
+    );
+    let received = proxied.remote.dir.path().join("received");
+    let script = format!("stty raw -echo; exec cat -u > '{}'", received.display());
+    let pane = pane_id_of(&proxied.remote, "worker");
+    proxied
+        .remote
+        .tmux_out(&["respawn-pane", "-k", "-t", &pane, &script]);
+    assert!(proxied.remote.wait_for(5, || received.exists()));
+    proxied.local.in_outer_pane(&format!(
+        "TMUX= tmux -S {} attach -t ={PROXY}",
+        proxied.local.sock().display()
+    ));
+    assert!(
+        proxied.local.wait_for(10, || proxied.local.tmux_out(&[
+            "list-clients",
+            "-F",
+            "#{client_session}"
+        ]) == PROXY),
+        "the terminal never attached"
+    );
+
+    for key in ["C-d", "C-u", "C-d", "x"] {
+        let output = Command::new("tmux")
+            .arg("-S")
+            .arg(proxied.local.outer_sock())
+            .args(["send-keys", "-t", "=outer:", key])
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    let read = || std::fs::read(&received).unwrap_or_default();
+    proxied.local.wait_for(5, || read().ends_with(b"x"));
+    assert_eq!(read(), b"x");
+}

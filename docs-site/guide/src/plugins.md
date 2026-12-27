@@ -275,7 +275,7 @@ binary (`@tx-bin`, and `TX_BIN` in the server's environment, which a plugin prog
 a key runs tx with), and reloads a running server, unbinding what a fragment that is gone had
 declared. It writes no resources: `tx update` publishes them itself, the `ui`'s like
 every plugin's. It publishes the theme and status line, the navigation keys (`C-h`/`C-j`/`C-k`/`C-l` across nested sessions,
-`C-u`/`C-d` to page an agent's scrollback), screen switching and the attach-to table.
+`C-u`/`C-d` to scroll an agent's conversation), screen switching and the attach-to table.
 Prefix+s opens the [view and instance tree](tmux-and-views.md#switching-views-and-local-instances).
 The key overrides remain under `plugins.ui.settings.keys`.
 When the plugin is disabled, or leaves the shipped plugins, `tx update` retires it: the same

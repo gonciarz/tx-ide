@@ -555,6 +555,7 @@ impl Viewer {
 
     fn clear_engine_input(&mut self) {
         if let Some(clear_key) = self.profile.clear_input_key {
+            self.server.leave_copy_mode(&self.raw_pane);
             let _ = self
                 .server
                 .status(&["send-keys", "-t", &self.raw_pane, clear_key]);

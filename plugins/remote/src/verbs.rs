@@ -21,6 +21,7 @@ use tx_client::views::{
     REMOTE_STATE_OPTION, REMOTE_TAG_OPTION, ViewKind, ViewRequest,
 };
 use tx_core::host::args::Global;
+use tx_core::tmux::AGENT_PANE_OPTION;
 use tx_core::{Agent, LlmEngineState, RemoteHost, TxCore, Verb, VerbError, VerbIo};
 
 use crate::availability::{self, noted};
@@ -904,7 +905,12 @@ fn create_proxy(
     )
     .map_err(|error| VerbError::Failed(error.to_string()))?;
 
+    // The proxy's pane is the agent's pane here, so the scroll keys treat it as one.
+    let pane = ui
+        .display_message("#{pane_id}", Some(&format!("={session}:")))
+        .ok_or_else(|| VerbError::Failed(format!("{session} closed as it opened")))?;
     for (option, value) in [
+        (AGENT_PANE_OPTION, pane.as_str()),
         (REMOTE_HOST_OPTION, host_name),
         (REMOTE_AGENT_ID_OPTION, record.id.as_str()),
         (REMOTE_TAG_OPTION, remote_tag.as_str()),

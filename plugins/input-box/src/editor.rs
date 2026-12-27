@@ -302,6 +302,7 @@ impl InputBox {
         let hex_bytes: Vec<String> = payload.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut arguments = vec!["send-keys", "-t", &self.agent_pane, "-H"];
         arguments.extend(hex_bytes.iter().map(String::as_str));
+        self.server.leave_copy_mode(&self.agent_pane);
         let _ = self.server.status(&arguments);
     }
 
@@ -315,6 +316,7 @@ impl InputBox {
     }
 
     fn forward_key(&self, key: &str) {
+        self.server.leave_copy_mode(&self.agent_pane);
         let _ = self
             .server
             .status(&["send-keys", "-t", &self.agent_pane, key]);

@@ -2110,6 +2110,7 @@ dependencies = [
  "tempfile",
  "tx-client",
  "tx-core",
+ "tx-tests",
  "unicode-width",
 ]
 

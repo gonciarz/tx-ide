@@ -54,6 +54,12 @@ impl TmuxServer {
             .is_ok_and(|status| status.success())
     }
 
+    /// Ends a copy mode on `pane`: what is sent to it next would be read as tmux's own keys, and
+    /// `send-keys` could wait on them for ever.
+    pub fn leave_copy_mode(&self, pane: &str) {
+        self.status(&["copy-mode", "-q", "-t", pane]);
+    }
+
     pub fn run(&self, arguments: &[&str]) -> Result<(), String> {
         let output = self
             .command(arguments)

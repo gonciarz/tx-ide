@@ -9,7 +9,7 @@ M-1..9	jump to pane N
 {prefix} s	switch views and tx servers
 {prefix} S	all tmux sessions — lost? pick tutor-python
 {prefix} X	kill this pane's session
-C-u / C-d	scroll an agent (claude / codex) pane
+C-u / C-d	scroll an agent's conversation
 Enter	on a lesson command: type it into the shell (not run)
 Space a Q / a q	in a tx nvim: ask an agent about the code / send
 tx tutor	check · hint · status · next · prev

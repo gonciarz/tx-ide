@@ -508,7 +508,8 @@ stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bun
 
 **`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
 model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
-keychain and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
+keychain on macOS, elsewhere from `~/.claude/.credentials.json` (under `CLAUDE_CONFIG_DIR` when
+set), and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
 refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
 usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
 used". Readings are cached under the plugin's data directory, so the screen draws at once and

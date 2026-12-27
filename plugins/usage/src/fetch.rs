@@ -1,6 +1,7 @@
 //! Asking each engine for its limits, through what it ships (tested Dec 2026):
 //!
-//! - claude: the OAuth token Claude Code keeps in the keychain (`Claude Code-credentials`), sent
+//! - claude: the OAuth token Claude Code keeps in the keychain (`Claude Code-credentials`) on
+//!   macOS, and elsewhere in `<claude home>/.credentials.json` (the same JSON), sent
 //!   to `api.anthropic.com/api/oauth/usage` through `curl` (headers on stdin, never in argv). The
 //!   token is only read: Claude Code refreshes it, so an expired one waits for the next claude.
 //! - codex: `codex app-server`'s `account/rateLimits/read` over stdio JSON-RPC.
@@ -10,8 +11,9 @@
 //!
 //! These are vendor endpoints and CLIs, a system boundary: every field may be missing or null.
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -23,6 +25,7 @@ use crate::model::{Engine, Meter, Outcome};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const CLAUDE_CREDENTIALS_FILE: &str = ".credentials.json";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const ANTIGRAVITY_TOKEN_FILE: &str = ".gemini/antigravity-cli/antigravity-oauth-token";
 const ANTIGRAVITY_LOAD_URL: &str =
@@ -62,14 +65,33 @@ fn window_label(seconds: f64) -> String {
     }
 }
 
+/// Claude Code's credentials where it keeps them: the keychain item on macOS, else (and on a Mac
+/// whose keychain has none) the file under Claude's home. Only read, never written.
+fn claude_credentials() -> Option<Vec<u8>> {
+    if cfg!(target_os = "macos")
+        && let Ok(output) = Command::new("security")
+            .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+            .stderr(Stdio::null())
+            .output()
+        && output.status.success()
+    {
+        return Some(output.stdout);
+    }
+    std::fs::read(claude_credentials_file(&|name| std::env::var_os(name))?).ok()
+}
+
+/// `<claude home>/.credentials.json`, Claude's home being `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_credentials_file(environment: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let non_empty = |name| environment(name).filter(|value| !value.is_empty());
+    let home = non_empty("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| non_empty("HOME").map(|home| PathBuf::from(home).join(".claude")))?;
+    Some(home.join(CLAUDE_CREDENTIALS_FILE))
+}
+
 fn claude(now: f64) -> Outcome {
-    let keychain = Command::new("security")
-        .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
-        .stderr(Stdio::null())
-        .output();
-    let credentials = match keychain {
-        Ok(output) if output.status.success() => output.stdout,
-        _ => return Outcome::NotUsed("not signed in".to_owned()),
+    let Some(credentials) = claude_credentials() else {
+        return Outcome::NotUsed("not signed in".to_owned());
     };
     let credentials: Value = serde_json::from_slice(&credentials).unwrap_or_default();
     let oauth = &credentials["claudeAiOauth"];
@@ -384,4 +406,34 @@ pub fn antigravity_meters(usage: &Value) -> Vec<Meter> {
         }
     }
     meters
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_keeps_its_credentials_file_in_its_home() {
+        let environment = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        assert_eq!(
+            claude_credentials_file(&environment(&[("HOME", "/h")])),
+            Some(PathBuf::from("/h/.claude/.credentials.json"))
+        );
+        assert_eq!(
+            claude_credentials_file(&environment(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", "/c")])),
+            Some(PathBuf::from("/c/.credentials.json"))
+        );
+        assert_eq!(
+            claude_credentials_file(&environment(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", "")])),
+            Some(PathBuf::from("/h/.claude/.credentials.json"))
+        );
+        assert_eq!(claude_credentials_file(&environment(&[])), None);
+    }
 }

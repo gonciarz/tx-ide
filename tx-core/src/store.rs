@@ -3,8 +3,12 @@
 //! half-written record. The directory is the agent's: its engine archive lives next to the
 //! record (`CoreConfig::archive_directory`).
 
+use std::collections::HashMap;
+use std::fs::Metadata;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::agent::{Agent, AgentId, RecordError};
 
@@ -69,14 +73,63 @@ fn record_name(id: &AgentId) -> String {
     format!("{id}/{RECORD_FILE}")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What tells whether a record file is still the one that was read, without reading it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// The records the last scan read, each with the identity its file had just before.
+type Remembered = HashMap<AgentId, (FileIdentity, Agent)>;
+
+#[derive(Clone)]
 pub struct AgentStore {
     dir: PathBuf,
+    /// Kept for this process and shared by clones: screens scan again and again, and almost no
+    /// record changes in between.
+    remembered: Arc<Mutex<Remembered>>,
+}
+
+/// Two stores are equal when they are over the same directory, whatever each has read.
+impl PartialEq for AgentStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+    }
+}
+
+impl Eq for AgentStore {}
+
+/// The records are left out: their `env` can hold secrets.
+impl std::fmt::Debug for AgentStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentStore")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            remembered: Arc::default(),
+        }
     }
 
     /// The directory holding one directory per agent.
@@ -164,7 +217,11 @@ impl AgentStore {
     }
 
     /// One pass over the directory: the readable records, and the skipped records with why.
+    /// A readable record whose file has not changed since the last scan is not read again.
     pub fn scan(&self) -> Result<(Vec<Agent>, Vec<SkippedRecord>), StoreError> {
+        let mut remembered = self.remembered.lock().unwrap();
+        // Only what this pass finds goes back, so a record that is gone is forgotten.
+        let mut previous = std::mem::take(&mut *remembered);
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -211,8 +268,9 @@ impl AgentStore {
             // Only a record file can be a record: a directory, FIFO or socket named
             // `agent.json` is skipped (a FIFO would block `open` forever), and one that vanished
             // since the scan is a deletion that raced us.
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => {}
+            // Taken before the read: a record replaced in between is read again next time.
+            let identity = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => FileIdentity::from(&meta),
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(source) => {
@@ -221,20 +279,28 @@ impl AgentStore {
                         source: ReadError::Io(source),
                     });
                 }
-            }
-            match read_verified_file(&path, &id) {
-                Ok(session) => sessions.push(session),
-                Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(ReadError::Record(reason @ RecordError::InvalidEngineKind(_))) => {
-                    skipped.push((id, reason));
-                }
-                Err(source) => {
-                    return Err(StoreError::Unreadable {
-                        file: record_name(&id),
-                        source,
-                    });
-                }
-            }
+            };
+            let session = match previous.remove(&id) {
+                Some((read_as, session)) if read_as == identity => session,
+                _ => match read_verified_file(&path, &id) {
+                    Ok(session) => session,
+                    Err(ReadError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(ReadError::Record(reason @ RecordError::InvalidEngineKind(_))) => {
+                        skipped.push((id, reason));
+                        continue;
+                    }
+                    Err(source) => {
+                        return Err(StoreError::Unreadable {
+                            file: record_name(&id),
+                            source,
+                        });
+                    }
+                },
+            };
+            remembered.insert(id, (identity, session.clone()));
+            sessions.push(session);
         }
         sessions.sort_by(|a, b| {
             a.created_at
@@ -643,6 +709,77 @@ mod tests {
             matches!(&error, StoreError::Unreadable { file, .. } if file == "alias/agent.json"),
             "{error:?}"
         );
+    }
+
+    fn names_of(sessions: &[Agent]) -> Vec<&str> {
+        sessions
+            .iter()
+            .map(|session| session.name.as_str())
+            .collect()
+    }
+
+    /// What is remembered is altered behind the file's back: a scan that returns the alteration
+    /// did not read the file.
+    #[test]
+    fn a_scan_does_not_read_an_unchanged_record_again() {
+        let (_dir, store) = store();
+        store.save(&session("a", 1.0)).unwrap();
+        store.all().unwrap();
+        store
+            .remembered
+            .lock()
+            .unwrap()
+            .get_mut(&sid("a"))
+            .unwrap()
+            .1
+            .name = "remembered".into();
+        assert_eq!(names_of(&store.all().unwrap()), ["remembered"]);
+        assert_eq!(names_of(&store.clone().all().unwrap()), ["remembered"]);
+        assert_eq!(store.load(&sid("a")).unwrap().unwrap().name, "n-a");
+    }
+
+    #[test]
+    fn a_scan_reads_a_record_another_store_saved_even_at_the_same_length() {
+        let (_dir, store) = store();
+        let mut session = session("a", 1.0);
+        store.save(&session).unwrap();
+        assert_eq!(names_of(&store.all().unwrap()), ["n-a"]);
+        let length = std::fs::metadata(store.path(&session.id)).unwrap().len();
+        session.name = "N-A".into();
+        AgentStore::new(store.dir()).save(&session).unwrap();
+        assert_eq!(
+            std::fs::metadata(store.path(&session.id)).unwrap().len(),
+            length
+        );
+        assert_eq!(names_of(&store.all().unwrap()), ["N-A"]);
+    }
+
+    #[test]
+    fn a_scan_forgets_a_deleted_record() {
+        let (_dir, store) = store();
+        store.save(&session("a", 1.0)).unwrap();
+        store.save(&session("b", 2.0)).unwrap();
+        store.all().unwrap();
+        AgentStore::new(store.dir()).delete(&sid("a")).unwrap();
+        assert_eq!(names_of(&store.all().unwrap()), ["n-b"]);
+        assert!(!store.remembered.lock().unwrap().contains_key(&sid("a")));
+    }
+
+    #[test]
+    fn a_remembered_record_that_turns_bad_fails_every_scan_until_repaired() {
+        let (_dir, store) = store();
+        store.save(&session("a", 1.0)).unwrap();
+        store.all().unwrap();
+        std::fs::write(store.path(&sid("a")), "{not json").unwrap();
+        for _ in 0..2 {
+            let error = store.all().unwrap_err();
+            assert!(
+                matches!(&error, StoreError::Unreadable { file, source: ReadError::Record(RecordError::Json(_)) } if file == "a/agent.json"),
+                "{error:?}"
+            );
+        }
+        store.save(&session("a", 1.0)).unwrap();
+        assert_eq!(names_of(&store.all().unwrap()), ["n-a"]);
     }
 
     #[test]

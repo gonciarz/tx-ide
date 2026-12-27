@@ -341,7 +341,7 @@ enabled, and they cost a plugin only the verb, not its place:
 
 - The built-in verbs are reserved: `help`, `engines`, `plugins`, `create`, `fork`, `respawn`,
   `ls`, `show`, `rename`, `tag`, `send`, `where`, `attach`, `stop`, `interrupt`, `gc`, `update`,
-  `harness`. A plugin's verb of one of these names is dropped:
+  `harness`, `version`. A plugin's verb of one of these names is dropped:
   `verb "create" is a built-in`.
 - A verb an earlier plugin in plugin order already has is dropped:
   `verb "hello" is already "hello"'s`.

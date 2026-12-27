@@ -178,6 +178,7 @@ fn a_verb_that_is_a_built_in_or_another_plugins_is_the_cores_own_wording() {
         &[("prog", "exit 0")],
     );
     let verbs = "verbs:\n  - {name: create, usage: \"create\", bin: prog}\n  \
+                 - {name: version, usage: \"version\", bin: prog}\n  \
                  - {name: alpha, usage: \"alpha\", bin: prog}\n";
     let path = plugin_t(&cli, verbs, &[("prog", "exit 0")]);
     let outcome = check(&cli, &["harness", "check", "--plugins"]);
@@ -185,7 +186,8 @@ fn a_verb_that_is_a_built_in_or_another_plugins_is_the_cores_own_wording() {
     assert_eq!(
         outcome.out,
         format!(
-            "{0}: verb \"create\" is a built-in\n{0}: verb \"alpha\" is already \"alpha\"'s\n",
+            "{0}: verb \"create\" is a built-in\n{0}: verb \"version\" is a built-in\n\
+             {0}: verb \"alpha\" is already \"alpha\"'s\n",
             path.display()
         )
     );

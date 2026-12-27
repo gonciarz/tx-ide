@@ -83,6 +83,8 @@ verbs:
                                                                     worktree, then the total. --prune-worktrees also
                                                                     removes clean, merged ended/orphaned worktrees.
                                                                     --dry-run: the same, nothing deleted
+  version                                                           tx's version and the git commit it is built from
+                                                                    (also --version, -V)
   engines                                                           the kinds of the active engines, one per line;
                                                                     `(not installed)` after one whose CLI is not on PATH
   harness ls [agents|roles|skills|mcp|tools] [--origin]             name and description of each agent, role, skill and
@@ -316,6 +318,7 @@ pub enum Verb {
         argv: Vec<String>,
     },
     Help,
+    Version,
 }
 
 /// What `tx harness ls` lists.
@@ -449,6 +452,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
     let verb = match cursor.next() {
         None => return Err(usage("missing verb")),
         Some("help" | "--help" | "-h") => Verb::Help,
+        Some("version" | "--version" | "-V") => Verb::Version,
         Some("engines") => Verb::Engines,
         Some("plugins") => {
             let json = cursor.peek() == Some("--json");

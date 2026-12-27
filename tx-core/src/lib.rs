@@ -46,6 +46,10 @@ pub mod worktree;
 
 /// The version of this tx. The plugin index is trusted only by the version that wrote it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The git commit this tx is built from, as the build was told in `TX_BUILD_COMMIT`. `install`
+/// tells it; a plain `cargo build` does not. A build script that asked git would compile every
+/// crate of the workspace again after each commit.
+pub const COMMIT: Option<&str> = option_env!("TX_BUILD_COMMIT");
 
 pub use agent::{Agent, AgentId, DefinitionChoice, RecordError, validate_name};
 pub use config::{

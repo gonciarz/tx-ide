@@ -263,6 +263,12 @@ fi
 # The dotfiles are linked only when asked: the flag, or the last row of the checklist (step 2).
 ((LINK_DOTFILES)) && refuse_an_agent_worktree
 
+# `tx --version` names the commit. A tree that is no git checkout has none, and must not take the
+# one of a repository it happens to lie in.
+if [[ -e "$REPO/.git" ]] && commit=$(git -C "$REPO" rev-parse --short=12 HEAD); then
+  export TX_BUILD_COMMIT="$commit"
+fi
+
 # === 2: the plugins ===
 # tx-setup alone resolves a preset and records the selection; its `plugin` lines are what the
 # rest of the install builds and reports on.

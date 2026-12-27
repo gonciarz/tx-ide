@@ -279,6 +279,7 @@ timeline, `/` ask the assistant, `f` find, `L` tutor, `w` saved layouts (`n` ins
 | `tx rename TARGET NEW`, `tx tag TARGET [TAG]…` | rename an agent; replace its tags |
 | `tx gc [--older-than 1d] [--dry-run]` | remove configured build outputs from ended agents' worktrees |
 | `tx config [--defaults \| --path \| --minimize]` | the settings in use: your `config.yaml` laid over tx's defaults, your values marked; `--defaults`: every default with its documentation; `--path`: your file; `--minimize`: drop from your file the values equal to tx's defaults, keeping a backup, and list the ones an older install wrote that differ from them |
+| `tx --version` | the version and the git commit it was built from |
 | `tx engines`, `tx plugins [--json]` | list enabled engines; list plugins and their status |
 | `tx harness ls`, `tx harness check [--engine E \| --plugins]` | inspect and validate agent definitions, skills, MCP servers and installed plugins |
 | `tx update [--bundles DIR --binaries DIR [--link]]` | install shipped plugins, run pending update steps, publish resources, reload server |

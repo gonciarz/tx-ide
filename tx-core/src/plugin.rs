@@ -51,6 +51,7 @@ pub const RESERVED_VERBS: &[&str] = &[
     "gc",
     "update",
     "harness",
+    "version",
 ];
 
 pub use external::{ExecContext, Launcher};

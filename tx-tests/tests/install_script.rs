@@ -82,14 +82,17 @@ fn install_at(script: &Path, home: &Path, flags: &[&str]) -> Run {
     }
 }
 
-/// Makes `home` a place where the script runs for real and builds nothing: a `cargo` that does
-/// nothing, a `tx-setup` that records an empty selection, and as the installed `tx` one that
+/// Makes `home` a place where the script runs for real and builds nothing: a `cargo` that only
+/// notes the commit it is told to build, in `built-commit`, a `tx-setup` that records an empty selection, and as the installed `tx` one that
 /// runs the built `tx update` on the home's directories and nothing else.
 fn stand_ins(home: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
     let programs = [
-        (home.join("stand-ins/cargo"), "exit 0\n".to_owned()),
+        (
+            home.join("stand-ins/cargo"),
+            "echo \"$TX_BUILD_COMMIT\" >\"$HOME/built-commit\"\n".to_owned(),
+        ),
         (
             home.join("target/release/tx-setup"),
             "mkdir -p \"$HOME/.local/share/tx-ide/shipped\"\n\
@@ -737,6 +740,28 @@ fn the_closing_text_names_the_old_install_only_where_there_is_one() {
     assert!(closing.contains("The old install, as tx-old:"), "{closing}");
     assert!(closing.contains("/.local/bin/tx-old "), "{closing}");
     assert!(!closing.contains("This upgrade"), "{closing}");
+}
+
+/// `tx --version` names the commit only when the build is told it.
+#[test]
+fn a_build_is_told_the_commit_of_the_checkout() {
+    if !tools() {
+        return;
+    }
+    let home = home();
+    stand_ins(home.path());
+    real_run(home.path());
+
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(repository())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap();
+    let built = std::fs::read_to_string(home.path().join("built-commit")).unwrap();
+    assert!(built.trim().len() >= 12, "{built}");
+    assert!(head.starts_with(built.trim()), "{built} of {head}");
 }
 
 /// An older install gets the IDE defaults without a personal override. The closing

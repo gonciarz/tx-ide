@@ -257,6 +257,18 @@ pub fn python3_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Takes `WAYLAND_DISPLAY` out of this test process's environment, once, before its first
+/// sandbox: every program a test starts (tx, its tmux servers, the panes' hooks) inherits that,
+/// so none raises a desktop notification on the desktop the suite runs on.
+fn leave_the_desktop_alone() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: std's environment functions and `Command` hold its environment lock; the
+        // tests' own threads read the environment only through them.
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    });
+}
+
 /// The shell a suite's `ui attach` panes run with (`SHELL=`): one that reads no start-up file, so
 /// the runner's own shell (and the user's files behind it) never takes part. `dash` where the
 /// system has it (macOS, Debian); else `/bin/sh`, which keeps to POSIX start-up even when it is
@@ -347,6 +359,7 @@ pub fn stamp_update_steps(state: &Path) {
 
 impl Cli {
     fn base() -> tempfile::TempDir {
+        leave_the_desktop_alone();
         let dir = tempfile::Builder::new()
             .prefix("tx")
             .tempdir_in("/tmp")

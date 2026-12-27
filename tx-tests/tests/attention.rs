@@ -323,3 +323,35 @@ fn the_fragment_shows_the_marks_and_looking_takes_a_finished_one_back() {
     let status = cli.tmux_out(&["display-message", "-p", "#{E:status-left}"]);
     assert!(!status.contains("finished"), "{status:?}");
 }
+
+#[test]
+fn under_wayland_the_desktop_itself_shows_who_needs_the_operator() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    let sent = cli.dir.path().join("sent");
+    // A notify-send that writes down what it was asked to show.
+    let path = cli.shim_path(&[(
+        "notify-send",
+        &format!("printf '%s\\n' \"$@\" >> '{}'", sent.display()),
+    )]);
+    let id = cli.create("a");
+    cli.works(&id);
+    let in_a_wayland_session = [
+        ("TX_SESSION_ID", id.as_str()),
+        ("WAYLAND_DISPLAY", "wayland-test"),
+        ("PATH", path.as_str()),
+    ];
+    let output = cli.txi(
+        &["hook", "PermissionRequest"],
+        &in_a_wayland_session,
+        QUESTION,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(cli.wait_for(5, || sent.exists()), "notify-send never ran");
+    let mut said = String::new();
+    cli.wait_for(5, || {
+        said = std::fs::read_to_string(&sent).unwrap();
+        said.ends_with("a needs you\n")
+    });
+    assert_eq!(said, "--app-name\ntx-ide\n--\ntx\na needs you\n");
+}

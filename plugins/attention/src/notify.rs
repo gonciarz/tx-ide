@@ -1,7 +1,9 @@
 //! Telling the operator: a line on the terminal's status line, a desktop notification, the bell.
-//! A desktop notification is the terminal's own (OSC 9), written to the terminal client's tty,
-//! past tmux: no helper program, and it reaches the terminal over ssh too. A terminal that is
-//! not known to show one gets none; `settings.command`, the operator's own notifier, replaces
+//! In a Wayland session with `notify-send` (libnotify) a desktop notification is the desktop's
+//! own, one whatever the terminals, since many Linux terminals show no OSC 9. Elsewhere (macOS,
+//! a server reached over ssh) it is the terminal's own (OSC 9), written to the terminal client's
+//! tty, past tmux: no helper program, and it reaches the terminal over ssh too. A terminal that
+//! is not known to show one gets none; `settings.command`, the operator's own notifier, replaces
 //! the built-in delivery for any terminal.
 
 use std::fs::OpenOptions;
@@ -14,6 +16,9 @@ use crate::marks::Need;
 
 const CLIENTS_FORMAT: &str = "#{?client_tty,#{client_name}\t#{client_tty}\t#{client_termtype},}";
 const MESSAGE_MILLISECONDS: &str = "5000";
+/// libnotify's sender of a desktop notification, and the name it is shown under.
+const NOTIFY_SEND: &str = "notify-send";
+const APP_NAME: &str = "tx-ide";
 /// The start of `#{client_termtype}` for the terminals that show an OSC 9 notification.
 const OSC9_TERMINALS: [&str; 3] = ["iTerm2", "ghostty", "WezTerm"];
 
@@ -90,12 +95,33 @@ fn write_to(tty: &str, bytes: &[u8]) -> io::Result<()> {
     OpenOptions::new().write(true).open(tty)?.write_all(bytes)
 }
 
-/// A desktop notification through every terminal that shows OSC 9.
+/// A desktop notification: the desktop's own in a Wayland session with `notify-send`, else
+/// through every terminal that shows OSC 9.
 pub fn desktop(terminals: &[Terminal], text: &str) -> io::Result<()> {
+    if wayland_session() && tx_core::program::on_path(NOTIFY_SEND) && notify_send(text).is_ok() {
+        return Ok(());
+    }
     terminals
         .iter()
         .filter(|terminal| terminal.shows_osc9())
         .try_for_each(|terminal| write_to(&terminal.tty, format!("\x1b]9;{text}\x07").as_bytes()))
+}
+
+/// Whether this server runs in a Wayland session: started from one, not reached over ssh, so
+/// the desktop that would show the notification is the operator's.
+fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+/// `notify-send -a tx-ide -- tx <text>`. Not waited for, like the operator's command.
+fn notify_send(text: &str) -> io::Result<()> {
+    Command::new(NOTIFY_SEND)
+        .args(["--app-name", APP_NAME, "--", "tx", text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
 }
 
 /// The bell of every terminal.

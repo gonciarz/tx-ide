@@ -488,9 +488,11 @@ the oldest: the pane that shows it, else a popup. `attention` (or `attention ls`
 program) lists the marks, dropping one whose agent no longer needs you; `attention clear` takes
 them all back. Settings: `finished` (`own`, the default; `all`; `none`), `message` (the
 status-line message, default on), `desktop` (`waiting`, the default: a desktop notification for
-a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `command`. The
-desktop notification is the terminal's own, the escape sequence OSC 9 written to the terminal
-client, so it needs no helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm.
+a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `command`. In a
+Wayland session (a server started from one, not reached over ssh) with `notify-send` (libnotify)
+on PATH, the desktop notification is the desktop's own, one whatever the terminals. Elsewhere it
+is the terminal's own, the escape sequence OSC 9 written to the terminal client, so it needs no
+helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm.
 For any other terminal, or a phone, set `command`: it is run by `sh` instead, with one JSON line
 on standard input, `{"id":…,"name":…,"need":"waiting"|"finished","text":…}`. Tier `ui` (it
 requires `ui`); its program is `tx-attention`.

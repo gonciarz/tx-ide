@@ -12,7 +12,7 @@
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,8 @@ use tx_core::{TxCore, VerbIo};
 use crate::ide::{self, bound, tx};
 use crate::speech::{RECORDER_BIN, try_out};
 use crate::{
-    NATIV_APP, NeywaAdapter, Settings, is_localhost_url, server_health, try_auto_start_nativ,
+    AUDIO_INPUT, NATIV_APP, NeywaAdapter, Settings, is_localhost_url, server_health,
+    try_auto_start_nativ,
 };
 
 /// The server's name among the processes of the IDE, before its port.
@@ -200,6 +201,45 @@ fn run(io: &mut VerbIo<'_>, command: &mut Command) -> Result<(), String> {
     }
 }
 
+/// The recorder, ffmpeg, able to read the audio input: installed with Homebrew on macOS; elsewhere
+/// it is the system's package to install, and must read PulseAudio (Gentoo builds it so with
+/// `USE=pulseaudio`).
+fn recorder(io: &mut VerbIo<'_>) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return brew(io, RECORDER_BIN);
+    }
+    if !on_path(RECORDER_BIN) {
+        return Err(format!(
+            "neywa: {RECORDER_BIN} is not installed: install it with the system's package \
+             manager, then run `tx neywa setup` again"
+        ));
+    }
+    let devices = Command::new(RECORDER_BIN)
+        .args(["-hide_banner", "-devices"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| recorder_failed(&error))?;
+    if !reads_audio_input(&String::from_utf8_lossy(&devices.stdout)) {
+        return Err(format!(
+            "neywa: {RECORDER_BIN} cannot record from {AUDIO_INPUT}: install one built with it \
+             (Gentoo: USE=pulseaudio), then run `tx neywa setup` again"
+        ));
+    }
+    say(io, &format!("✓ {RECORDER_BIN} ({AUDIO_INPUT})"))
+}
+
+/// Whether `ffmpeg -devices` lists [`AUDIO_INPUT`] as one it reads (`D` in the first column).
+fn reads_audio_input(devices: &str) -> bool {
+    devices.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        matches!(
+            (fields.next(), fields.next()),
+            (Some(flags), Some(name)) if flags.starts_with('D') && name == AUDIO_INPUT
+        )
+    })
+}
+
 /// Installs the Homebrew formula `program`, whose program has the same name, if it is missing.
 fn brew(io: &mut VerbIo<'_>, program: &str) -> Result<(), String> {
     if on_path(program) {
@@ -256,16 +296,17 @@ fn install_server(io: &mut VerbIo<'_>) -> Result<(), String> {
 pub fn setup(adapter: &NeywaAdapter, core: &TxCore, io: &mut VerbIo<'_>) -> Result<(), String> {
     let settings = &adapter.settings;
     let base_url = settings.base_url.trim_end_matches('/');
-    brew(io, RECORDER_BIN)?;
     // Another machine's server, and Nativ, come with what they need.
-    if is_localhost_url(base_url) && !Path::new(NATIV_APP).exists() {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            return Err(
-                "neywa: the model server needs a Mac with Apple silicon: name one that runs \
-                 it in plugins.engine-neywa.settings.base_url"
-                    .to_owned(),
-            );
-        }
+    let local_server = is_localhost_url(base_url) && !Path::new(NATIV_APP).exists();
+    if local_server && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err(
+            "neywa: the model server needs a Mac with Apple silicon: name one that runs \
+             it in plugins.engine-neywa.settings.base_url"
+                .to_owned(),
+        );
+    }
+    recorder(io)?;
+    if local_server {
         brew(io, "uv")?;
         install_server(io)?;
         if let Some(model) = settings.talk_model() {
@@ -315,6 +356,17 @@ pub fn recorder_failed(error: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_audio_input_is_read_only_when_ffmpeg_lists_it_as_input() {
+        let line = |flags: &str| format!(" {flags} {AUDIO_INPUT:<15} the input\n");
+        let listing = format!("Devices:\n D. = Demuxing supported\n --\n{}", line("DE"));
+        assert!(reads_audio_input(&listing));
+        assert!(reads_audio_input(&line("D ")));
+        assert!(!reads_audio_input(&line(" E")), "output only");
+        assert!(!reads_audio_input(" DE alsa  ALSA audio output\n"));
+        assert!(!reads_audio_input(""));
+    }
 
     #[test]
     fn a_server_is_started_on_the_address_of_the_settings_alone() {

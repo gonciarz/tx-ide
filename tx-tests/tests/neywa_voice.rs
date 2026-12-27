@@ -657,7 +657,16 @@ fn a_live_recorder_out_of_pace_is_opened_again_and_what_it_garbled_is_not_sent()
     assert_eq!(refused.status.code(), Some(1), "{refused:?}");
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
-        "tx: neywa: ffmpeg garbled what it recorded from \":default\", 4 times of 4\n"
+        format!(
+            "tx: neywa: ffmpeg garbled what it recorded from {:?}, 4 times of 4\n",
+            // The system's default input, as ffmpeg names it on macOS (avfoundation) and
+            // elsewhere (pulse).
+            if cfg!(target_os = "macos") {
+                ":default"
+            } else {
+                "default"
+            }
+        )
     );
     assert_eq!(std::fs::read_to_string(&opened).unwrap().trim(), "4");
     assert!(!cli.state().join("neywa-talk.json").exists());
@@ -1148,4 +1157,56 @@ fn what_was_said_outlives_the_pane_and_the_recorder() {
         "spawn a developer.\n"
     );
     let _ = cli.tmux(&["kill-server"]);
+}
+
+/// Off macOS, `setup` for a server on another machine wants an ffmpeg of the system's that reads
+/// PulseAudio, and says how to get one; Homebrew is no part of it.
+#[test]
+fn setup_off_macos_asks_for_an_ffmpeg_that_reads_pulseaudio() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let cli = Cli::new();
+    configured(&cli, "http://localhost.invalid:1");
+    let machine = cli.dir.path().join("machine");
+    std::fs::create_dir_all(&machine).unwrap();
+    let setup = |path: &str| cli.run(&["neywa", "setup"], &[("PATH", path)], "");
+    let stopped = setup(machine.to_str().unwrap());
+    assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&stopped.stderr),
+        "tx: neywa: ffmpeg is not installed: install it with the system's package manager, then \
+         run `tx neywa setup` again\n"
+    );
+    // One built without PulseAudio lists other inputs only.
+    let without = tx_tests::shim_path_in(
+        &machine.join("without"),
+        &[(
+            "ffmpeg",
+            "printf ' DE alsa            ALSA audio output\\n  E pulse           Pulse audio output\\n'",
+        )],
+    );
+    let stopped = setup(&without);
+    assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&stopped.stderr),
+        "tx: neywa: ffmpeg cannot record from pulse: install one built with it (Gentoo: \
+         USE=pulseaudio), then run `tx neywa setup` again\n"
+    );
+    let with = tx_tests::shim_path_in(
+        &machine.join("with"),
+        &[(
+            "ffmpeg",
+            "printf ' DE pulse           Pulse audio output\\n'",
+        )],
+    );
+    let output = setup(&with);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("✓ ffmpeg (pulse)"),
+        "{output:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("Homebrew"),
+        "{output:?}"
+    );
 }

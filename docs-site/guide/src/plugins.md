@@ -171,7 +171,9 @@ engine it has a verb for the server itself:
   (`ffmpeg` and `uv` with Homebrew; the model server, `mlx-vlm`, with uv, in an environment of
   its own), downloads the speech model (0.6 GB), has the server transcribe a second of silence,
   and says which line turns the keys on. It shows each command that installs something as it
-  runs it. Run again, it does what is left.
+  runs it. Run again, it does what is left. Off macOS the model server must run on another
+  machine (`settings.base_url`), and `setup` only checks the recorder: an `ffmpeg` from the
+  system's packages that reads PulseAudio (Gentoo builds it so with `USE=pulseaudio`).
 - `tx neywa transcribe <audio file>` prints what the server's speech model hears in a file
   (`POST /v1/audio/transcriptions`). The model is `settings.speech_model`: Cohere Transcribe 2
   Nano (`mlx-community/cohere-transcribe-2.0-nano-8bit`) unless you name another; `null` asks
@@ -240,8 +242,10 @@ engine it has a verb for the server itself:
   while another speech model in use (Nativ's own dictation) is swapped with this one on demand.
   An utterance is two minutes at most, the server's limit. Nothing is written to disk.
 
-  The recorder is `ffmpeg`, on `settings.microphone`: `:default`, or
-  `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`. It records the machine tx
+  The recorder is `ffmpeg`, on `settings.microphone` (unset: the system's default input). On
+  macOS it reads avfoundation: `:default`, or `:<index>` from `ffmpeg -f avfoundation
+  -list_devices true -i ""`; elsewhere PulseAudio, which PipeWire serves too: `default`, or a
+  source's name from `pactl list short sources`. It records the machine tx
   runs on, so this is for sitting at that machine, not for a terminal attached from elsewhere.
   macOS asks once for microphone access for the terminal app the IDE's tmux server was started
   from. A recording is kept in memory, is a file in the run directory

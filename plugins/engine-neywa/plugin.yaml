@@ -13,7 +13,7 @@ settings:
   autocompact_pct: null          # compact at this share of the context, 1-100; null: Claude Code's
   auto_start: false              # start Nativ when the server on this machine is down
   preload: true
-  microphone: ":default"         # what `tx neywa talk` records: ffmpeg's avfoundation audio input
+  microphone: null               # what `tx neywa talk` records, as ffmpeg names it (avfoundation on macOS, pulse elsewhere); null: the system's default input
   speech_model: mlx-community/cohere-transcribe-2.0-nano-8bit   # what transcribes: Cohere
                                  # Transcribe 2 Nano; null: the speech model the server holds
   speech_language: null          # the language spoken (`en`, `pl`); null: the model's own default

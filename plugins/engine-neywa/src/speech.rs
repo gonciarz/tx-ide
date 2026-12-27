@@ -39,7 +39,7 @@ use crate::bar::{self, Bar};
 use crate::ide::{self, bound, takes_text, tx};
 use crate::live::{self, Said};
 use crate::typist::Typist;
-use crate::{NeywaAdapter, ServerHealth, Settings, curl, local, server_health};
+use crate::{AUDIO_INPUT, NeywaAdapter, ServerHealth, Settings, curl, local, server_health};
 
 /// The program that records.
 pub const RECORDER_BIN: &str = "ffmpeg";
@@ -512,7 +512,7 @@ fn record(
     let log = File::create(run.join(LOG_FILE)).map_err(|error| error.to_string())?;
     // Raw samples on its output, each packet as it is recorded.
     let mut recorder = Command::new(RECORDER_BIN)
-        .args(["-nostdin", "-loglevel", "error", "-f", "avfoundation", "-i"])
+        .args(["-nostdin", "-loglevel", "error", "-f", AUDIO_INPUT, "-i"])
         .arg(microphone)
         .args(["-ac", "1", "-ar"])
         .arg(sample_rate.to_string())
@@ -649,10 +649,10 @@ fn listen<'scope, 'env>(
         (recording, asking)
     });
     let run = &core.config().directories.run;
-    let open = || record(run, &settings.microphone, sample_rate, &sink, &reports);
+    let open = || record(run, settings.microphone(), sample_rate, &sink, &reports);
     let mut listening = Listening {
         run,
-        microphone: &settings.microphone,
+        microphone: settings.microphone(),
         request,
         recorder: open()?,
         session: session.as_ref(),

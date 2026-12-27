@@ -68,8 +68,19 @@ pub const RECOMMENDED_APC_MEMORY_GB: f64 = 16.0;
 
 /// The plugin's id: where its settings are, and what its keys are named after.
 pub const PLUGIN_ID: &str = "engine-neywa";
-/// The system's default audio input, in ffmpeg's `avfoundation` words.
-pub const DEFAULT_MICROPHONE: &str = ":default";
+/// How ffmpeg reads audio input here: `avfoundation` on macOS, PulseAudio (which PipeWire
+/// serves too) elsewhere.
+pub const AUDIO_INPUT: &str = if cfg!(target_os = "macos") {
+    "avfoundation"
+} else {
+    "pulse"
+};
+/// The system's default audio input, in [`AUDIO_INPUT`]'s words.
+pub const DEFAULT_MICROPHONE: &str = if cfg!(target_os = "macos") {
+    ":default"
+} else {
+    "default"
+};
 /// What `transcribe` and `talk` ask unless told otherwise: Cohere Transcribe 2 Nano, open weights
 /// that the server fetches (0.6 GB) and loads when it is first asked.
 pub const DEFAULT_SPEECH_MODEL: &str = "mlx-community/cohere-transcribe-2.0-nano-8bit";
@@ -147,9 +158,10 @@ pub struct Settings {
     /// A speech model that transcribes while it is fed (a streaming one), for `talk`. None:
     /// `talk` asks `speech_model` again and again for what was said so far.
     pub live_speech_model: Option<String>,
-    /// The audio input `talk` records, as ffmpeg's `avfoundation` names it: `:default`, or
-    /// `:<index>` from `ffmpeg -f avfoundation -list_devices true -i ""`.
-    pub microphone: String,
+    /// The audio input `talk` records, as ffmpeg's [`AUDIO_INPUT`] names it; none: the system's
+    /// default ([`DEFAULT_MICROPHONE`]). On macOS `:<index>` from `ffmpeg -f avfoundation
+    /// -list_devices true -i ""`; elsewhere a source's name from `pactl list short sources`.
+    pub microphone: Option<String>,
 }
 
 impl Default for Settings {
@@ -167,8 +179,15 @@ impl Default for Settings {
             speech_model: Some(DEFAULT_SPEECH_MODEL.to_owned()),
             speech_language: None,
             live_speech_model: None,
-            microphone: DEFAULT_MICROPHONE.to_owned(),
+            microphone: None,
         }
+    }
+}
+
+impl Settings {
+    /// The audio input `talk` records: the one named, else the system's default.
+    pub fn microphone(&self) -> &str {
+        self.microphone.as_deref().unwrap_or(DEFAULT_MICROPHONE)
     }
 }
 

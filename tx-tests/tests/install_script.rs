@@ -32,6 +32,13 @@ fn tools() -> bool {
     found
 }
 
+fn program_on_path(name: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join(name))
+        .find(|program| program.is_file())
+        .unwrap_or_else(|| panic!("{name} is not on PATH"))
+}
+
 fn home() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("tx-install")
@@ -397,6 +404,41 @@ fn the_programs_the_selected_plugins_need_are_looked_up() {
         "{}",
         run.stdout
     );
+}
+
+/// The first run on a bare machine: each requirement that is missing is named with where to get
+/// it, all of them at once, and nothing after them runs.
+#[test]
+fn a_missing_requirement_is_named_with_how_to_get_it() {
+    let home = home();
+    let bare = home.path().join("bare");
+    std::fs::create_dir(&bare).unwrap();
+    // What the script calls before it looks for its requirements.
+    for tool in ["bash", "cat", "date", "dirname"] {
+        std::os::unix::fs::symlink(program_on_path(tool), bare.join(tool)).unwrap();
+    }
+    let output = Command::new(bare.join("bash"))
+        .arg(script())
+        .arg("--dry-run")
+        .env_clear()
+        .env("PATH", &bare)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let printed = plain(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    for (tool, source) in [
+        ("cargo", "https://rustup.rs"),
+        ("tmux", "brew install tmux"),
+        ("jq", "brew install jq"),
+    ] {
+        assert!(
+            reported(&printed, tool, "missing") && reported(&printed, tool, source),
+            "{tool} in:\n{printed}"
+        );
+    }
+    assert!(!printed.contains("Plugins (tx setup"), "{printed}");
 }
 
 /// `tx doctor` is the chat plugin's verb: the step runs only when chat is selected.

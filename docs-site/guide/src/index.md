@@ -40,15 +40,15 @@ one front end; every action an operator, a key binding or an agent takes goes th
 
 ## Install
 
-You need Rust 1.92 or newer, tmux, git and jq; for the IDE also fzf and `nvim`, and at least one
-engine CLI (`claude` or `codex`). The installer warns about each program a plugin you selected
-needs and `PATH` does not have. Then:
+You need Rust 1.92 or newer, tmux 3.8 or newer, git and jq; for the IDE also fzf and `nvim`, and
+at least one engine CLI (`claude` or `codex`). The installer warns about each program a plugin you
+selected needs and `PATH` does not have. Then:
 
 ```sh
-git clone <this-repo> ~/tx-ide-rs
-~/tx-ide-rs/install --dry-run   # print what every step would do, change nothing
-~/tx-ide-rs/install             # choose the plugins, build them, install tx and txi, tx update
-tx ui attach                    # the IDE: lands on the home screen
+git clone https://github.com/tx-devs/tx-ide ~/tx-ide
+~/tx-ide/install --dry-run   # print what every step would do, change nothing
+~/tx-ide/install             # choose the plugins, build them, install tx, txi and tx-harness, tx update
+tx ui attach                 # the IDE: lands on the home screen
 ```
 
 Which of the shipped plugins an install takes is a preset: `headless` (what an agent needs

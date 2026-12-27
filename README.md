@@ -108,8 +108,9 @@ Also in the box: **mockups** (`tx mockup`) for ratatui UI brainstorming with an 
 
 ## Install
 
-tx targets macOS. You need **Rust 1.92+** (`cargo`), **tmux** (3.6 recommended for automatic
-dark/light theme detection), **jq** and **git**.
+tx targets macOS. You need **Rust 1.92+** (`cargo`), **tmux**, **jq** and **git**.
+Use tmux 3.8 or later: older versions can crash their whole server when a control client, which
+remote agents use, is still starting.
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide

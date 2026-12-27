@@ -2009,6 +2009,23 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).into_owned()
         }
 
+        /// Kills the server and tells whether its process ends. `kill-server` returns before that,
+        /// and until then a new server can't start on the same socket.
+        fn ends_when_killed(&self) -> bool {
+            let pid = self.tmux_checked(&["display-message", "-p", "#{pid}"]);
+            let pid: libc::pid_t = pid.trim().parse().unwrap();
+            self.tmux_checked(&["kill-server"]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                if std::time::Instant::now() > deadline {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            true
+        }
+
         /// The control script for `session`, run as a host runs it.
         fn run_control_script(&self, shell: &[&str], session: &str) -> Child {
             let location = RemoteLocation {
@@ -2099,7 +2116,10 @@ mod tests {
 
             assert!(ends(&mut client), "{shell:?}: the script stayed");
             assert!(leaves_nothing(&client), "{shell:?}: the client stayed");
-            server.tmux_checked(&["kill-server"]);
+            assert!(
+                server.ends_when_killed(),
+                "{shell:?}: the old server stayed"
+            );
             server.tmux_checked(&["new-session", "-d", "-s", "w", "sleep", "60"]);
             assert_eq!(server.temporary_files(), 0, "{shell:?}");
         }

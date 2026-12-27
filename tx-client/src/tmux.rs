@@ -11,12 +11,16 @@ use std::process::{Command, Stdio};
 use tx_core::TxCore;
 use tx_core::plugin::external::PLUGIN_GIVEN_ENV;
 
-use crate::views::{HOME_FLOOR_OPTION, KIND_OPTION, VIEW_OPTION, ViewKind};
+use crate::views::{
+    HOME_FLOOR_OPTION, KIND_OPTION, LIST_FORMAT, VIEW_OPTION, View, ViewKind, parse_views,
+};
 
 /// Under `<config>/nvim/`: the user's own lua file for nvim views.
 pub const NVIM_USER_FILE: &str = "tx.lua";
 
 const BINARY: &str = "tmux";
+/// The line between two commands' output in a batched call.
+const BATCH_SEPARATOR: &str = "__TX_BATCH_SEP__";
 /// The nvim runtime directory (`<data>/nvim`, `lua/` and `plugin/`), prepended to every nvim
 /// view's runtimepath by `views::open`.
 pub const NVIM_RESOURCE: &str = "nvim";
@@ -119,6 +123,15 @@ fn non_empty(value: &str) -> Option<String> {
 
 /// Inner session name → every pane surfacing it, in first-seen order.
 pub type AttachmentMap = Vec<(String, Vec<Location>)>;
+
+/// What a list of the server's sessions shows, read in one tmux call.
+pub struct ListSnapshot {
+    /// What [`crate::views::list`] returns.
+    pub views: Vec<View>,
+    /// Session name → `$N` id for every live session.
+    pub targets: HashMap<String, String>,
+    pub attachments: AttachmentMap,
+}
 
 /// Usable window on one terminal client.
 pub struct PopupArea {
@@ -333,23 +346,14 @@ impl Ui {
     /// Runs several tmux commands in a single subprocess (`cmd1 ; sep ; cmd2 ; …`), returning one
     /// output section per command.
     pub fn quiet_batch(&self, commands: &[&[&str]]) -> (bool, Vec<String>) {
-        const SEPARATOR: &str = "__TX_BATCH_SEP__";
         if commands.is_empty() {
             return (true, Vec::new());
         }
-        let mut args: Vec<&str> = Vec::new();
-        for (index, command) in commands.iter().enumerate() {
-            if index > 0 {
-                args.push(";");
-                args.push("display-message");
-                args.push("-p");
-                args.push(SEPARATOR);
-                args.push(";");
-            }
-            args.extend_from_slice(command);
-        }
-        let (ok, stdout) = self.quiet(&args);
-        (ok, split_batch_output(&stdout, SEPARATOR, commands.len()))
+        let (ok, stdout) = self.quiet(&batch_args(commands));
+        (
+            ok,
+            split_batch_output(&stdout, BATCH_SEPARATOR, commands.len()),
+        )
     }
 
     pub fn pane_option(&self, pane: &str, option: &str) -> Option<String> {
@@ -369,9 +373,13 @@ impl Ui {
             .collect()
     }
 
-    /// Session name → `$N` id AND attachment map in a single batched tmux call (3 forks → 1).
-    pub fn live_targets_and_attachments(&self) -> (HashMap<String, String>, AttachmentMap) {
-        let (_, sections) = self.quiet_batch(&[
+    /// The view listing, [`Self::live_targets`] and the attachment map in a single batched tmux
+    /// call. Fails only as the view listing alone does: a later command that fails leaves its
+    /// part empty.
+    pub fn list_snapshot(&self) -> Result<ListSnapshot, UiError> {
+        let view_listing: &[&str] = &["list-sessions", "-F", LIST_FORMAT];
+        let commands: [&[&str]; 4] = [
+            view_listing,
             &["list-sessions", "-F", "#{session_name}\t#{session_id}"],
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
             &[
@@ -380,14 +388,33 @@ impl Ui {
                 "-F",
                 "#{pane_tty}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_index}",
             ],
-        ]);
-        let targets = sections[0]
+        ];
+        let output = self
+            .command(&batch_args(&commands))
+            .output()
+            .map_err(UiError::Spawn)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // tmux stops at the first command that fails: no separator, so it was the view listing.
+        if !output.status.success() && !stdout.contains(BATCH_SEPARATOR) {
+            let error = UiError::Failed {
+                args: view_listing.join(" "),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            };
+            if !error.is_no_server() {
+                return Err(error);
+            }
+        }
+        let sections = split_batch_output(&stdout, BATCH_SEPARATOR, commands.len());
+        let targets = sections[1]
             .lines()
             .filter_map(|line| line.split_once('\t'))
             .map(|(name, id)| (name.to_owned(), id.to_owned()))
             .collect();
-        let attachments = group_attachments(parse_attachment_join(&sections[1], &sections[2]));
-        (targets, attachments)
+        Ok(ListSnapshot {
+            views: parse_views(&sections[0]),
+            targets,
+            attachments: group_attachments(parse_attachment_join(&sections[2], &sections[3])),
+        })
     }
 
     /// Every tmux session name that currently has at least one client attached (nested view pane,
@@ -1073,6 +1100,11 @@ pub fn walk_to_outer_client_with_pane(
 /// POSIX single-quote.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// The argv that runs `commands` in order in one call, [`BATCH_SEPARATOR`] between their outputs.
+fn batch_args<'a>(commands: &[&[&'a str]]) -> Vec<&'a str> {
+    commands.join(&[";", "display-message", "-p", BATCH_SEPARATOR, ";"][..])
 }
 
 fn split_batch_output(stdout: &str, separator: &str, expected: usize) -> Vec<String> {

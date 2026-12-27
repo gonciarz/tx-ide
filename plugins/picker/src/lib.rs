@@ -10,7 +10,7 @@
 mod picker_filter;
 mod picker_keys;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tx_core::events::now;
-use tx_core::{Agent, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
+use tx_core::{Agent, AgentId, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
 use tx_client::message::{MessageMode, Messenger, compose};
 use tx_client::render::{
@@ -29,8 +29,8 @@ use tx_client::render::{
 };
 use tx_client::show::Show;
 use tx_client::theme::{Role, active};
-use tx_client::tmux::Ui;
-use tx_client::views::{self, View};
+use tx_client::tmux::{ListSnapshot, Ui};
+use tx_client::views;
 
 use picker_filter::{
     LOCAL_HOST, chips_line_with_hosts, hidden_hosts_path, hidden_path, panel_legend,
@@ -328,7 +328,8 @@ pub fn fzf_args_with_hosts(
 /// the running agents and programs, less the hidden roles and hosts.
 struct Listing {
     agents: Vec<Agent>,
-    views: Vec<View>,
+    /// With the targets and attachments of the same moment.
+    tmux: ListSnapshot,
     hidden: Vec<&'static str>,
     available_hosts: Vec<String>,
     hidden_hosts: Vec<String>,
@@ -337,7 +338,7 @@ struct Listing {
 impl Listing {
     fn gather(core: &TxCore, ui: &Ui) -> Result<Self, VerbError> {
         let (records, _) = core.refresh_all_records()?;
-        views::close_orphans(ui, core).map_err(ui_failed)?;
+        let mut tmux = snapshot_without_orphans(core, ui, &records)?;
         tx_client::remote::trigger_refresh(core);
         let remote_entries = tx_client::remote::cached_agents(core);
         let mut available_hosts = configured_hosts(core);
@@ -354,7 +355,7 @@ impl Listing {
             available_hosts.push(LOCAL_HOST.to_owned());
             available_hosts.extend(host_set);
         }
-        let remote_targets: std::collections::HashSet<String> = remote_entries
+        let remote_targets: HashSet<String> = remote_entries
             .iter()
             .map(|entry| entry.target.clone())
             .collect();
@@ -368,22 +369,18 @@ impl Listing {
                 .filter(|entry| entry.agent.state != tx_core::LlmEngineState::Ended)
                 .map(|entry| entry.to_display_agent()),
         );
-        let views: Vec<View> = views::list(ui)
-            .map_err(ui_failed)?
-            .into_iter()
-            .filter(|view| {
-                !(view.kind == views::ViewKind::Remote
-                    && view
-                        .bound
-                        .as_deref()
-                        .is_some_and(|bound| remote_targets.contains(bound)))
-            })
-            .collect();
+        tmux.views.retain(|view| {
+            !(view.kind == views::ViewKind::Remote
+                && view
+                    .bound
+                    .as_deref()
+                    .is_some_and(|bound| remote_targets.contains(bound)))
+        });
         let hidden = read_hidden(&hidden_path(core)).map_err(hidden_failed)?;
         let hidden_hosts = read_hidden_hosts(&hidden_hosts_path(core)).map_err(hidden_failed)?;
         Ok(Listing {
             agents,
-            views,
+            tmux,
             hidden,
             available_hosts,
             hidden_hosts,
@@ -394,7 +391,7 @@ impl Listing {
         self.agents
             .iter()
             .map(PickerEntry::Agent)
-            .chain(self.views.iter().map(PickerEntry::View))
+            .chain(self.tmux.views.iter().map(PickerEntry::View))
             .filter(|entry| {
                 listed(*entry)
                     && !self.hidden.contains(&role_of(*entry))
@@ -429,8 +426,7 @@ impl Listing {
     }
 
     /// The picker feed, newline-terminated.
-    fn feed(&self, ui: &Ui, namew: i64, hostw: i64) -> String {
-        let (targets, attachments) = ui.live_targets_and_attachments();
+    fn feed(&self, namew: i64, hostw: i64) -> String {
         let rows: Vec<Row<'_>> = self
             .entries()
             .map(|entry| {
@@ -439,8 +435,10 @@ impl Listing {
                 let lookup = tmux_name.as_deref().unwrap_or(entry.name());
                 Row {
                     entry,
-                    target: targets.get(lookup).map_or("", String::as_str),
-                    attached: attachments
+                    target: self.tmux.targets.get(lookup).map_or("", String::as_str),
+                    attached: self
+                        .tmux
+                        .attachments
                         .iter()
                         .find(|(name, _)| name == lookup)
                         .map_or(&[][..], |(_, locations)| locations.as_slice()),
@@ -448,6 +446,34 @@ impl Listing {
             })
             .collect();
         format!("{}\n", picker_rows_with_host(&rows, namew, hostw, now()))
+    }
+}
+
+/// What tmux holds, once the programs whose agent is gone are closed. `records`, just
+/// refreshed, only say which to suspect: an agent and its program can both have started since,
+/// so core confirms each before it is closed.
+fn snapshot_without_orphans(
+    core: &TxCore,
+    ui: &Ui,
+    records: &[Agent],
+) -> Result<ListSnapshot, VerbError> {
+    let running: HashSet<&AgentId> = records
+        .iter()
+        .filter(|agent| agent.state != tx_core::LlmEngineState::Ended)
+        .map(|agent| &agent.id)
+        .collect();
+    let snapshot = ui.list_snapshot().map_err(ui_failed)?;
+    let suspects = snapshot.views.iter().filter(|view| {
+        view.parent_id
+            .as_ref()
+            .is_some_and(|parent| !running.contains(parent))
+    });
+    let closed = views::close_orphans_among(ui, core, suspects).map_err(ui_failed)?;
+    if closed.is_empty() {
+        Ok(snapshot)
+    } else {
+        // Closing also ends what the program's panes showed: read again.
+        ui.list_snapshot().map_err(ui_failed)
     }
 }
 
@@ -468,7 +494,7 @@ impl Verb for List {
         let listing = Listing::gather(core, &ui)?;
         let hostw = hostw_from(std::env::var("HOSTW").ok().as_deref())
             .unwrap_or_else(|| listing.hostw());
-        let text = listing.feed(&ui, namew, hostw);
+        let text = listing.feed(namew, hostw);
         io.stdout
             .write_all(text.as_bytes())
             .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
@@ -568,7 +594,7 @@ impl Verb for Pick {
                     chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
                 ),
             );
-            let text = listing.feed(&ui, namew, hostw);
+            let text = listing.feed(namew, hostw);
             let mut args = fzf_args_with_hosts(
                 &own,
                 &tx,

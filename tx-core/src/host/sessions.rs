@@ -27,7 +27,8 @@ const NVIM_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Keep Unix domain socket paths below macOS's 104-byte `sun_path` limit.
 const MAX_SOCKET_PATH_BYTES: usize = 96;
 
-const LIST_FORMAT: &str = "#{session_name}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
+/// What [`list`] asks `list-sessions` for: one line per session, as [`parse_sessions`] reads it.
+pub const LIST_FORMAT: &str = "#{session_name}\t#{?@tx-id,0,#{@tx-view}}\t#{@tx-view-kind}\t#{@tx-view-parent}\t#{@tx-view-bound}\t#{@tx-view-tags}\t#{@tx-view-created}\t#{session_path}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
@@ -530,8 +531,17 @@ pub fn rename(server: &Server, name: &str, new_name: &str) -> Result<(), Session
 /// Closes processes whose parent agent is gone, forgotten by core or no longer running
 /// (checked against tmux through `refresh_agent`). Returns the closed names.
 pub fn close_orphans(server: &Server, core: &TxCore) -> Result<Vec<String>, SessionError> {
+    close_orphans_among(server, core, list(server)?)
+}
+
+/// [`close_orphans`] for the sessions of a listing the caller already has.
+pub fn close_orphans_among(
+    server: &Server,
+    core: &TxCore,
+    sessions: impl IntoIterator<Item = Session>,
+) -> Result<Vec<String>, SessionError> {
     let mut closed = Vec::new();
-    for process in list(server)?
+    for process in sessions
         .into_iter()
         .filter(|process| !process.kind.is_attachable())
     {

@@ -1,5 +1,6 @@
 //! The picker plugin through the binary: the feed, the nesting `pick`, the plugin switch.
 
+use std::path::PathBuf;
 use std::process::Command;
 
 use tx_tests::{Cli, pane_id_of};
@@ -44,6 +45,106 @@ fn list_is_empty_newline_without_sessions() {
     tx_tests::require_tmux!();
     let cli = Cli::with_plugins(&["picker"]);
     assert_eq!(cli.ok(&["_list"]), "\n");
+}
+
+/// A program of the agent `parent`.
+fn open_program(cli: &Cli, name: &str, parent: &str) {
+    cli.ok(&[
+        "process", "open", name, "--kind", "shell", "--parent", parent, "--", "sleep", "600",
+    ]);
+}
+
+fn has_session(cli: &Cli, name: &str) -> bool {
+    cli.tmux(&["has-session", "-t", &format!("={name}")])
+        .status
+        .success()
+}
+
+/// The names in the feed of `tx _list`, run with a `tmux` on PATH that logs each call, one line
+/// each, after `before`; with those lines.
+fn list_logging_tmux(cli: &Cli, before: &str) -> (Vec<String>, Vec<String>) {
+    let tmux = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("tmux"))
+        .find(|candidate| candidate.is_file())
+        .unwrap();
+    let log: PathBuf = cli.state().join("tmux-calls");
+    let path = cli.shim_path(&[(
+        "tmux",
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\n{before}\nexec '{}' \"$@\"",
+            log.display(),
+            tmux.display()
+        ),
+    )]);
+    let output = cli
+        .command(&["_list"], &[("PATH", &path)])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let names = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split('\t').next().unwrap().to_owned())
+        .collect();
+    let calls = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (names, calls)
+}
+
+#[test]
+fn list_takes_two_tmux_calls_however_many_programs_there_are() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
+    cli.create_fake("a");
+    cli.create_fake("b");
+    open_program(&cli, "one", "a");
+    open_program(&cli, "two", "a");
+    open_program(&cli, "three", "b");
+    let (mut names, calls) = list_logging_tmux(&cli, "");
+    names.sort();
+    assert_eq!(names, ["a", "b", "one", "three", "two"]);
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+}
+
+#[test]
+fn list_closes_the_program_of_an_ended_agent() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
+    cli.create_fake("a");
+    cli.create_fake("b");
+    open_program(&cli, "orphan", "a");
+    assert!(cli.tmux(&["kill-session", "-t", "=a"]).status.success());
+    let (names, _) = list_logging_tmux(&cli, "");
+    assert_eq!(names, ["b"]);
+    assert!(!has_session(&cli, "orphan"));
+}
+
+/// The agent and its program can both start after the records were read: here the record shows
+/// up just before the listing that holds the program.
+#[test]
+fn list_keeps_a_program_whose_agent_the_first_reading_missed() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["picker"]);
+    let id = cli.create_fake("a");
+    open_program(&cli, "program", "a");
+    let record = tx_tests::record_path(&cli, &id);
+    let hidden = cli.state().join("hidden-record");
+    std::fs::rename(&record, &hidden).unwrap();
+    let reveal = format!(
+        "case \"$*\" in *list-panes*) mv '{}' '{}' ;; esac",
+        hidden.display(),
+        record.display()
+    );
+    let (names, _) = list_logging_tmux(&cli, &reveal);
+    assert_eq!(names, ["program"]);
+    assert!(has_session(&cli, "program"));
 }
 
 #[test]

@@ -13,10 +13,13 @@
 //! loop sleeps in between. A look that finds one, or any event but a lost focus, wakes it and
 //! asks for a fresh context. A home that starts unseen still draws until a frame has shown its
 //! first context, so an attach never finds a blank pane.
+//! The terminal is not asked for its size at every frame: a resize event sets it, and each
+//! refresh looks again, as a resize before the first `poll` sends no event. An ordinary frame
+//! leaves in one write, a whole repaint in a few.
 //! Raw mode and the alternate screen are restored on every exit path. Keys pass [`accept`]
 //! first: no chords, and a home opened by an attach starts with a [`GRACE`] period.
 
-use std::io;
+use std::io::{self, BufWriter, Stdout};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -25,6 +28,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use ratatui::layout::{Position, Rect, Size};
+use ratatui::prelude::CrosstermBackend;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use tx_client::tmux::Ui;
 use tx_core::{LlmEngineState, TxCore};
 
@@ -41,6 +47,12 @@ pub const REFRESH: Duration = Duration::from_secs(1);
 pub const FIRST_DATA: Duration = Duration::from_millis(60);
 /// How often a parked loop takes up the reply it waits for: what a waking look adds to its delay.
 const PARKED_TICK: Duration = Duration::from_millis(50);
+/// What stdout's writer holds: an ordinary frame, at most 8 KB, many times over. A whole repaint
+/// is larger and leaves in several writes, for less memory held.
+const FRAME_BYTES: usize = 64 * 1024;
+
+/// A terminal with a fixed viewport, which ratatui never resizes by itself.
+type Screen = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
 
 pub struct Options {
     /// Opened by an attach: the [`GRACE`] period applies.
@@ -92,7 +104,15 @@ pub fn run(core: &TxCore, home: &mut Home, options: &Options) -> io::Result<Opti
         let mut backdrop = catalogue
             .zip(theme)
             .map(|(catalogue, index)| (catalogue.themes[index].1)());
-        let mut terminal = ratatui::try_init()?;
+        // For raw mode, the alternate screen and the panic hook; its terminal draws nothing.
+        let area = ratatui::try_init()?.get_frame().area();
+        let writer = BufWriter::with_capacity(FRAME_BYTES, io::stdout());
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(writer),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )?;
         if backdrop.is_some() {
             execute!(io::stdout(), EnableMouseCapture, EnableFocusChange)?;
         }
@@ -315,7 +335,7 @@ fn spinning(home: &Home) -> bool {
 fn event_loop(
     home: &mut Home,
     options: &Options,
-    terminal: &mut ratatui::DefaultTerminal,
+    terminal: &mut Screen,
     requests: &Sender<Request>,
     replies: &Receiver<Reply>,
     theme: &mut Option<usize>,
@@ -341,6 +361,8 @@ fn event_loop(
             return Err(io::Error::other("the data worker stopped"));
         }
     }
+    // The terminal's size as last heard; the viewport follows it at the next frame.
+    let mut size = terminal.get_frame().area().as_size();
     let mut focused = true;
     let mut changed = true;
     // Whether a frame has shown a context.
@@ -348,7 +370,10 @@ fn event_loop(
     let mut last_frame = started;
     let mut scratch = ratatui::buffer::Buffer::default();
     loop {
-        changed |= data.receive(home)?;
+        if data.receive(home)? {
+            changed = true;
+            size = terminal.size()?;
+        }
         changed |= home.expire_notice(Instant::now());
         data.request(home)?;
         if focused && !data.parked {
@@ -367,6 +392,7 @@ fn event_loop(
         if (changed && (!data.parked || !painted)) || (periodic && last_frame.elapsed() >= interval)
         {
             last_frame = Instant::now();
+            follow_size(terminal, size)?;
             terminal.draw(|f| {
                 ui::draw_frame_with_scratch(
                     home,
@@ -413,7 +439,8 @@ fn event_loop(
                     changed = true;
                     continue;
                 }
-                Event::Resize(..) => {
+                Event::Resize(width, height) => {
+                    size = Size::new(width, height);
                     changed = true;
                     continue;
                 }
@@ -458,6 +485,16 @@ fn event_loop(
             }
         }
     }
+}
+
+/// Resizes the viewport to `size` if it differs: ratatui clears the screen then, and the next
+/// frame repaints all of it.
+fn follow_size(terminal: &mut Screen, size: Size) -> io::Result<()> {
+    let area = Rect::from((Position::ORIGIN, size));
+    if terminal.get_frame().area() != area {
+        terminal.resize(area)?;
+    }
+    Ok(())
 }
 
 /// What to do with mouse capture and focus reporting when the backdrop goes from `before` to

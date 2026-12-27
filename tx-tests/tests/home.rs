@@ -829,6 +829,161 @@ fn an_unseen_home_parks_until_a_client_attaches() {
     );
 }
 
+/// The home pane as drawn, half-blocks as in [`screen`]. Not trimmed: a line's number is its row.
+fn drawn(cli: &Cli, pane: &str) -> Vec<String> {
+    String::from_utf8_lossy(&cli.tmux(&["capture-pane", "-p", "-t", pane]).stdout)
+        .replace('▀', " ")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether the themes-off home fills a pane of `height` rows with nothing left over: one header,
+/// on the first row, and one footer, on the last.
+fn fills(lines: &[String], height: usize) -> bool {
+    let rows = |found: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        (0..lines.len()).filter(|&row| found(&lines[row])).collect()
+    };
+    lines.len() == height
+        && rows(&|line| line.starts_with("tx ")) == [0]
+        && rows(&|line| line.contains("enter attach")) == [height - 1]
+}
+
+fn pane_size(cli: &Cli, pane: &str) -> (usize, usize) {
+    let size = cli.tmux_out(&[
+        "display-message",
+        "-p",
+        "-t",
+        pane,
+        "#{pane_width} #{pane_height}",
+    ]);
+    let (width, height) = size.split_once(' ').unwrap();
+    (width.parse().unwrap(), height.parse().unwrap())
+}
+
+/// Where a themed home's header, agent row and footer are: `(row, column)` of every occurrence
+/// of each. The scene around them moves; they do not.
+fn text_places(lines: &[String]) -> [Vec<(usize, usize)>; 3] {
+    ["running ·", " a ", "enter attach"].map(|text| {
+        lines
+            .iter()
+            .enumerate()
+            .flat_map(|(row, line)| {
+                line.match_indices(text)
+                    .map(move |(byte, _)| (row, line[..byte].chars().count()))
+            })
+            .collect()
+    })
+}
+
+/// The outer terminal is resized, and with it the home's pane: the next frames fill the new size.
+#[test]
+fn a_resized_home_fills_its_new_size() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(&cli, PLAIN_HOME);
+    cli.create("a");
+    floor(&cli);
+    let pane = home_pane(&cli);
+    for (width, height) in [(160, 50), (80, 24), (130, 36)] {
+        let (x, y) = (width.to_string(), height.to_string());
+        let resized = outer(
+            &cli,
+            &["resize-window", "-t", "=outer:", "-x", &x, "-y", &y],
+        );
+        assert!(resized.status.success());
+        assert!(
+            cli.wait_for(5, || pane_size(&cli, &pane).0 == width
+                && fills(&drawn(&cli, &pane), pane_size(&cli, &pane).1)),
+            "{width}x{height}:\n{}",
+            drawn(&cli, &pane).join("\n")
+        );
+    }
+}
+
+/// The same with a backdrop: the resized home's text is where a home started at that size draws it.
+#[test]
+fn a_resized_home_with_a_backdrop_draws_as_one_started_at_that_size() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(
+        &cli,
+        "plugins:\n  assistant: { enabled: false }\n  layouts: { enabled: false }\n",
+    );
+    cli.create("a");
+    hand_made_home(&cli, "sh");
+    cli.ok(&["_home-install", "home"]);
+    attach_home(&cli);
+    let pane = home_pane(&cli);
+    let shown = || text_places(&drawn(&cli, &pane));
+    let once_each = |places: &[Vec<(usize, usize)>]| places.iter().all(|found| found.len() == 1);
+    assert!(cli.wait_for(10, || once_each(&shown())), "{}", screen(&cli));
+    for (width, height) in [("160", "50"), ("80", "24"), ("130", "36")] {
+        let before = shown();
+        let resized = outer(
+            &cli,
+            &["resize-window", "-t", "=outer:", "-x", width, "-y", height],
+        );
+        assert!(resized.status.success());
+        // One capture per look: a repaint may come between two.
+        let mut resized = Vec::new();
+        assert!(
+            cli.wait_for(5, || {
+                resized = drawn(&cli, &pane);
+                let places = text_places(&resized);
+                once_each(&places)
+                    && places != before
+                    && places[2][0].0 == pane_size(&cli, &pane).1 - 1
+            }),
+            "{width}x{height}:\n{}",
+            screen(&cli)
+        );
+        assert!(
+            cli.tmux(&["respawn-pane", "-k", "-t", &pane])
+                .status
+                .success()
+        );
+        assert!(
+            cli.wait_for(10, || shown() == text_places(&resized)),
+            "{width}x{height}: resized:\n{}\nstarted:\n{}",
+            resized.join("\n"),
+            drawn(&cli, &pane).join("\n")
+        );
+    }
+}
+
+/// A home resized while no client can see it shows the new size to the next one.
+#[test]
+fn a_home_resized_while_parked_fills_its_new_size_on_the_next_attach() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(&cli, PLAIN_HOME);
+    cli.create("a");
+    floor(&cli);
+    let pane = home_pane(&cli);
+    assert!(cli.tmux(&["detach-client", "-s", "=home"]).status.success());
+    // The context in flight and the next one, which finds no client.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        cli.tmux(&["resize-window", "-t", "=home:", "-x", "90", "-y", "30"])
+            .status
+            .success()
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let sock = cli.sock().display().to_string();
+    press(
+        &cli,
+        &[&format!("TMUX= tmux -S {sock} attach -t =home"), "Enter"],
+    );
+    assert!(
+        cli.wait_for(5, || clients(&cli) == ["home"]
+            && fills(&drawn(&cli, &pane), 30)),
+        "{}",
+        drawn(&cli, &pane).join("\n")
+    );
+    assert_eq!(pane_size(&cli, &pane), (90, 30));
+}
+
 /// The floor is respawned before its client attaches: the home draws what it found all the same,
 /// also when its first context is too late for the first frame.
 #[test]

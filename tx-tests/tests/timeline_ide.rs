@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-use tx_tests::Cli;
+use tx_tests::{Cli, cwd_of};
 
 fn outer(cli: &Cli, args: &[&str]) -> Output {
     Command::new("tmux")
@@ -145,5 +145,85 @@ fn prefix_shift_t_opens_the_resident_popup_and_q_detaches() {
     );
     press(&["q"]);
     assert!(settled(&["home"]), "{:?}", client_sessions(&cli));
+    outer(&cli, &["kill-server"]);
+}
+
+/// The preview of the timeline attaches a client of its own to size the agent. It must stay out
+/// of the way: messages are submitted, and no input box opens for it.
+#[test]
+fn a_previewed_agent_takes_messages_and_gets_no_input_box() {
+    tx_tests::require_tmux!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline", "input-box"]);
+    let repository = cli.repository("shown");
+    let id = cli.ok(&[
+        "create",
+        "shown",
+        "--cwd",
+        repository.to_str().unwrap(),
+        "--engine",
+        "fake",
+        "--option",
+        "mode=capture",
+        "--prompt",
+        "start",
+    ]);
+    let id = id.trim();
+    let size = || {
+        cli.tmux_out(&[
+            "display-message",
+            "-p",
+            "-t",
+            "=shown:",
+            "#{window_width}x#{window_height}",
+        ])
+    };
+    let clients = |format: &str| cli.tmux_out(&["list-clients", "-t", "=shown", "-F", format]);
+    let has_box = || {
+        !cli.tmux_out(&["show-options", "-vt", "=shown:", "@tx-input-box-win"])
+            .is_empty()
+    };
+
+    cli.ok(&["timeline", "peek", "--open"]);
+    cli.tmux(&[
+        "resize-window",
+        "-t",
+        "=timeline-peek:",
+        "-x",
+        "97",
+        "-y",
+        "31",
+    ]);
+    let focus = format!(r#"{{"name":"shown","sid":"{id}","live":true}}"#);
+    cli.tmux(&["set-option", "-g", "@tx-timeline-focus", &focus]);
+    assert!(
+        cli.wait_for(10, || size() == "97x31"),
+        "the preview never sized the agent: {} {}",
+        size(),
+        clients("#{client_flags}")
+    );
+    let flags = clients("#{client_flags}");
+    assert!(!flags.contains("read-only"), "{flags}");
+
+    cli.ok(&["send", "shown", "hello"]);
+    let typed = cwd_of(&cli, "shown").join("input.txt");
+    let received = || std::fs::read_to_string(&typed).unwrap_or_default();
+    assert!(
+        cli.wait_for(5, || received() == "<from-user>hello</from-user>\n"),
+        "{:?}",
+        received()
+    );
+
+    let sock = cli.sock().display().to_string();
+    cli.ok(&["_input-box-hook", &sock, &clients("#{client_name}")]);
+    assert!(!has_box(), "an input box opened for the preview");
+
+    cli.tmux(&["kill-session", "-t", "=timeline-peek"]);
+    assert!(cli.wait_for(5, || clients("#{client_name}").is_empty()));
+
+    // The same hook does open one for the operator's terminal.
+    cli.in_outer_pane(&format!("TMUX= tmux -S {sock} attach -t =shown"));
+    assert!(cli.wait_for(5, || !clients("#{client_tty}").is_empty()));
+    cli.ok(&["_input-box-hook", &sock, &clients("#{client_name}")]);
+    assert!(has_box(), "no input box opened for a terminal");
     outer(&cli, &["kill-server"]);
 }

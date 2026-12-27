@@ -25,6 +25,9 @@ const BATCH_SEPARATOR: &str = "__TX_BATCH_SEP__";
 /// view's runtimepath by `views::open`.
 pub const NVIM_RESOURCE: &str = "nvim";
 const LABEL_REV_OPTION: &str = "@tx-label-rev";
+/// The `TERM` of the client by which the timeline's preview sizes an agent: its
+/// `client_termname`, which tells it from every other client, with or without a terminal.
+pub const PREVIEW_CLIENT_TERM: &str = "tx-preview";
 /// A view's session option naming the agent of this machine it stands for: tile headers and agent
 /// shortcuts treat the view as that agent.
 pub const SHOWS_OPTION: &str = "@tx-shows";

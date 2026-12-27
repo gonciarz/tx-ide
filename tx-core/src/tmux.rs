@@ -118,6 +118,11 @@ pub(crate) fn literal_chunks(text: &str) -> Vec<&str> {
 
 const ESCAPED_SEMICOLON: &str = "\\;";
 
+/// The `-c` of `send-keys` that names no client. Left out, tmux picks one, seldom of the pane's
+/// own session, and from 3.7 refuses the keys when that one is read-only. tmux knows `-c` here
+/// since 3.4.
+const NO_CLIENT: &str = "";
+
 /// An argument that survives tmux's command-sequence parse verbatim: a bare trailing `;` ends
 /// the command, and a trailing `\;` loses one backslash. So a trailing `;` preceded by `m`
 /// backslashes is sent with `m + 1` (measured against tmux 3.6a; see the integration test).
@@ -362,6 +367,8 @@ impl Tmux {
         for chunk in literal_chunks(text) {
             self.run(&[
                 "send-keys".into(),
+                "-c".into(),
+                NO_CLIENT.into(),
                 "-t".into(),
                 pane.into(),
                 "-l".into(),
@@ -438,8 +445,15 @@ impl Tmux {
 
     /// Presses one key, by tmux's name for it (`Enter`, `Escape`, `C-c`).
     pub fn send_key(&self, pane: &str, key: &str) -> Result<(), TmuxError> {
-        self.run(&["send-keys".into(), "-t".into(), pane.into(), key.into()])
-            .map(drop)
+        self.run(&[
+            "send-keys".into(),
+            "-c".into(),
+            NO_CLIENT.into(),
+            "-t".into(),
+            pane.into(),
+            key.into(),
+        ])
+        .map(drop)
     }
 
     /// Exits copy-mode or view-mode on `pane` if active; no-op otherwise.
@@ -958,6 +972,62 @@ mod tests {
             std::fs::read_to_string(&out).unwrap(),
             "-n ; Enter wörld|a;|b\\;;\n"
         );
+        assert!(tmux.send_enter("%999").is_err());
+    }
+
+    /// tmux 3.7 and later refuse `send-keys` while the client it would pick is read-only.
+    #[test]
+    fn keys_reach_the_pane_while_a_read_only_client_is_attached() {
+        let server = server!();
+        let tmux = &server.tmux;
+        let out = server.dir.path().join("typed.txt");
+        let id = sid("k");
+        tmux.new_session(
+            "k",
+            Path::new("/"),
+            "sh",
+            &[
+                "-c".into(),
+                format!("stty raw -echo; exec cat > {}", out.display()),
+            ],
+            &[],
+        )
+        .unwrap();
+        tmux.set_tx_id("k", &id).unwrap();
+        let pane = tmux.is_live(&id).unwrap().unwrap().pane_target;
+        let attach = ["-C", "attach-session", "-f", "read-only", "-t", "=k"];
+        let mut watcher = Command::new("tmux")
+            .args(tmux.argv(&attach.map(OsString::from)))
+            .env_remove("TMUX")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let clients = ["list-clients", "-F", "#{client_flags}"].map(OsString::from);
+        for _ in 0..50 {
+            if out.exists() && tmux.run(&clients).unwrap().contains("read-only") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(tmux.run(&clients).unwrap().contains("read-only"));
+
+        let sent = tmux
+            .send_keys_literal(&pane, "-n; wörld;")
+            .and_then(|()| tmux.send_enter(&pane))
+            .and_then(|()| tmux.send_key(&pane, "Escape"))
+            .and_then(|()| tmux.send_key(&pane, "C-c"));
+        let expected = "-n; wörld;\r\x1b\x03";
+        for _ in 0..50 {
+            if sent.is_err() || std::fs::read(&out).unwrap().len() >= expected.len() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        watcher.kill().unwrap();
+        watcher.wait().unwrap();
+        sent.unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), expected);
         assert!(tmux.send_enter("%999").is_err());
     }
 

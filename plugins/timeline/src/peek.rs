@@ -27,7 +27,7 @@ use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use tx_client::show::Show;
 use tx_client::theme::active;
-use tx_client::tmux::{BADGE_OPTION, SHOWS_OPTION, Ui};
+use tx_client::tmux::{BADGE_OPTION, PREVIEW_CLIENT_TERM, SHOWS_OPTION, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
 use tx_core::host::user_config::GlyphTier;
@@ -161,17 +161,19 @@ struct SizeHolder {
 }
 
 impl SizeHolder {
+    /// Not read-only: from tmux 3.7 such a client makes `send-keys` fail for others.
     fn attach(ui: &Ui, session: &str) -> io::Result<Self> {
         let mut child = ui
             .command(&[
                 "-C",
                 "attach-session",
                 "-f",
-                "no-output,read-only",
+                "no-output",
                 "-t",
                 &format!("={session}"),
             ])
             .env_remove("TMUX")
+            .env("TERM", PREVIEW_CLIENT_TERM)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -4,7 +4,7 @@
 //! proxy `<agent>@<host>`) that does not already have an `input-box` window open, creates the
 //! `input-box` window inside that same session.
 
-use tx_client::tmux::Ui;
+use tx_client::tmux::{PREVIEW_CLIENT_TERM, Ui};
 use tx_core::TxCore;
 
 use crate::Settings;
@@ -13,8 +13,11 @@ use crate::tmux_cmd::TmuxServer;
 
 pub fn handle(core: &TxCore, settings: &Settings, outer_socket: &str, client: &str) -> i32 {
     let server = TmuxServer::by_path(outer_socket);
-    let Some(clients) = server.output(&["list-clients", "-F", "#{?#{m:*read-only*,#{client_flags}},,#{client_name}\t#{client_session}}"])
-    else {
+    // Neither the timeline's preview nor someone only watching needs a box.
+    let format = format!(
+        "#{{?#{{||:#{{==:#{{client_termname}},{PREVIEW_CLIENT_TERM}}},#{{m:*read-only*,#{{client_flags}}}}}},,#{{client_name}}\t#{{client_session}}}}"
+    );
+    let Some(clients) = server.output(&["list-clients", "-F", &format]) else {
         return 0;
     };
     let Some(session) = clients.lines().find_map(|line| {

@@ -3,7 +3,7 @@
 mod common_cli;
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common_cli::{Cli, cwd_of};
@@ -795,4 +795,79 @@ fn without_a_plugin_tx_has_its_built_ins_and_no_engine() {
         ),
         "tx: engine claude is not enabled (enabled: )\n"
     );
+}
+
+/// tmux 3.7 and later refuse `send-keys` while the client they pick is read-only. They pick one
+/// by the session of the sender, and one of any session when the sender's has none; the
+/// recipient's session has no say.
+#[test]
+fn messages_are_submitted_while_a_read_only_client_is_attached() {
+    if !common_cli::tmux_available() || !common_cli::python3_available() {
+        eprintln!("tmux or python3 not available; skipping");
+        return;
+    }
+    let cli = Cli::with_fake_engine();
+    for name in ["watched", "first", "second"] {
+        let repository = cli.repository(name);
+        cli.ok(&[
+            "create",
+            name,
+            "--cwd",
+            repository.to_str().unwrap(),
+            "--engine",
+            "fake",
+            "--option",
+            "mode=capture",
+            "--prompt",
+            "start",
+        ]);
+        let typed = cwd_of(&cli, name).join("input.txt");
+        assert!(cli.wait_for(5, || typed.exists()), "{name} never started");
+    }
+    // Attached until its input ends.
+    let attach = |flags: &str, session: &str| {
+        let client = Command::new("tmux")
+            .arg("-S")
+            .arg(cli.sock())
+            .args(["-C", "attach-session", "-f", flags, "-t", session])
+            .env_remove("TMUX")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let attached = || cli.tmux_out(&["list-clients", "-t", session]);
+        assert!(cli.wait_for(5, || !attached().is_empty()));
+        client
+    };
+    let send = |from: &str, to: &str| {
+        let pane = cli.tmux_out(&["list-panes", "-t", &format!("={from}:"), "-F", "#{pane_id}"]);
+        let tmux = format!("{},0,0", cli.sock().display());
+        let text = format!("{from} to {to}");
+        let output = cli.run(
+            &["send", to, &text],
+            &[("TMUX", &tmux), ("TMUX_PANE", &pane)],
+            "",
+        );
+        let typed = cwd_of(&cli, to).join("input.txt");
+        let submitted = cli.wait_for(2, || {
+            std::fs::read_to_string(&typed)
+                .unwrap()
+                .lines()
+                .any(|line| line.contains(&text))
+        });
+        (!submitted || !output.status.success())
+            .then(|| format!("{text}: {}", String::from_utf8_lossy(&output.stderr)))
+    };
+
+    let mut watcher = attach("read-only", "=watched");
+    let mut failures = vec![("no writable client", send("first", "second"))];
+    let mut operator = attach("no-output", "=second");
+    failures.push(("from the watched session", send("watched", "first")));
+    failures.push(("to the watched session", send("first", "watched")));
+    for client in [&mut watcher, &mut operator] {
+        client.kill().unwrap();
+        client.wait().unwrap();
+    }
+    failures.retain(|(_, failure)| failure.is_some());
+    assert!(failures.is_empty(), "{failures:#?}");
 }

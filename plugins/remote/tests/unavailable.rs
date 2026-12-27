@@ -1,7 +1,7 @@
 //! A host that ssh reaches but where tx can't run. A stand-in `ssh` runs what it is given on a
 //! stand-in host whose tx can be taken away and put back.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -48,7 +48,7 @@ echo "$socket" >> '{home}/sessions'
 [ -e '{home}/unreachable' ] && exit 255
 while [ "$1" != "--" ]; do shift; done
 shift 2
-exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/bash PATH='{home}/bin:/usr/bin:/bin' /bin/sh -c "$*""#,
+exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/bash PATH='{home}/bin:{home}/system' /bin/sh -c "$*""#,
                 home = local.state().join("host").display()
             ),
         )]);
@@ -62,6 +62,16 @@ exec env -i HOME='{home}' TMPDIR='{home}' SHELL=/bin/bash PATH='{home}/bin:/usr/
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join(".log.jsonl"), "").unwrap();
         std::fs::write(host.home().join("store/log.jsonl"), "").unwrap();
+        // The host has the system's programs but no tx of its own: one installed on this machine
+        // would stand in for the host's. tx runs in the host's login shell, and a system profile
+        // may set PATH afresh (Gentoo's does, from /etc/env.d), so the host's own profile sets it
+        // again, as a user's does.
+        system_without_tx(&host.home().join("system"));
+        std::fs::write(
+            host.home().join(".bash_profile"),
+            "export PATH=\"$HOME/bin:$HOME/system\"\n",
+        )
+        .unwrap();
         host.install_tx();
         host
     }
@@ -173,6 +183,23 @@ impl Drop for Host {
         self.local.end_background_programs();
         for socket in self.sessions() {
             let _ = std::fs::remove_file(socket);
+        }
+    }
+}
+
+/// Fills `directory` with links to the programs of `/usr/bin` and `/bin`, all but `tx`.
+fn system_without_tx(directory: &Path) {
+    std::fs::create_dir_all(directory).unwrap();
+    for system in ["/usr/bin", "/bin"] {
+        let Ok(entries) = std::fs::read_dir(system) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let link = directory.join(entry.file_name());
+            // A name met twice (`/bin` linked to `usr/bin`) is linked once, dangling or not.
+            if entry.file_name() != "tx" && link.symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(entry.path(), link).unwrap();
+            }
         }
     }
 }

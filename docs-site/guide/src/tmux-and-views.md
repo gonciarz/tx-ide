@@ -169,7 +169,12 @@ home-right` on another. On macOS, C-h and C-l carry on past a screen's outer edg
 terminal window on that side (across iTerm2, Terminal.app, Ghostty, WezTerm, kitty, and mixed
 terminals), and the status bar numbers the screens left to right (`▣ 1/2`). Jumping between
 multiple windows of the same terminal app uses macOS Accessibility permission (prompted once
-on the first hop). Inside another tmux whose socket is not tx's it nests and warns that the
+on the first hop). Elsewhere (Wayland, X11) no program may raise another's window the same way
+on every desktop, so the hop runs commands of the operator's own instead, a shell line per
+direction in `plugins.ui.settings.screen_hop` (`{left: "swaymsg focus output left", right:
+"swaymsg focus output right"}`, or `hyprctl dispatch focusmonitor l`/`r`, or a script); set,
+they replace the built-in hop on macOS too, and a failing one is said on the status line.
+Inside another tmux whose socket is not tx's it nests and warns that the
 outer prefix wins (press it twice). Inside tx's own server it switches the current client
 instead.
 

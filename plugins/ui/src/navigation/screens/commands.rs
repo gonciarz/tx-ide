@@ -1,13 +1,17 @@
 //! Screen numbering and focus across attached terminal windows.
 
 use std::collections::HashSet;
+use std::process::{Command, Stdio};
 
+use serde_json::Value;
 use tx_client::tmux::Ui;
 use tx_core::{TxCore, Verb, VerbError, VerbIo};
 
 use super::{Direction, OuterClient, PlatformBackend, Screen, TmuxSnapshot, WindowQuery};
 
 const SCREENS_OPTION: &str = "@tx-screens";
+const UI_PLUGIN_ID: &str = "ui";
+const HOP_SETTING: &str = "screen_hop";
 const ACCESSIBILITY_HINT: &str =
     "screen jump needs macOS Accessibility permission — grant in System Settings";
 
@@ -54,13 +58,11 @@ impl Verb for ScreenCommand {
             (Self::RefreshTags, []) => run_tag(&ui, &backend),
             (Self::FocusAdjacent, [direction, pane, client @ ..]) if client.len() <= 1 => {
                 if let Some(direction) = Direction::parse(direction) {
-                    run_hop(
-                        &ui,
-                        &backend,
-                        direction,
-                        pane,
-                        client.first().map(String::as_str),
-                    );
+                    let client = client.first().map(String::as_str);
+                    match hop_command(core.plugin_settings(UI_PLUGIN_ID), direction) {
+                        Some(command) => run_hop_command(&ui, &command, client),
+                        None => run_hop(&ui, &backend, direction, pane, client),
+                    }
                 }
             }
             _ => {
@@ -70,6 +72,44 @@ impl Verb for ScreenCommand {
             }
         }
         Ok(0)
+    }
+}
+
+/// `plugins.ui.settings.screen_hop.{left,right}`: the operator's own command for a hop that way,
+/// a shell line. Set, it replaces the built-in hop, which only macOS has; elsewhere it is how a
+/// hop reaches the next screen, whatever the desktop (`swaymsg focus output left`, `hyprctl
+/// dispatch focusmonitor l`, a script of one's own).
+fn hop_command(settings: Option<&Value>, direction: Direction) -> Option<String> {
+    let key = match direction {
+        Direction::Left => "left",
+        Direction::Right => "right",
+    };
+    let line = settings?.get(HOP_SETTING)?.get(key)?.as_str()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// Runs the operator's hop command through `sh`; a failure is said on the client's status line.
+fn run_hop_command(ui: &Ui, command: &str, client_tty: Option<&str>) {
+    let failure = match Command::new("sh")
+        .args(["-c", command])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(output) if output.status.success() => return,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            match stderr.lines().find(|line| !line.trim().is_empty()) {
+                Some(line) => format!("screen hop: {command}: {}: {}", output.status, line.trim()),
+                None => format!("screen hop: {command}: {}", output.status),
+            }
+        }
+        Err(error) => format!("screen hop: sh: {error}"),
+    };
+    match client_tty {
+        Some(client) => ui.display_status(client, &failure),
+        None => eprintln!("{failure}"),
     }
 }
 
@@ -167,4 +207,26 @@ fn run_hop<B: PlatformBackend>(
         backend.focus(target);
     }
     write_tags_if_changed(ui, &snapshot, &screens);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_hop_command_is_the_line_set_for_its_direction() {
+        let settings = json!({"screen_hop": {"left": "  swaymsg focus output left ", "right": ""}});
+        assert_eq!(
+            hop_command(Some(&settings), Direction::Left).as_deref(),
+            Some("swaymsg focus output left")
+        );
+        assert_eq!(hop_command(Some(&settings), Direction::Right), None);
+        assert_eq!(
+            hop_command(Some(&json!({"screen_hop": null})), Direction::Left),
+            None
+        );
+        assert_eq!(hop_command(Some(&json!({})), Direction::Left), None);
+        assert_eq!(hop_command(None, Direction::Left), None);
+    }
 }

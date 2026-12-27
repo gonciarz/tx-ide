@@ -469,7 +469,7 @@ and place. A key is blue when a tx plugin binds it (the owners come from `<data>
 grey when tmux or the user's own tmux.conf does, and dark when it is free; in the base mode a dot
 says the shifted key is bound too. Pressing a key, or clicking it, shows how to press it after
 the prefix, its description (the bind's `-N` note, else its command) and its owner. Tab switches
-the mode (base, shift, control, option), Shift-Tab the keyboard (mac, windows), which renames the
+the mode (base, shift, control, option), Shift-Tab the keyboard (mac, pc), which renames the
 modifiers and the keystrokes; Esc closes it. A plugin describes its keys by binding them with
 `bind -N "<what it does>"`. Tier `ui` (it requires `ui`); its program is `tx-keymap`.
 

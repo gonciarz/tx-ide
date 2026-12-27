@@ -414,13 +414,24 @@ fn usage(io: &mut VerbIo<'_>) -> Result<i32, VerbError> {
     Ok(2)
 }
 
-/// `plugins.ui.settings`: `default_view`, the home view `ui attach` lands on without a name, and
-/// `voice`, the optional dictation command for `M` in the shared message drawer.
+/// `plugins.ui.settings`: `default_view`, the home view `ui attach` lands on without a name,
+/// `voice`, the optional dictation command for `M` in the shared message drawer, and
+/// `screen_hop`, the operator's own commands for a hop past a screen's outer edge.
 #[derive(Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub default_view: String,
     pub voice: tx_client::message::VoiceConfig,
+    pub screen_hop: Option<ScreenHop>,
+}
+
+/// `plugins.ui.settings.screen_hop`: a shell line per direction, run in place of the built-in
+/// hop (`tx _focus-adjacent-screen` reads them).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScreenHop {
+    pub left: Option<String>,
+    pub right: Option<String>,
 }
 
 impl Default for Settings {
@@ -428,6 +439,7 @@ impl Default for Settings {
         Self {
             default_view: HOME_SESSION.to_owned(),
             voice: tx_client::message::VoiceConfig::Auto,
+            screen_hop: None,
         }
     }
 }

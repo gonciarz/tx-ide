@@ -16,7 +16,7 @@ use tx_core::LlmEngineState;
 use super::app::{App, Picker};
 use super::command::Prompt;
 use super::fields::{COMBINING, Field};
-use super::github::{Failure, Issue, QUERY_LIMIT, age, rgb_of};
+use super::github::{Failure, INSTALL_GH, Issue, QUERY_LIMIT, age, rgb_of};
 use super::model::{By, Card, CardAgent, Column};
 
 /// Columns narrower than this scroll sideways instead.
@@ -733,7 +733,10 @@ fn draw_problem(problem: &Failure, area: Rect, frame: &mut Frame) {
                     text(),
                 ),
                 (String::new(), text()),
-                ("  brew install gh        https://cli.github.com".to_owned(), accent()),
+                (
+                    format!("  {INSTALL_GH:<20}   https://cli.github.com"),
+                    accent(),
+                ),
                 ("  gh auth login          then sign in once".to_owned(), accent()),
                 (String::new(), text()),
                 ("r retries once it is there.".to_owned(), dim()),
@@ -928,7 +931,8 @@ mod tests {
         };
         let missing = frame(Failure::NotInstalled);
         assert!(missing.contains("GitHub CLI is not installed"), "{missing}");
-        assert!(missing.contains("brew install gh"), "{missing}");
+        assert!(missing.contains(INSTALL_GH), "{missing}");
+        assert!(missing.contains("https://cli.github.com"), "{missing}");
         assert!(!missing.contains("Backlog"), "{missing}");
         let signed_out = frame(Failure::NotLoggedIn("run gh auth login".to_owned()));
         assert!(signed_out.contains("gh is not signed in"), "{signed_out}");

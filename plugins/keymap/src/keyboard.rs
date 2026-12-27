@@ -1,5 +1,5 @@
 //! The drawn keyboard: where each key sits, the tmux key it stands for in each mode, and how to
-//! press a tmux key on a Mac or a Windows keyboard.
+//! press a tmux key on a Mac or a PC keyboard (Linux, Windows).
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -7,30 +7,31 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
     Mac,
-    Windows,
+    /// Ctrl, the ⊞/Super key and Alt: the keyboard of Linux and Windows.
+    Pc,
 }
 
 impl Platform {
-    /// The keyboard tx runs on; tx targets macOS.
+    /// The keyboard tx runs on: a Mac's on macOS, a PC's elsewhere.
     pub fn native() -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Mac
         } else {
-            Platform::Windows
+            Platform::Pc
         }
     }
 
     pub fn next(self) -> Platform {
         match self {
-            Platform::Mac => Platform::Windows,
-            Platform::Windows => Platform::Mac,
+            Platform::Mac => Platform::Pc,
+            Platform::Pc => Platform::Mac,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Platform::Mac => "mac",
-            Platform::Windows => "windows",
+            Platform::Pc => "pc",
         }
     }
 }
@@ -51,11 +52,11 @@ impl Mode {
         match (self, platform) {
             (Mode::Base, _) => "base",
             (Mode::Shift, Platform::Mac) => "⇧ shift",
-            (Mode::Shift, Platform::Windows) => "Shift",
+            (Mode::Shift, Platform::Pc) => "Shift",
             (Mode::Control, Platform::Mac) => "⌃ control",
-            (Mode::Control, Platform::Windows) => "Ctrl",
+            (Mode::Control, Platform::Pc) => "Ctrl",
             (Mode::Alt, Platform::Mac) => "⌥ option",
-            (Mode::Alt, Platform::Windows) => "Alt",
+            (Mode::Alt, Platform::Pc) => "Alt",
         }
     }
 
@@ -188,7 +189,7 @@ pub fn keyboard(platform: Platform) -> Vec<Cap> {
                 inert(6, "⌘"),
                 inert(5, "⌥"),
             ],
-            Platform::Windows => vec![
+            Platform::Pc => vec![
                 inert(6, "Ctrl"),
                 inert(5, "⊞"),
                 inert(6, "Alt"),
@@ -311,7 +312,7 @@ pub fn in_mode(key: &str, mode: Mode, caps: &[Cap]) -> String {
 }
 
 /// How to press a tmux key: on a Mac `C-a` is `⌃a`, `?` is `⇧/`, `M-Up` is `⌥↑` and `PPage`
-/// is `fn↑`; on Windows they are `Ctrl+a`, `Shift+/`, `Alt+↑` and `PgUp`.
+/// is `fn↑`; on a PC they are `Ctrl+a`, `Shift+/`, `Alt+↑` and `PgUp`.
 pub fn keystroke(key: &str, caps: &[Cap], platform: Platform) -> String {
     let (mut control, mut alt, mut shift) = (false, false, false);
     let mut rest = key;
@@ -340,7 +341,7 @@ pub fn keystroke(key: &str, caps: &[Cap], platform: Platform) -> String {
         shift = true;
         cap.base.expect("found by its base").to_uppercase()
     } else {
-        let (mac_label, windows_label) = match rest {
+        let (mac_label, pc_label) = match rest {
             "Up" => ("↑", "↑"),
             "Down" => ("↓", "↓"),
             "Left" => ("←", "←"),
@@ -356,7 +357,7 @@ pub fn keystroke(key: &str, caps: &[Cap], platform: Platform) -> String {
             "Tab" => ("⇥", "Tab"),
             other => (other, other),
         };
-        if mac { mac_label } else { windows_label }.to_owned()
+        if mac { mac_label } else { pc_label }.to_owned()
     };
     let modifiers = [
         (control, "⌃", "Ctrl"),
@@ -385,8 +386,8 @@ mod tests {
         assert_eq!(keystroke("?", &caps, Platform::Mac), "⇧/");
         assert_eq!(keystroke("M-Up", &caps, Platform::Mac), "⌥↑");
         assert_eq!(keystroke("PPage", &caps, Platform::Mac), "fn↑");
-        assert_eq!(keystroke("X", &caps, Platform::Windows), "Shift+X");
-        assert_eq!(keystroke("C-a", &caps, Platform::Windows), "Ctrl+a");
+        assert_eq!(keystroke("X", &caps, Platform::Pc), "Shift+X");
+        assert_eq!(keystroke("C-a", &caps, Platform::Pc), "Ctrl+a");
     }
 
     #[test]
@@ -400,7 +401,7 @@ mod tests {
 
     #[test]
     fn every_row_spans_the_main_block() {
-        for platform in [Platform::Mac, Platform::Windows] {
+        for platform in [Platform::Mac, Platform::Pc] {
             let caps = keyboard(platform);
             for row in 0..5 {
                 let width: u16 = caps

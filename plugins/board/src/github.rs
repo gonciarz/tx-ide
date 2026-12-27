@@ -195,10 +195,21 @@ pub enum Failure {
     Failed(String),
 }
 
+/// How to get `gh`: Homebrew's formula on macOS; elsewhere the package's name differs from one
+/// distribution to the next, and its site says each.
+pub const INSTALL_GH: &str = if cfg!(target_os = "macos") {
+    "brew install gh"
+} else {
+    "install gh"
+};
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failure::NotInstalled => f.write_str("gh is not installed (brew install gh)"),
+            Failure::NotInstalled if cfg!(target_os = "macos") => {
+                write!(f, "gh is not installed ({INSTALL_GH})")
+            }
+            Failure::NotInstalled => f.write_str("gh is not installed (https://cli.github.com)"),
             Failure::NotLoggedIn(_) => f.write_str("gh is not signed in (gh auth login)"),
             Failure::Failed(reason) => f.write_str(reason),
         }
@@ -593,9 +604,14 @@ mod tests {
 
     #[test]
     fn failures_say_what_to_do() {
+        let hint = if cfg!(target_os = "macos") {
+            "brew install gh"
+        } else {
+            "https://cli.github.com"
+        };
         assert_eq!(
             Failure::NotInstalled.to_string(),
-            "gh is not installed (brew install gh)"
+            format!("gh is not installed ({hint})")
         );
         assert_eq!(
             Failure::NotLoggedIn("x".to_owned()).to_string(),

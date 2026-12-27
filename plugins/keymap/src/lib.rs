@@ -2,7 +2,7 @@
 //! shortcut (a plugin's, from `<data>/keys/.installed`), a tmux one (built in, or the user's own
 //! tmux.conf) or free; pressing a key shows its keystroke, its description (the bind's `-N` note)
 //! and its owner. Tab switches the mode (base, shift, control, option) and Shift-Tab the
-//! keyboard (mac, windows). Publishes `keys/keymap.tmux`.
+//! keyboard (mac, pc). Publishes `keys/keymap.tmux`.
 
 pub mod bindings;
 pub mod keyboard;

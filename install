@@ -630,7 +630,9 @@ strip_old_hooks() {
   cp -p "$real" "$real.bak.$STAMP"
   temporary=$(mktemp "$real.XXXXXX")
   printf '%s\n' "$wanted" >"$temporary"
-  mode=$(stat -f %Lp "$real" 2>/dev/null || stat -c %a "$real" 2>/dev/null)
+  # GNU stat first: its -f means "file system status", prints that and fails, and the failed
+  # command's output would end up in $mode. BSD stat refuses -c and prints nothing.
+  mode=$(stat -c %a "$real" 2>/dev/null || stat -f %Lp "$real" 2>/dev/null)
   [[ -n "$mode" ]] && chmod "$mode" "$temporary"
   mv -f "$temporary" "$real"
   ok "$file" "old entries removed (backup: $real.bak.$STAMP)"

@@ -108,9 +108,11 @@ Also in the box: **mockups** (`tx mockup`) for ratatui UI brainstorming with an 
 
 ## Install
 
-tx targets macOS. You need **Rust 1.92+** (`cargo`), **tmux**, **jq** and **git**.
+tx runs on macOS and Linux. You need **Rust 1.92+** (`cargo`), **tmux**, **jq** and **git**.
 Use tmux 3.8 or later: older versions can crash their whole server when a control client, which
-remote agents use, is still starting.
+remote agents use, is still starting. On a Linux desktop under Wayland, **wl-clipboard**
+(`wl-copy`) carries tmux copies to the clipboard; the local-model engine (`engine-neywa`) needs a
+Mac with Apple silicon.
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide

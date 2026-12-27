@@ -237,15 +237,15 @@ impl ArtifactContent {
     }
 
     /// Refresh `current<ext>` by copy-on-write cloning `revs/<rev><ext>` (zero extra disk blocks
-    /// on APFS, fully independent if edited in place); falls back to [`Self::write_current`] when
-    /// copy-on-write cloning is unsupported.
+    /// on APFS, and on Linux on XFS with reflink, btrfs and bcachefs; fully independent if edited
+    /// in place); falls back to [`Self::write_current`] when copy-on-write cloning is unsupported.
     pub fn clone_rev_to_current(
         &self,
         artifact: &Artifact,
         rev: u64,
         content: &[u8],
     ) -> io::Result<()> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let source = self.rev_path(artifact, rev);
             let dir = self.content_dir(artifact);
@@ -256,7 +256,7 @@ impl ArtifactContent {
                 file_name(&target),
                 uuid::Uuid::new_v4()
             ));
-            if clonefile_cow(&source, &staging) {
+            if clone_cow(&source, &staging) {
                 match fs::rename(&staging, &target) {
                     Ok(()) => return sync_dir(&dir),
                     Err(error) => {
@@ -267,7 +267,7 @@ impl ArtifactContent {
             }
             let _ = fs::remove_file(&staging);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = rev;
         self.write_current(artifact, content)
     }
@@ -413,7 +413,7 @@ pub(crate) fn atomic_write(
 }
 
 #[cfg(target_os = "macos")]
-fn clonefile_cow(source: &Path, destination: &Path) -> bool {
+fn clone_cow(source: &Path, destination: &Path) -> bool {
     use std::ffi::CString;
 
     unsafe extern "C" {
@@ -430,6 +430,33 @@ fn clonefile_cow(source: &Path, destination: &Path) -> bool {
     // SAFETY: both pointers are valid NUL-terminated C strings; flags=0 requests a standard
     // copy-on-write clone on APFS (returning non-zero with ENOTSUP/EXDEV on unsupported FS).
     unsafe { clonefile(source_cstr.as_ptr(), destination_cstr.as_ptr(), 0) == 0 }
+}
+
+/// `destination`, a new file, shares `source`'s blocks (`FICLONE`): XFS with reflink, btrfs,
+/// bcachefs and OpenZFS with block cloning can; ext4 and tmpfs cannot, and say so (`EOPNOTSUPP`,
+/// `EXDEV` across filesystems), which leaves a staging file the caller removes. Synced like
+/// [`atomic_write`]'s file, so the rename publishes a durable copy.
+#[cfg(target_os = "linux")]
+fn clone_cow(source: &Path, destination: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Ok(source) = fs::File::open(source) else {
+        return false;
+    };
+    // Private like the file `atomic_write` would have made.
+    let Ok(destination) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)
+    else {
+        return false;
+    };
+    // SAFETY: both descriptors stay open for the call; FICLONE takes the source descriptor as
+    // its argument and only reads it.
+    let cloned = unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) };
+    cloned == 0 && destination.sync_all().is_ok()
 }
 
 /// The rev a `revs/<n><ext>` or `revs/<n><ext>.gz` file name encodes: `None` for a staging temp
@@ -671,6 +698,28 @@ mod tests {
             original,
             "in-place edit of current.md must never mutate revs/0.md"
         );
+    }
+
+    #[test]
+    fn a_cloned_current_is_as_private_as_a_written_one() {
+        let f = fixture();
+        let a = artifact("mode", "plan.md");
+        f.content.claim_rev(&a, 0, b"revision 0\n").unwrap();
+        f.content
+            .clone_rev_to_current(&a, 0, b"revision 0\n")
+            .unwrap();
+        let path = f.content.current_path(&a);
+        assert_eq!(fs::read(&path).unwrap(), b"revision 0\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let staging: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(staging.is_empty(), "{staging:?}");
     }
 
     #[test]

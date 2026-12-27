@@ -520,3 +520,33 @@ fn show_session_from_nested_remote_proxy_keeps_home_view_intact() {
     );
     cli.tmux(&["kill-server"]);
 }
+
+#[test]
+fn a_hop_past_the_outer_edge_runs_the_command_set_for_its_direction() {
+    let cli = Cli::with_plugins(&["ui"]);
+    let hopped = cli.dir.path().join("hopped");
+    cli.write_yaml(&format!(
+        "plugins:\n  ui:\n    settings:\n      screen_hop:\n        left: \"echo left >> '{0}'\"\n        right: \"echo nothing here >&2; exit 3\"\n",
+        hopped.display()
+    ));
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &[], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read_to_string(&hopped).unwrap(), "left\n");
+    // A failing command is said, with what it said; the hop itself is not an error.
+    let output = cli.run(&["_focus-adjacent-screen", "R", "%0"], &[], "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "screen hop: echo nothing here >&2; exit 3: exit status: 3: nothing here\n"
+    );
+    // A direction with no command takes the built-in hop, which has nothing to say here.
+    cli.write_yaml("plugins:\n  ui:\n    settings:\n      screen_hop: { left: null }\n");
+    assert_eq!(cli.ok(&["_focus-adjacent-screen", "L", "%0"]), "");
+    // A misspelt direction is refused like any unknown setting.
+    cli.write_yaml("plugins:\n  ui:\n    settings:\n      screen_hop: { lfet: x }\n");
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &[], "");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown field `lfet`"),
+        "{output:?}"
+    );
+}

@@ -198,7 +198,7 @@ fn draw(frame: &mut Frame, app: &App) {
 fn draw_switches(frame: &mut Frame, app: &App, platform_row: Rect, mode_row: Rect) {
     let mut platforms = Vec::new();
     let mut x = platform_row.x;
-    for platform in [Platform::Mac, Platform::Windows] {
+    for platform in [Platform::Mac, Platform::Pc] {
         let label = format!(" {} ", platform.name());
         let width = label.chars().count() as u16;
         let label_style = if platform == app.platform {

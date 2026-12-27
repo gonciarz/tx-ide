@@ -1,13 +1,15 @@
-//! The data layer against a real core with no agents, no tmux server and no artifacts plugin.
+//! The data layer against a real core and no artifacts plugin; the refresh also against agents
+//! on a real tmux server.
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tx_client::remote::{CachedRemoteAgent, HostCache, cache_directory, write_host_cache};
 use tx_client::tmux::Ui;
 use tx_core::{
-    Agent, CoreConfig, Plugin, PluginConfig, PluginError, Registry, RemoteHost, TxCore, Verb,
-    VerbError, VerbIo,
+    Agent, AgentId, CoreConfig, LlmEngineState, Plugin, PluginConfig, PluginError, Registry,
+    RemoteHost, TxCore, Verb, VerbError, VerbIo,
 };
 use tx_home::HomePlugin;
 use tx_home::data::{assistant_state, context};
@@ -283,4 +285,116 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
             ),
         ]
     );
+}
+
+fn tmux_available() -> bool {
+    std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok()
+}
+
+/// A record that has not ended and its tmux session, linked by `@tx-id`, both made by hand.
+fn running_agent(core: &TxCore, ui: &Ui, name: &str) -> AgentId {
+    let id = format!("id-{name}");
+    let record = serde_json::json!({
+        "version": 2, "id": id, "name": name, "engine": "claude",
+        "working_directory": "/", "roles": [], "state": "idle",
+        "created_at": 100.0, "last_modified_at": 100.0, "tags": []
+    });
+    let directory = core.config().directories.data.join("agents").join(&id);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("agent.json"), record.to_string()).unwrap();
+    ui.run(&["new-session", "-d", "-s", name, "sleep", "60"])
+        .unwrap();
+    ui.set_session_option(name, "@tx-id", &id).unwrap();
+    id.parse().unwrap()
+}
+
+/// The state of every agent after one refresh, by name.
+fn refreshed_states(core: &TxCore, ui: &Ui) -> Vec<(String, LlmEngineState)> {
+    let gathered = context(core, ui, &mut ProjectCache::new(), None, None)
+        .unwrap()
+        .0;
+    let mut states: Vec<_> = gathered
+        .agents
+        .into_iter()
+        .map(|agent| (agent.name, agent.state))
+        .collect();
+    states.sort_by(|a, b| a.0.cmp(&b.0));
+    states
+}
+
+#[test]
+fn an_agent_whose_session_is_gone_ends_in_one_refresh() {
+    if !tmux_available() {
+        return;
+    }
+    let (_dir, core) = core();
+    let ui = Ui::from_core(&core);
+    let killed = running_agent(&core, &ui, "killed");
+    let kept = running_agent(&core, &ui, "kept");
+    let state_of = |id: &AgentId| core.get_agent(id).unwrap().state;
+
+    ui.run(&["kill-session", "-t", "=killed"]).unwrap();
+    assert_eq!(
+        refreshed_states(&core, &ui),
+        [
+            ("kept".to_owned(), LlmEngineState::Idle),
+            ("killed".to_owned(), LlmEngineState::Ended),
+        ]
+    );
+    assert_eq!(state_of(&killed), LlmEngineState::Ended);
+    assert_eq!(state_of(&kept), LlmEngineState::Idle);
+
+    ui.run(&["kill-server"]).unwrap();
+    refreshed_states(&core, &ui);
+    assert_eq!(state_of(&kept), LlmEngineState::Ended, "no server");
+}
+
+/// Runs itself again in a process of its own, where the `tmux` on PATH logs each call: the PATH
+/// of this one is shared with the other tests.
+#[test]
+fn a_refresh_with_running_agents_starts_one_tmux_process() {
+    const LOG: &str = "TX_HOME_TEST_TMUX_CALLS";
+    if !tmux_available() {
+        return;
+    }
+    let Some(log) = std::env::var_os(LOG) else {
+        let directory = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let shim = directory.path().join("tmux");
+        std::fs::write(
+            &shim,
+            format!("#!/bin/sh\necho call >> \"${LOG}\"\nPATH='{path}' exec tmux \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_refresh_with_running_agents_starts_one_tmux_process",
+            ])
+            .env("PATH", format!("{}:{path}", directory.path().display()))
+            .env(LOG, directory.path().join("calls"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    let (_dir, core) = core();
+    let ui = Ui::from_core(&core);
+    running_agent(&core, &ui, "first");
+    running_agent(&core, &ui, "second");
+    let pane = ui.display_message("#{pane_id}", Some("=first:")).unwrap();
+
+    for pane in [Some(pane.as_str()), None] {
+        std::fs::write(&log, "").unwrap();
+        let gathered = context(&core, &ui, &mut ProjectCache::new(), None, pane)
+            .unwrap()
+            .0;
+        assert_eq!(gathered.agents.len(), 2);
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+    ui.run(&["kill-server"]).unwrap();
 }

@@ -2,8 +2,9 @@
 //! the plugins with their status, the cheat sheet and the layouts. Reads only; another plugin
 //! is seen through its status, the key fragment it published, its verbs and `Agent.ext` (D3).
 //! A context is gathered every second, so nothing here starts a process per context: the one
-//! verb it runs, `layout ls`, runs again only when `<config>/layouts` changed. Whether a client
-//! can see the home's pane ([`seen`]) is asked along with the view listing, in the same call.
+//! verb it runs, `layout ls`, runs again only when `<config>/layouts` changed. One tmux call
+//! asks for the views, which agents still have a session and whether a client can see the
+//! home's pane ([`seen`]); only when an agent's session is gone does core ask tmux again.
 
 use std::ffi::OsString;
 use std::io;
@@ -83,17 +84,25 @@ pub fn seen(ui: &Ui, pane: &str) -> bool {
         .is_none_or(|answer| is_seen(&answer))
 }
 
-/// The views, and whether a client can see `pane`, from one tmux call.
-fn views_and_seen(ui: &Ui, pane: Option<&str>) -> (Vec<View>, bool) {
-    let listing: &[&str] = &["list-sessions", "-F", views::LIST_FORMAT];
-    match pane {
-        Some(pane) => {
-            let (_, sections) =
-                ui.quiet_batch(&[listing, &["display-message", "-p", "-t", pane, SEEN_FORMAT]]);
-            (views::parse_views(&sections[0]), is_seen(&sections[1]))
-        }
-        None => (views::parse_views(&ui.quiet(listing).1), true),
-    }
+/// The views, the `@tx-id` of every session (a line each) and whether a client can see `pane`,
+/// from one tmux call.
+fn ask_tmux(ui: &Ui, pane: Option<&str>) -> (Vec<View>, String, bool) {
+    let views: &[&str] = &["list-sessions", "-F", views::LIST_FORMAT];
+    let agent_ids: &[&str] = &["list-sessions", "-F", "#{@tx-id}"];
+    let seen = pane.map(|pane| ["display-message", "-p", "-t", pane, SEEN_FORMAT]);
+    let mut commands = vec![views, agent_ids];
+    commands.extend(seen.as_ref().map(<[&str; 5]>::as_slice));
+    let (_, sections) = ui.quiet_batch(&commands);
+    let seen = sections.get(2).is_none_or(|answer| is_seen(answer));
+    (views::parse_views(&sections[0]), sections[1].clone(), seen)
+}
+
+/// Whether a record that has not ended has no session among `session_agent_ids`.
+fn any_session_gone(agents: &[Agent], session_agent_ids: &str) -> bool {
+    agents.iter().any(|agent| {
+        agent.state != LlmEngineState::Ended
+            && !session_agent_ids.lines().any(|id| id == agent.id.as_str())
+    })
 }
 
 const ASSISTANT_TAG: &str = "tx-system";
@@ -113,7 +122,14 @@ pub fn context(
     previous: Option<&Context>,
     pane: Option<&str>,
 ) -> Result<(Context, bool), CoreError> {
-    let (agents, _) = core.refresh_all_records()?;
+    // The records before tmux: a record exists only after its session does, so none is missed
+    // by a later listing (see `TxCore::refresh_all`). Core confirms an exit under the lock,
+    // records it and emits its event. A failed tmux call lists nothing and ends up there too.
+    let mut agents = core.list_agents_full(&ListFilter::new())?;
+    let (views, session_agent_ids, seen) = ask_tmux(ui, pane);
+    if any_session_gone(&agents, &session_agent_ids) {
+        agents = core.refresh_all_records()?.0;
+    }
     let mut projects: Vec<Project> = Vec::new();
     let mut rows = Vec::with_capacity(agents.len());
     for agent in &agents {
@@ -200,7 +216,6 @@ pub fn context(
             is_assistant: false,
         });
     }
-    let (views, seen) = views_and_seen(ui, pane);
     let views = views
         .into_iter()
         .filter(|view| {
@@ -478,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn the_views_and_the_pane_are_asked_together() {
+    fn the_views_the_agent_ids_and_the_pane_are_asked_together() {
         if std::process::Command::new("tmux")
             .arg("-V")
             .output()
@@ -501,15 +516,20 @@ mod tests {
         for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", "shell")] {
             ui.set_session_option("view", option, value).unwrap();
         }
+        ui.run(&["new-session", "-d", "-s", "agent", "sleep", "60"])
+            .unwrap();
+        ui.set_session_option("agent", "@tx-id", "an-id").unwrap();
         let pane = ui.display_message("#{pane_id}", Some("=view:")).unwrap();
         let listed = views::list(&ui).unwrap();
         assert_eq!(listed.len(), 1);
+        // One line per session, by name; the view's is empty.
+        let agent_ids = "an-id\n\n".to_owned();
         assert_eq!(
-            views_and_seen(&ui, Some(&pane)),
-            (listed.clone(), false),
+            ask_tmux(&ui, Some(&pane)),
+            (listed.clone(), agent_ids.clone(), false),
             "no client is attached"
         );
-        assert_eq!(views_and_seen(&ui, None), (listed, true));
+        assert_eq!(ask_tmux(&ui, None), (listed, agent_ids, true));
         assert!(!seen(&ui, &pane));
         assert!(seen(&ui, "%999"));
         ui.run(&["kill-server"]).unwrap();

@@ -2,7 +2,8 @@
 //! the plugins with their status, the cheat sheet and the layouts. Reads only; another plugin
 //! is seen through its status, the key fragment it published, its verbs and `Agent.ext` (D3).
 //! A context is gathered every second, so nothing here starts a process per context: the one
-//! verb it runs, `layout ls`, runs again only when `<config>/layouts` changed.
+//! verb it runs, `layout ls`, runs again only when `<config>/layouts` changed. Whether a client
+//! can see the home's pane ([`seen`]) is asked along with the view listing, in the same call.
 
 use std::ffi::OsString;
 use std::io;
@@ -10,10 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use tx_client::tmux::Ui;
-use tx_client::views::ViewKind;
-use tx_core::{
-    Agent, CoreError, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo,
-};
+use tx_client::views::{self, View, ViewKind};
+use tx_core::{Agent, CoreError, ListFilter, LlmEngineState, PluginStatus, TxCore, Verb, VerbIo};
 
 use crate::model::{AgentRow, AssistantState, Context, KeyHint, Project, ViewRow};
 use crate::project::ProjectCache;
@@ -69,21 +68,51 @@ pub fn key_hint(plugin: &str, text: &str, table: Option<&serde_json::Value>) -> 
     })
 }
 
+/// How many clients a pane's session has, and whether its window is the active one.
+const SEEN_FORMAT: &str = "#{session_attached} #{window_active}";
+
+/// Whether tmux's answer to [`SEEN_FORMAT`] lets a client see the pane. An answer that says
+/// neither (no such pane) counts as seen.
+fn is_seen(answer: &str) -> bool {
+    !answer.split_whitespace().any(|word| word == "0")
+}
+
+/// Whether a client can see `pane`; true when there is no telling.
+pub fn seen(ui: &Ui, pane: &str) -> bool {
+    ui.display_message(SEEN_FORMAT, Some(pane))
+        .is_none_or(|answer| is_seen(&answer))
+}
+
+/// The views, and whether a client can see `pane`, from one tmux call.
+fn views_and_seen(ui: &Ui, pane: Option<&str>) -> (Vec<View>, bool) {
+    let listing: &[&str] = &["list-sessions", "-F", views::LIST_FORMAT];
+    match pane {
+        Some(pane) => {
+            let (_, sections) =
+                ui.quiet_batch(&[listing, &["display-message", "-p", "-t", pane, SEEN_FORMAT]]);
+            (views::parse_views(&sections[0]), is_seen(&sections[1]))
+        }
+        None => (views::parse_views(&ui.quiet(listing).1), true),
+    }
+}
+
 const ASSISTANT_TAG: &str = "tx-system";
 const ASSISTANT_DEFINITION: &str = "tx-assistant";
 const ASSISTANT_PLUGIN: &str = "assistant";
 const ASSISTANT_FAILURE_FILE: &str = "warm.failed";
 
-/// The home's whole context. Cheap by design: no transcript, artifact or detail is read here
-/// (details are asked for through `Home::needs_detail`, `previous.details` carries over), and
-/// no git runs: projects and branches are what `cache` knows, a worktree it does not know yet
-/// sits under its parent directory until `ProjectCache::look_up_due` asked git.
+/// The home's whole context, and whether a client can see `pane`. Cheap by design: no
+/// transcript, artifact or detail is read here (details are asked for through
+/// `Home::needs_detail`, `previous.details` carries over), and no git runs: projects and
+/// branches are what `cache` knows, a worktree it does not know yet sits under its parent
+/// directory until `ProjectCache::look_up_due` asked git.
 pub fn context(
     core: &TxCore,
     ui: &Ui,
     cache: &mut ProjectCache,
     previous: Option<&Context>,
-) -> Result<Context, CoreError> {
+    pane: Option<&str>,
+) -> Result<(Context, bool), CoreError> {
     let (agents, _) = core.refresh_all_records()?;
     let mut projects: Vec<Project> = Vec::new();
     let mut rows = Vec::with_capacity(agents.len());
@@ -171,8 +200,8 @@ pub fn context(
             is_assistant: false,
         });
     }
-    let views = tx_client::views::list(ui)
-        .unwrap_or_default()
+    let (views, seen) = views_and_seen(ui, pane);
+    let views = views
         .into_iter()
         .filter(|view| {
             !view.kind.is_attachable()
@@ -200,7 +229,7 @@ pub fn context(
         .unwrap_or_default();
     let (layouts, layouts_modified) = layouts(core, previous);
     let (keys, keys_modified) = cached_key_hints(core, previous);
-    Ok(Context {
+    let context = Context {
         assistant: assistant_from(core, &agents),
         projects,
         agents: rows,
@@ -217,7 +246,8 @@ pub fn context(
         home_directory: home_directory(std::env::var_os("HOME")),
         layouts,
         layouts_modified,
-    })
+    };
+    Ok((context, seen))
 }
 
 /// Under the data directory: the key fragments `tx update` published, `<plugin id>.tmux`.
@@ -434,6 +464,55 @@ mod tests {
             None
         );
         assert_eq!(key_hint("x", "#!/bin/sh\n# words\n", None), None);
+    }
+
+    #[test]
+    fn a_pane_is_unseen_without_a_client_or_outside_the_active_window() {
+        assert!(is_seen("1 1"));
+        assert!(is_seen("12 1"));
+        assert!(!is_seen("0 1"));
+        assert!(!is_seen("1 0"));
+        assert!(!is_seen("0 0"));
+        assert!(is_seen(" "), "no such pane");
+        assert!(is_seen(""), "no tmux answer");
+    }
+
+    #[test]
+    fn the_views_and_the_pane_are_asked_together() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let directory = tempfile::Builder::new()
+            .prefix("tx")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let ui = Ui::new(
+            directory.path().join("s"),
+            "/dev/null".into(),
+            directory.path().join("nvim"),
+            directory.path().join("tx.lua"),
+        );
+        ui.run(&["new-session", "-d", "-s", "view", "sleep", "60"])
+            .unwrap();
+        for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", "shell")] {
+            ui.set_session_option("view", option, value).unwrap();
+        }
+        let pane = ui.display_message("#{pane_id}", Some("=view:")).unwrap();
+        let listed = views::list(&ui).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            views_and_seen(&ui, Some(&pane)),
+            (listed.clone(), false),
+            "no client is attached"
+        );
+        assert_eq!(views_and_seen(&ui, None), (listed, true));
+        assert!(!seen(&ui, &pane));
+        assert!(seen(&ui, "%999"));
+        ui.run(&["kill-server"]).unwrap();
     }
 
     #[test]

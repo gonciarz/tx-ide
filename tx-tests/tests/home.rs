@@ -763,6 +763,107 @@ fn the_popup_variant_closes_on_q_and_attach_switches_the_client() {
     assert_eq!(home_command(&cli), PROGRAM);
 }
 
+/// A home nobody can see only looks for a client: it lists nothing and draws nothing, and shows
+/// what changed meanwhile once one attaches.
+#[test]
+fn an_unseen_home_parks_until_a_client_attaches() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(&cli, PLAIN_HOME);
+    cli.create("a");
+    floor(&cli);
+    let pane = home_pane(&cli);
+    // The TUI again, with every tmux call it makes written down.
+    let log = cli.dir.path().join("tmux.log");
+    let logged_tmux = cli.shim_path(&[(
+        "tmux",
+        &format!(
+            "echo \"$*\" >>'{}'; PATH='{}' exec tmux \"$@\"",
+            log.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    )]);
+    let tui = format!(
+        "env PATH='{logged_tmux}' {} {} _home-tui '{pane}'",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&["respawn-pane", "-k", "-t", &pane, &tui])
+            .status
+            .success()
+    );
+    let calls = || std::fs::read_to_string(&log).unwrap_or_default();
+    // Only the home's view listing asks for a view's kind.
+    let listings = || calls().matches("@tx-view-kind").count();
+    assert!(cli.wait_for(10, || listings() > 1), "{}", calls());
+
+    assert!(cli.tmux(&["detach-client", "-s", "=home"]).status.success());
+    // The context in flight and the next one, which finds no client.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    std::fs::write(&log, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let parked = calls();
+    assert!((2..=4).contains(&parked.lines().count()), "{parked}");
+    assert!(
+        parked
+            .lines()
+            .all(|call| call.contains("#{session_attached}")),
+        "{parked}"
+    );
+    cli.create("latecomer");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(listings(), 0, "{}", calls());
+    let drawn = cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    assert!(!drawn.contains("latecomer"), "{drawn}");
+
+    let sock = cli.sock().display().to_string();
+    press(
+        &cli,
+        &[&format!("TMUX= tmux -S {sock} attach -t =home"), "Enter"],
+    );
+    assert!(
+        cli.wait_for(3, || screen(&cli).contains("latecomer")),
+        "{}",
+        screen(&cli)
+    );
+}
+
+/// The floor is respawned before its client attaches: the home draws what it found all the same,
+/// also when its first context is too late for the first frame.
+#[test]
+fn a_home_that_starts_unseen_draws_its_first_context() {
+    tx_tests::require_tmux!();
+    let cli = Cli::new();
+    installed_server(&cli, PLAIN_HOME);
+    cli.create("a");
+    hand_made_home(&cli, "sh");
+    let pane = home_pane(&cli);
+    let slow_tmux = cli.shim_path(&[(
+        "tmux",
+        &format!(
+            "sleep 0.1; PATH='{}' exec tmux \"$@\"",
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    )]);
+    let tui = format!(
+        "env PATH='{slow_tmux}' {} {} _home-tui '{pane}'",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&["respawn-pane", "-k", "-t", &pane, &tui])
+            .status
+            .success()
+    );
+    let drawn = || cli.tmux_out(&["capture-pane", "-p", "-t", &pane]);
+    assert!(
+        cli.wait_for(10, || drawn().lines().any(|line| line.contains(" a "))),
+        "{}",
+        drawn()
+    );
+}
+
 /// The first paint's budget is 100 ms on a quiet machine; 500 ms keeps the suite green under load.
 #[test]
 fn the_tui_paints_within_100ms() {

@@ -81,7 +81,7 @@ fn an_empty_core_gives_an_empty_context_and_an_absent_assistant() {
     let (_dir, core) = core();
     let ui = Ui::from_core(&core);
     let mut cache = ProjectCache::new();
-    let gathered = context(&core, &ui, &mut cache, None).unwrap();
+    let gathered = context(&core, &ui, &mut cache, None, None).unwrap().0;
     assert!(gathered.agents.is_empty());
     assert!(gathered.projects.is_empty());
     assert!(gathered.views.is_empty());
@@ -128,7 +128,9 @@ fn the_key_hints_are_read_from_the_published_fragments_of_the_active_plugins() {
     std::fs::write(keys.join("home.tmux"), fragment).unwrap();
     std::fs::write(keys.join("gone.tmux"), fragment).unwrap();
     let ui = Ui::from_core(&core);
-    let gathered = context(&core, &ui, &mut ProjectCache::new(), None).unwrap();
+    let gathered = context(&core, &ui, &mut ProjectCache::new(), None, None)
+        .unwrap()
+        .0;
     assert_eq!(gathered.keys.len(), 1, "{:?}", gathered.keys);
     assert_eq!(gathered.keys[0].plugin, "home");
     assert_eq!(gathered.keys[0].keys, ["M"]);
@@ -145,9 +147,11 @@ fn the_layouts_are_listed_once_and_again_only_when_their_directory_changed() {
     let mut cache = ProjectCache::new();
     let listing = |number: usize| Some(vec![format!("listing-{number}")]);
 
-    let first = context(&core, &ui, &mut cache, None).unwrap();
+    let first = context(&core, &ui, &mut cache, None, None).unwrap().0;
     assert_eq!(first.layouts, listing(1));
-    let second = context(&core, &ui, &mut cache, Some(&first)).unwrap();
+    let second = context(&core, &ui, &mut cache, Some(&first), None)
+        .unwrap()
+        .0;
     assert_eq!(second.layouts, listing(1));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "nothing changed");
 
@@ -155,15 +159,22 @@ fn the_layouts_are_listed_once_and_again_only_when_their_directory_changed() {
     let directory = core.config().directories.config.join("layouts");
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("pair.yaml"), "panes: []\n").unwrap();
-    let third = context(&core, &ui, &mut cache, Some(&second)).unwrap();
+    let third = context(&core, &ui, &mut cache, Some(&second), None)
+        .unwrap()
+        .0;
     assert_eq!(third.layouts, listing(2));
-    let fourth = context(&core, &ui, &mut cache, Some(&third)).unwrap();
+    let fourth = context(&core, &ui, &mut cache, Some(&third), None)
+        .unwrap()
+        .0;
     assert_eq!(fourth.layouts, listing(2));
     assert_eq!(runs.load(Ordering::SeqCst), 2, "one listing per change");
 
     // A context that starts from nothing (a new home) lists for itself.
     assert_eq!(
-        context(&core, &ui, &mut cache, None).unwrap().layouts,
+        context(&core, &ui, &mut cache, None, None)
+            .unwrap()
+            .0
+            .layouts,
         listing(3)
     );
 }
@@ -240,7 +251,15 @@ fn remote_agents_are_grouped_by_entry_even_on_one_machine() {
         write_host_cache(&cache_directory(&core), &cache).unwrap();
     }
 
-    let gathered = context(&core, &Ui::from_core(&core), &mut ProjectCache::new(), None).unwrap();
+    let gathered = context(
+        &core,
+        &Ui::from_core(&core),
+        &mut ProjectCache::new(),
+        None,
+        None,
+    )
+    .unwrap()
+    .0;
     let groups: Vec<(&str, &str, &str)> = gathered
         .agents
         .iter()

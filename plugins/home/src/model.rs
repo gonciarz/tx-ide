@@ -368,6 +368,11 @@ impl Home {
         }
     }
 
+    /// Whether the first context is still to come.
+    pub fn is_loading(&self) -> bool {
+        !self.loaded
+    }
+
     pub fn view(&self) -> View {
         self.view
     }

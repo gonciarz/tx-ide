@@ -8,6 +8,11 @@
 //! Every queued event is handled before a frame is drawn. A frame follows a key, a resize or a
 //! reply at once; while a spinner shows or a focused backdrop animates, frames also come at its
 //! rate, never more often however many events arrive. Unfocused, the backdrop's clock stops.
+//! While no client can see the pane the loop is parked: it draws nothing, the backdrop's clock
+//! stops and nothing is gathered; every [`REFRESH`] the worker only looks for a client, and the
+//! loop sleeps in between. A look that finds one, or any event but a lost focus, wakes it and
+//! asks for a fresh context. A home that starts unseen still draws until a frame has shown its
+//! first context, so an attach never finds a blank pane.
 //! Raw mode and the alternate screen are restored on every exit path. Keys pass [`accept`]
 //! first: no chords, and a home opened by an attach starts with a [`GRACE`] period.
 
@@ -34,6 +39,8 @@ use crate::ui::{self, FPS};
 pub const REFRESH: Duration = Duration::from_secs(1);
 /// How long the first frame waits for the first context.
 pub const FIRST_DATA: Duration = Duration::from_millis(60);
+/// How often a parked loop takes up the reply it waits for: what a waking look adds to its delay.
+const PARKED_TICK: Duration = Duration::from_millis(50);
 
 pub struct Options {
     /// Opened by an attach: the [`GRACE`] period applies.
@@ -52,6 +59,8 @@ enum Request {
     Detail(String),
     /// The git lookups the last context left due, then the context again.
     Projects,
+    /// Only whether a client can see the pane: all a parked loop asks.
+    Look,
 }
 
 /// A context, and whether git lookups are due for it (see [`ProjectCache::is_due`]).
@@ -60,13 +69,23 @@ struct Gathered {
     lookups_due: bool,
 }
 
-type Reply = Result<Gathered, String>;
+/// What the worker sends back for one request.
+struct Answer {
+    /// Whether a client can see the pane; `None` when tmux was not asked.
+    seen: Option<bool>,
+    /// `None` for a look, which gathers nothing.
+    gathered: Option<Gathered>,
+}
+
+type Reply = Result<Answer, String>;
 
 pub fn run(core: &TxCore, home: &mut Home, options: &Options) -> io::Result<Option<Action>> {
     std::thread::scope(|scope| {
         let (requests, worker_requests) = channel();
         let (worker_replies, replies) = channel();
-        scope.spawn(move || worker(core, &worker_requests, &worker_replies));
+        // The popup is on a client's screen as long as it runs.
+        let pane = std::env::var("TMUX_PANE").ok().filter(|_| !options.popup);
+        scope.spawn(move || worker(core, pane.as_deref(), &worker_requests, &worker_replies));
         let catalogue = backdrop::catalogue();
         home.set_themed(catalogue.is_some());
         let mut theme = catalogue.and_then(|catalogue| catalogue.start);
@@ -95,9 +114,15 @@ pub fn run(core: &TxCore, home: &mut Home, options: &Options) -> io::Result<Opti
     })
 }
 
-/// Answers every request with the whole context, the details it gathered so far included, and
-/// whether git lookups are due. A context that cannot be read is the last reply.
-fn worker(core: &TxCore, requests: &Receiver<Request>, replies: &Sender<Reply>) {
+/// Answers every request but a look with the whole context, the details it gathered so far
+/// included, and whether git lookups are due. A context that cannot be read is the last reply.
+/// `pane` is the one the loop draws in, `None` when it counts as seen whatever tmux says.
+fn worker(
+    core: &TxCore,
+    pane: Option<&str>,
+    requests: &Receiver<Request>,
+    replies: &Sender<Reply>,
+) {
     let ui = Ui::from_core(core);
     let mut cache = ProjectCache::new();
     let mut context = Context::default();
@@ -118,10 +143,24 @@ fn worker(core: &TxCore, requests: &Receiver<Request>, replies: &Sender<Reply>) 
                 }
                 false
             }
+            Request::Look => {
+                let answer = Answer {
+                    seen: pane.map(|pane| data::seen(&ui, pane)),
+                    gathered: None,
+                };
+                if replies.send(Ok(answer)).is_err() {
+                    return;
+                }
+                continue;
+            }
         };
+        let mut seen = None;
         if regather {
-            match data::context(core, &ui, &mut cache, Some(&context)) {
-                Ok(fresh) => context = fresh,
+            match data::context(core, &ui, &mut cache, Some(&context), pane) {
+                Ok((fresh, fresh_seen)) => {
+                    context = fresh;
+                    seen = Some(fresh_seen);
+                }
                 Err(error) => {
                     let _ = replies.send(Err(error.to_string()));
                     return;
@@ -132,7 +171,11 @@ fn worker(core: &TxCore, requests: &Receiver<Request>, replies: &Sender<Reply>) 
             context: context.clone(),
             lookups_due: cache.is_due(),
         };
-        if replies.send(Ok(gathered)).is_err() {
+        let answer = Answer {
+            seen,
+            gathered: Some(gathered),
+        };
+        if replies.send(Ok(answer)).is_err() {
             return;
         }
     }
@@ -144,6 +187,8 @@ struct Data<'a> {
     replies: &'a Receiver<Reply>,
     outstanding: usize,
     refreshed: Instant,
+    /// No client can see the pane, as far as tmux last said and no event has said otherwise.
+    parked: bool,
     /// The detail last asked for, so a row is asked for once.
     asked: Option<String>,
     returned_from: Option<String>,
@@ -159,15 +204,36 @@ impl Data<'_> {
         Ok(())
     }
 
-    /// Replaces the home's context; the first one selects the row the pane returned from.
-    /// Asks for the lookups a context left due, unless another reply is still to come.
+    /// Ends the parking, if any, and asks for fresh data at once.
+    fn wake(&mut self) -> io::Result<()> {
+        if self.parked {
+            self.parked = false;
+            self.ask(Request::Context)?;
+            self.refreshed = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Parks or wakes as the reply says, and replaces the home's context when it brings one; the
+    /// first one selects the row the pane returned from. Asks for the lookups a context left
+    /// due, unless parked or another reply is still to come.
     fn apply(&mut self, home: &mut Home, reply: Reply) -> io::Result<()> {
         self.outstanding -= 1;
-        let Gathered {
+        let Answer { seen, gathered } = reply.map_err(io::Error::other)?;
+        match seen {
+            // A look brought no data; a context that says seen is fresh already.
+            Some(true) if gathered.is_none() => self.wake()?,
+            Some(seen) => self.parked = !seen,
+            None => {}
+        }
+        let Some(Gathered {
             mut context,
             lookups_due,
-        } = reply.map_err(io::Error::other)?;
-        if lookups_due && self.outstanding == 0 {
+        }) = gathered
+        else {
+            return Ok(());
+        };
+        if lookups_due && !self.parked && self.outstanding == 0 {
             self.ask(Request::Projects)?;
         }
         if self.warming
@@ -202,17 +268,32 @@ impl Data<'_> {
         }
     }
 
-    /// Asks for the detail an unfolded row lacks, and for fresh data once [`REFRESH`] passed.
+    /// How long a parked loop may sleep: until the next look is due, or a short tick while a
+    /// reply is still to come. An event ends the sleep either way.
+    fn parked_wait(&self) -> Duration {
+        if self.outstanding > 0 {
+            PARKED_TICK
+        } else {
+            REFRESH.saturating_sub(self.refreshed.elapsed())
+        }
+    }
+
+    /// Asks for the detail an unfolded row lacks, and for fresh data once [`REFRESH`] passed;
+    /// parked, only for a look then.
     fn request(&mut self, home: &Home) -> io::Result<()> {
         let wanted = home.needs_detail();
-        if wanted != self.asked {
+        if !self.parked && wanted != self.asked {
             if let Some(id) = &wanted {
                 self.ask(Request::Detail(id.clone()))?;
             }
             self.asked = wanted;
         }
         if self.outstanding == 0 && self.refreshed.elapsed() >= REFRESH {
-            self.ask(Request::Context)?;
+            self.ask(if self.parked {
+                Request::Look
+            } else {
+                Request::Context
+            })?;
             self.refreshed = Instant::now();
         }
         Ok(())
@@ -247,6 +328,7 @@ fn event_loop(
         replies,
         outstanding: 0,
         refreshed: started,
+        parked: false,
         asked: None,
         returned_from: options.returned_from.clone(),
         warming: options.warming,
@@ -259,13 +341,21 @@ fn event_loop(
             return Err(io::Error::other("the data worker stopped"));
         }
     }
+    let mut focused = true;
     let mut changed = true;
+    // Whether a frame has shown a context.
+    let mut painted = false;
     let mut last_frame = started;
     let mut scratch = ratatui::buffer::Buffer::default();
     loop {
         changed |= data.receive(home)?;
         changed |= home.expire_notice(Instant::now());
         data.request(home)?;
+        if focused && !data.parked {
+            clock.resume(Instant::now());
+        } else {
+            clock.pause(Instant::now());
+        }
         let animating = clock.running() && backdrop.is_some();
         let interval = match &backdrop {
             Some(backdrop) if animating => {
@@ -273,8 +363,9 @@ fn event_loop(
             }
             _ => Duration::from_millis(1000 / FPS),
         };
-        let periodic = animating || spinning(home);
-        if changed || (periodic && last_frame.elapsed() >= interval) {
+        let periodic = !data.parked && (animating || spinning(home));
+        if (changed && (!data.parked || !painted)) || (periodic && last_frame.elapsed() >= interval)
+        {
             last_frame = Instant::now();
             terminal.draw(|f| {
                 ui::draw_frame_with_scratch(
@@ -289,8 +380,11 @@ fn event_loop(
                 );
             })?;
             changed = false;
+            painted = !home.is_loading();
         }
-        let mut wait = if periodic {
+        let mut wait = if data.parked {
+            data.parked_wait()
+        } else if periodic {
             (last_frame + interval).saturating_duration_since(Instant::now())
         } else {
             interval
@@ -298,7 +392,11 @@ fn event_loop(
         // Every queued event is handled before the next frame, so a backlog costs one frame.
         while event::poll(wait)? {
             wait = Duration::ZERO;
-            let key = match event::read()? {
+            let event = event::read()?;
+            if event != Event::FocusLost {
+                data.wake()?;
+            }
+            let key = match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => key,
                 Event::Mouse(event) => {
                     if let Some(backdrop) = backdrop.as_deref_mut() {
@@ -307,11 +405,11 @@ fn event_loop(
                     continue;
                 }
                 Event::FocusLost => {
-                    clock.pause(Instant::now());
+                    focused = false;
                     continue;
                 }
                 Event::FocusGained => {
-                    clock.resume(Instant::now());
+                    focused = true;
                     changed = true;
                     continue;
                 }
@@ -354,6 +452,7 @@ fn event_loop(
                     let name = chosen.map(|(name, _)| *name);
                     (catalogue.remember)(name);
                     home.notify(format!("theme: {}", name.unwrap_or("off")), Instant::now());
+                    focused = true;
                     clock = Clock::new(Instant::now());
                 }
             }
@@ -367,7 +466,7 @@ fn modes_change(before: bool, after: bool) -> Option<bool> {
     (before != after).then_some(after)
 }
 
-/// The backdrop's time: it stands still while the pane is unfocused.
+/// The backdrop's time: it stands still while the pane is unfocused or unseen.
 struct Clock {
     started: Instant,
     /// Time spent unfocused before the current focus.
@@ -462,6 +561,65 @@ mod tests {
     }
 
     #[test]
+    fn an_unseen_home_only_looks_until_a_client_or_an_event_wakes_it() {
+        let (requests, asked) = channel();
+        let (_worker_replies, replies) = channel();
+        let mut data = Data {
+            requests: &requests,
+            replies: &replies,
+            outstanding: 0,
+            refreshed: Instant::now(),
+            parked: false,
+            asked: None,
+            returned_from: None,
+            warming: false,
+        };
+        let mut home = Home::new(Context::default());
+        let context = |seen| {
+            Ok(Answer {
+                seen: Some(seen),
+                gathered: Some(Gathered {
+                    context: Context::default(),
+                    lookups_due: true,
+                }),
+            })
+        };
+        let look = |seen| {
+            Ok(Answer {
+                seen: Some(seen),
+                gathered: None,
+            })
+        };
+        let due = |data: &mut Data| data.refreshed -= REFRESH;
+
+        data.outstanding = 1;
+        data.apply(&mut home, context(false)).unwrap();
+        assert!(data.parked);
+        assert!(asked.try_recv().is_err(), "no lookups while parked");
+        data.request(&home).unwrap();
+        assert!(asked.try_recv().is_err(), "the look is not due yet");
+        assert!(data.parked_wait() > PARKED_TICK, "asleep until then");
+        due(&mut data);
+        data.request(&home).unwrap();
+        assert!(matches!(asked.try_recv(), Ok(Request::Look)));
+        assert_eq!(data.parked_wait(), PARKED_TICK);
+        data.apply(&mut home, look(false)).unwrap();
+        assert!(data.parked);
+
+        data.outstanding = 1;
+        data.apply(&mut home, look(true)).unwrap();
+        assert!(!data.parked);
+        assert!(matches!(asked.try_recv(), Ok(Request::Context)));
+
+        data.apply(&mut home, context(false)).unwrap();
+        data.wake().unwrap();
+        assert!(!data.parked);
+        assert!(matches!(asked.try_recv(), Ok(Request::Context)));
+        data.wake().unwrap();
+        assert!(asked.try_recv().is_err(), "awake already");
+    }
+
+    #[test]
     fn the_worker_answers_with_the_details_it_gathered() {
         let (requests, worker_requests) = channel();
         let (worker_replies, replies) = channel();
@@ -475,15 +633,18 @@ mod tests {
         .unwrap();
         let core = &core;
         std::thread::scope(|scope| {
-            scope.spawn(move || worker(core, &worker_requests, &worker_replies));
+            scope.spawn(move || worker(core, None, &worker_requests, &worker_replies));
+            let gathered = || replies.recv().unwrap().unwrap().gathered.unwrap();
             requests.send(Request::Context).unwrap();
-            let gathered = replies.recv().unwrap().unwrap();
-            assert!(gathered.context.agents.is_empty());
-            assert!(!gathered.lookups_due);
+            let first = gathered();
+            assert!(first.context.agents.is_empty());
+            assert!(!first.lookups_due);
             requests.send(Request::Detail("nosuch".into())).unwrap();
-            assert!(replies.recv().unwrap().unwrap().context.details.is_empty());
+            assert!(gathered().context.details.is_empty());
             requests.send(Request::Projects).unwrap();
-            assert!(!replies.recv().unwrap().unwrap().lookups_due);
+            assert!(!gathered().lookups_due);
+            requests.send(Request::Look).unwrap();
+            assert!(replies.recv().unwrap().unwrap().gathered.is_none());
             drop(requests);
         });
     }

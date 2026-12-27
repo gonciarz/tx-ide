@@ -1148,6 +1148,19 @@ fn ui_attach_without_the_roles_installed_shows_the_failed_assistant() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("nesting inside another tmux"), "{stderr:?}");
     assert!(cli.tmux(&["has-session", "-t", "=home"]).status.success());
+    // The refused attach left the home without a client, and a home nobody sees stays as it is.
+    cli.in_outer_pane(&format!(
+        "TMUX= tmux -S {} attach -t =home",
+        cli.sock().display()
+    ));
+    assert!(
+        cli.wait_for(5, || cli.tmux_out(&[
+            "list-clients",
+            "-F",
+            "#{client_session}"
+        ]) == "home"),
+        "no client attached to home"
+    );
     assert!(
         cli.wait_for(20, || home_pane(&cli).contains("assistant × failed")),
         "the header never reported the failed warm:\n{}",

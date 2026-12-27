@@ -843,11 +843,15 @@ fn setup_without_homebrew_says_where_to_get_it() {
     std::fs::remove_file(cli.dir.path().join("machine/brew")).unwrap();
     let stopped = cli.run(&["neywa", "setup"], &[("PATH", &path)], "");
     assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&stopped.stderr),
+    // Only a Mac with Apple silicon runs the server, so only there does setup get to Homebrew.
+    let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "tx: neywa: ffmpeg is not installed, and Homebrew, which would install it, is not \
          either: install Homebrew (https://brew.sh), then run `tx neywa setup` again\n"
-    );
+    } else {
+        "tx: neywa: the model server needs a Mac with Apple silicon: name one that runs it in \
+         plugins.engine-neywa.settings.base_url\n"
+    };
+    assert_eq!(String::from_utf8_lossy(&stopped.stderr), expected);
 }
 
 /// While the microphone is open the terminal says so, and shows what is typed under it: a real

@@ -34,13 +34,10 @@ fn updated(ui_lines: &[&str]) -> String {
     out
 }
 
-/// The shell every `ui attach` of this suite runs its panes with: one that reads no start-up file,
-/// so the runner's own shell (and the user's files behind it) never takes part.
-const SUITE_SHELL: &str = "/bin/dash";
-
 fn attach_command(cli: &Cli) -> String {
     format!(
-        "env SHELL={SUITE_SHELL} {} {} ui attach",
+        "env SHELL={} {} {} ui attach",
+        tx_tests::suite_shell(),
         tx_tests::tx_bin().display(),
         cli.arguments()
     )
@@ -145,7 +142,7 @@ fn the_server_ui_attach_starts_holds_what_the_caller_of_tx_held() {
     cli.run(
         &["ui", "attach"],
         &[
-            ("SHELL", SUITE_SHELL),
+            ("SHELL", tx_tests::suite_shell()),
             ("TMUX", "/tmp/not-the-core.sock,1,0"),
             ("TX_APPNAME", "tx-ide"),
         ],
@@ -169,7 +166,7 @@ fn ui_attach_inside_another_tmux_says_its_prefix_wins() {
     let output = cli.run(
         &["ui", "attach"],
         &[
-            ("SHELL", SUITE_SHELL),
+            ("SHELL", tx_tests::suite_shell()),
             ("TMUX", "/tmp/not-the-core.sock,1,0"),
         ],
         "",
@@ -205,7 +202,7 @@ fn ui_attach_inside_the_core_switches_the_client() {
     let inside = format!("{},1,0", cli.sock().display());
     let output = cli.run(
         &["ui", "attach"],
-        &[("SHELL", SUITE_SHELL), ("TMUX", &inside)],
+        &[("SHELL", tx_tests::suite_shell()), ("TMUX", &inside)],
         "",
     );
     assert_eq!(

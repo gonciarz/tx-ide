@@ -69,7 +69,8 @@ fn two_screens() -> Cli {
     cli.ok(&["update"]);
     let attach = |view: &str| {
         format!(
-            "env SHELL=/bin/dash {} {} ui attach {view}",
+            "env SHELL={} {} {} ui attach {view}",
+            tx_tests::suite_shell(),
             tx_tests::tx_bin().display(),
             cli.arguments()
         )
@@ -235,7 +236,8 @@ fn switch_to_a_view_on_another_instance_and_back() {
         .unwrap();
     assert!(listing.status.success());
     source.in_outer_pane(&format!(
-        "env SHELL=/bin/dash PATH={}/shim:$PATH {} {} ui attach original",
+        "env SHELL={} PATH={}/shim:$PATH {} {} ui attach original",
+        tx_tests::suite_shell(),
         source.dir.path().display(),
         tx_tests::tx_bin().display(),
         source.arguments()

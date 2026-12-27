@@ -187,7 +187,8 @@ fn the_status_line_of_a_view_shows_the_server_of_a_running_agent() {
     agent["ext"]["claude"]["base_url"] = json!(base_url);
     std::fs::write(&record, agent.to_string()).unwrap();
     cli.in_outer_pane(&format!(
-        "env SHELL=/bin/dash {} {} ui attach home",
+        "env SHELL={} {} {} ui attach home",
+        tx_tests::suite_shell(),
         tx_tests::tx_bin().display(),
         cli.arguments()
     ));

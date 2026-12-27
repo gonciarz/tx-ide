@@ -154,6 +154,20 @@ pub(crate) fn is_no_server(stderr: &str) -> bool {
             && stderr.ends_with("(No such file or directory)"))
 }
 
+/// Why `socket` cannot be a server's although tmux said none runs there: something else (a
+/// directory, a file) holds its path. tmux 3.8 reports that as `no server running on`; earlier
+/// releases as `error connecting to … (Socket operation on non-socket)`.
+fn non_socket(socket: &Path) -> Option<String> {
+    use std::os::unix::fs::FileTypeExt;
+    let file_type = std::fs::metadata(socket).ok()?.file_type();
+    (!file_type.is_socket()).then(|| {
+        format!(
+            "error connecting to {} (Socket operation on non-socket)",
+            socket.display()
+        )
+    })
+}
+
 /// The server quit while answering (`exit-empty` after the last session ended): it has no
 /// sessions, same as no server.
 pub fn server_quit(stderr: &str) -> bool {
@@ -477,7 +491,13 @@ impl Tmux {
             return LiveTable::parse(&String::from_utf8_lossy(&output.stdout));
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if is_no_server(&stderr) || server_quit(&stderr) {
+        if is_no_server(&stderr) {
+            if let Some(stderr) = non_socket(&self.socket) {
+                return Err(TmuxError::InspectionFailed { stderr });
+            }
+            return Ok(LiveTable::default());
+        }
+        if server_quit(&stderr) {
             return Ok(LiveTable::default());
         }
         Err(TmuxError::InspectionFailed { stderr })

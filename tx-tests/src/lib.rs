@@ -257,6 +257,23 @@ pub fn python3_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// The shell a suite's `ui attach` panes run with (`SHELL=`): one that reads no start-up file, so
+/// the runner's own shell (and the user's files behind it) never takes part. `dash` where the
+/// system has it (macOS, Debian); else `/bin/sh`, which keeps to POSIX start-up even when it is
+/// bash (Gentoo, Arch, Fedora).
+pub fn suite_shell() -> &'static str {
+    ["/bin/dash", "/usr/bin/dash", "/bin/sh"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("/bin/sh")
+}
+
+/// The name tmux reports (`#{pane_current_command}`) for a pane running [`suite_shell`].
+pub fn suite_shell_name() -> &'static str {
+    let shell = suite_shell();
+    shell.rsplit('/').next().unwrap_or(shell)
+}
+
 /// Copies the directory `from` to `to`, files with their permissions.
 fn copy_directory(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();

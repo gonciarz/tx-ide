@@ -1044,15 +1044,10 @@ fn resource_verb_prints_the_published_file_and_fails_on_unknown() {
     assert!(stderr.contains("no such resource"), "{stderr:?}");
 }
 
-/// The shell every `ui attach` of this suite runs its panes with: one that reads no start-up file,
-/// so the runner's own shell (and the user's files behind it) never takes part. tmux reports it
-/// as `SUITE_SHELL_NAME`.
-const SUITE_SHELL: &str = "/bin/dash";
-const SUITE_SHELL_NAME: &str = "dash";
-
 fn attach_command(cli: &Cli) -> String {
     format!(
-        "env SHELL={SUITE_SHELL} {} {} ui attach",
+        "env SHELL={} {} {} ui attach",
+        tx_tests::suite_shell(),
         tx_tests::tx_bin().display(),
         cli.arguments()
     )
@@ -1140,7 +1135,7 @@ fn ui_attach_without_the_roles_installed_shows_the_failed_assistant() {
         &["ui", "attach"],
         &[
             ("PATH", &path),
-            ("SHELL", SUITE_SHELL),
+            ("SHELL", tx_tests::suite_shell()),
             ("TMUX", "/tmp/not-the-core.sock,1,0"),
         ],
         "",
@@ -1235,7 +1230,7 @@ fn ui_attach_installs_the_floor_on_an_existing_shell_home() {
     let inside = format!("{},1,0", cli.sock().display());
     let output = cli.run(
         &["ui", "attach"],
-        &[("SHELL", SUITE_SHELL), ("TMUX", &inside)],
+        &[("SHELL", tx_tests::suite_shell()), ("TMUX", &inside)],
         "",
     );
     assert_eq!(
@@ -1271,7 +1266,7 @@ fn ui_attach_with_home_disabled_opens_a_shell() {
         ]) == "home"),
         "no client attached to home"
     );
-    let shell = SUITE_SHELL_NAME;
+    let shell = tx_tests::suite_shell_name();
     assert!(
         cli.wait_for(5, || cli.tmux_out(&[
             "display-message",
@@ -1328,7 +1323,7 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
     let inside = format!("{},1,0", cli.sock().display());
     let output = cli.run(
         &["ui", "attach"],
-        &[("SHELL", SUITE_SHELL), ("TMUX", &inside)],
+        &[("SHELL", tx_tests::suite_shell()), ("TMUX", &inside)],
         "",
     );
     assert_eq!(
@@ -1337,7 +1332,7 @@ fn ui_attach_with_home_disabled_after_it_was_enabled_repairs_the_pane() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let shell = SUITE_SHELL_NAME;
+    let shell = tx_tests::suite_shell_name();
     assert!(
         cli.wait_for(5, || pane_format("#{pane_dead}") == "0"
             && pane_format("#{pane_current_command}") == shell),

@@ -1,8 +1,9 @@
 //! Advisory file locks under `<state>/locks/`: `create.lock` serializes name checks and
 //! `<id>.lock` serializes writes to (and keystrokes into) one session. `std::fs::File::lock`, no
-//! extra dependency. Lock order is always `create.lock` before `<id>.lock`.
+//! extra dependency. Lock order is always `create.lock` before `<id>.lock`. The archive lock, under
+//! an agent's archive directory, is a [`LockGuard`] too.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,21 @@ pub struct LockGuard {
 }
 
 impl LockGuard {
+    /// Takes the lock file at `path`, creating it, without waiting for another holder.
+    pub(crate) fn try_acquire(path: &Path) -> Result<Self, TryLockError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(TryLockError::Error)?;
+        file.try_lock()?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+        })
+    }
+
     /// Whether the lock file at the path is still the inode this guard holds. Lock files are
     /// never removed by core; if something else removes one, a holder cannot be protected (a
     /// fresh file is a fresh lock), but an acquirer can at least refuse to settle on a ghost.
@@ -40,7 +56,8 @@ impl LockGuard {
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        // Closing the descriptor releases the lock anyway; an unlock error has nowhere to go.
+        // Closing alone is not enough: a child another thread is starting holds a copy of the
+        // file, and with it the lock, until it runs its program. An error has nowhere to go.
         let _ = self.file.unlock();
     }
 }

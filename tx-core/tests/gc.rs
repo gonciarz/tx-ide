@@ -385,10 +385,15 @@ fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
         "{\"role\":\"assistant\",\"content\":\"hello world repeated prose\"}\n".repeat(400);
     std::fs::write(&transcript, &payload).unwrap();
 
-    // Dry run leaves the uncompressed transcript intact.
+    // Dry run leaves the uncompressed transcript intact, and writes nothing, not even the lock.
+    let lock = archive_dir.join(".archive.lock");
+    if lock.exists() {
+        std::fs::remove_file(&lock).unwrap();
+    }
     cli.ok(&["gc", "--dry-run"]);
     assert!(transcript.is_file());
     assert!(!archive_dir.join(format!("{ended_id}.jsonl.gz")).exists());
+    assert!(!lock.exists());
 
     // Real gc compresses the ended agent's archived transcript.
     let output = cli.run(&["gc"], &[], "");

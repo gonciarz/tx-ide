@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use crate::error::CoreError;
 use crate::events::{Event, EventLog, EventSink, EventType, now};
-use crate::locks::Locks;
+use crate::locks::{LockGuard, Locks};
 use crate::messaging::{DELIVERY_PAUSE, EnvelopeSender, build_envelope, deliver};
 use crate::profile::{Profile, ResolvedProfile};
 use crate::program;
@@ -455,22 +455,16 @@ fn exited_before_registration(session: &Agent) -> Event {
 }
 
 /// Under an agent's archive directory: the lock one archive holds while it runs.
-pub const ARCHIVE_LOCK: &str = ".archive.lock";
+const ARCHIVE_LOCK: &str = ".archive.lock";
 
 /// The per-session archive lock, taken without waiting: `None` when another archive holds it.
-/// Creates the directory. Released when the file is dropped.
-fn archive_lock(directory: &Path) -> Result<Option<std::fs::File>, EngineError> {
+/// Creates the directory.
+pub(crate) fn archive_lock(directory: &Path) -> Result<Option<LockGuard>, EngineError> {
     use crate::mirror::io_error;
     std::fs::create_dir_all(directory).map_err(io_error(directory))?;
     let path = directory.join(ARCHIVE_LOCK);
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(io_error(&path))?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+    match LockGuard::try_acquire(&path) {
+        Ok(guard) => Ok(Some(guard)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(source)) => Err(io_error(&path)(source)),
     }
@@ -1683,6 +1677,37 @@ mod tests {
             .prefix("tx")
             .tempdir_in("/tmp")
             .unwrap()
+    }
+
+    /// A child holds a copy of every open file from its fork until it runs its program.
+    #[test]
+    fn a_released_archive_lock_is_free_while_another_thread_starts_a_program() {
+        use std::io::{Read, Write};
+        use std::os::unix::process::CommandExt;
+
+        let dir = dir();
+        let held = archive_lock(dir.path()).unwrap().unwrap();
+        let (mut forked, mut report_fork) = std::io::pipe().unwrap();
+        let (mut may_run, mut let_run) = std::io::pipe().unwrap();
+        let mut program = std::process::Command::new("true");
+        // SAFETY: between fork and exec the child only writes to and reads from a pipe.
+        unsafe {
+            program.pre_exec(move || {
+                report_fork.write_all(b"f")?;
+                may_run.read_exact(&mut [0])
+            });
+        }
+        let starting = std::thread::spawn(move || program.status().unwrap());
+        forked.read_exact(&mut [0]).unwrap();
+
+        drop(held);
+        let taken_again = archive_lock(dir.path());
+        let_run.write_all(b"r").unwrap();
+        assert!(starting.join().unwrap().success());
+        assert!(
+            taken_again.unwrap().is_some(),
+            "the released lock still looks held"
+        );
     }
 
     #[test]

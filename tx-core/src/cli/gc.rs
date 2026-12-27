@@ -20,7 +20,7 @@ use std::time::Duration;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use crate::core::{ARCHIVE_LOCK, LOCKS_DIR, PROFILES_DIR};
+use crate::core::{LOCKS_DIR, PROFILES_DIR, archive_lock};
 use crate::{Agent, CoreError, LlmEngineState, TxCore};
 
 use crate::host::user_config::BuildOutput;
@@ -585,18 +585,9 @@ pub fn compress_ended_archives(
             summary.files += candidates.len();
             continue;
         }
-        let lock_path = archive_dir.join(ARCHIVE_LOCK);
-        let Ok(lock_file) = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        else {
+        let Ok(Some(_held)) = archive_lock(&archive_dir) else {
             continue;
         };
-        if lock_file.try_lock().is_err() {
-            continue;
-        }
         for path in candidates {
             if let Ok(saved) = compress_jsonl_file(&archive_dir, &path) {
                 summary.files += 1;

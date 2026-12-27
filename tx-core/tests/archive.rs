@@ -110,7 +110,8 @@ fn a_held_archive_lock_makes_the_hook_skip_the_archive() {
     );
     assert!(archive_lines(&h).is_empty(), "skipping is not a failure");
 
-    drop(holder);
+    // Not only closed: a program another test is starting holds a copy of the file until it runs.
+    holder.unlock().unwrap();
     core.hook(&id, hook("idle", json!({}), 12.0)).unwrap();
     assert_eq!(std::fs::read(&copy).unwrap(), b"one\n");
 }

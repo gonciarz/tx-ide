@@ -145,6 +145,11 @@ impl Binds {
     }
 }
 
+/// Shell for the fzf binds: whether the kill question is about the row under the cursor. The arm
+/// file holds the name it was asked for, and is empty when there is none.
+const IS_ARMED: &str = r#"{ IFS= read -r _a < "$TX_ARM_FILE"; [ -n "$_a" ] && [ "$_a" = {1} ]; }"#;
+const DISARM: &str = r#": >"$TX_ARM_FILE""#;
+
 /// The fzf argv, a port of main's `Attach::fzf_opts`: normal mode (`❯`) unless a query is
 /// given, search mode (`/`) then. `{1}`, `{2}`, `$TX_ARM_FILE` and `$FZF_PORT` stay literal for
 /// fzf and the shells it spawns; the file reaches them through the child's environment. Enter,
@@ -202,12 +207,12 @@ pub fn fzf_args_with_hosts(
     let fg_ansi = theme.ansi_fg(Role::Text);
     let signal_ansi = theme.ansi_fg(Role::Signal);
     let needs_you = theme.glyphs.needs_you;
-    let focus_cmd = format!(
-        "printf '{accent_ansi}{BOLD}%s{RESET} {fg_ansi}{BOLD}%s{RESET}\\n' {{1}} {{2}}; {chips}; \
-         printf '%s' '{header_cols}'"
-    );
-    let arm_cmd = format!(
-        "printf '{signal_ansi}{BOLD} {needs_you}  Kill \"%s\"? [ctrl-y/N]{RESET}\\n' {{1}}; {chips}; \
+    // The kill question while the armed row is under the cursor; any other row disarms it.
+    let header_cmd = format!(
+        "if {IS_ARMED}; then \
+         printf '{signal_ansi}{BOLD} {needs_you}  Kill \"%s\"? [ctrl-y/N]{RESET}\\n' {{1}}; \
+         else {DISARM}; \
+         printf '{accent_ansi}{BOLD}%s{RESET} {fg_ansi}{BOLD}%s{RESET}\\n' {{1}} {{2}}; fi; {chips}; \
          printf '%s' '{header_cols}'"
     );
     let unbind_normal = toggle_normal_keys("unbind");
@@ -225,7 +230,7 @@ pub fn fzf_args_with_hosts(
         )
     };
     let enter_search = format!(
-        "change-prompt({SEARCH_PROMPT})+{unbind_normal}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({focus_cmd})+change-footer:{}",
+        "change-prompt({SEARCH_PROMPT})+{unbind_normal}+execute-silent({DISARM})+transform-header({header_cmd})+change-footer:{}",
         search_footer(binds.message_hint)
     );
     let mut args: Vec<String> = [
@@ -267,12 +272,14 @@ pub fn fzf_args_with_hosts(
         format!("--bind=alt-m:{}", message(MessageMode::Text, true)),
         format!("--bind=M:{}", message(MessageMode::Voice, false)),
         format!("--bind=alt-M:{}", message(MessageMode::Voice, true)),
-        format!("--bind=focus:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
+        // A reload can put another row under the cursor. Every fzf fires `result` after one, but
+        // only 0.74.5 and later fire `focus` too.
+        format!("--bind=focus,result:transform-header({header_cmd})"),
         // The roles panel runs in the picker's own terminal (fzf hands it over for the
         // duration): a tmux popup cannot nest inside the prefix+t picker popup.
-        format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({focus_cmd})"),
+        format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({header_cmd})"),
         format!(
-            "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({focus_cmd})"
+            "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({header_cmd})"
         ),
     ]
     .into();
@@ -298,18 +305,18 @@ pub fn fzf_args_with_hosts(
     }
     if binds.kill {
         args.push(format!(
-            "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({arm_cmd})"
+            "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({header_cmd})"
         ));
         // fzf runs the binds for pasted text too, so what confirms is a control character, which
         // text does not hold.
         args.push(format!(
-            "--bind=ctrl-y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus_cmd})"
+            "--bind=ctrl-y:execute-silent({IS_ARMED} && {tx} kill {{1}} >/dev/null 2>&1; {DISARM})+{reload}+transform-header({header_cmd})"
         ));
     } else {
         args.push("--bind=d:ignore,ctrl-y:ignore".to_owned());
     }
     args.extend([
-        format!("--bind=n:transform-header({focus_cmd})+execute-silent(: >\"$TX_ARM_FILE\")"),
+        format!("--bind=n:execute-silent({DISARM})+transform-header({header_cmd})"),
         "--bind=j:down,k:up,g:first,G:last,q:abort".to_owned(),
         "--bind=ctrl-d:half-page-down,ctrl-u:half-page-up".to_owned(),
         format!("--bind=/:{enter_search}"),
@@ -594,6 +601,8 @@ impl Verb for Pick {
                     chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
                 ),
             );
+            // A question left open when fzf closed is not asked again.
+            let _ = std::fs::write(&arm_file, "");
             let text = listing.feed(namew, hostw);
             let mut args = fzf_args_with_hosts(
                 &own,
@@ -1232,15 +1241,13 @@ mod tests {
         let fg_ansi = theme.ansi_fg(Role::Text);
         let signal_ansi = theme.ansi_fg(Role::Signal);
         let needs_you = theme.glyphs.needs_you;
-        let focus = format!(
-            "printf '{accent_ansi}\x1b[1m%s\x1b[0m {fg_ansi}\x1b[1m%s\x1b[0m\\n' {{1}} {{2}}; {chips}; printf '%s' '{HEADER}'"
-        );
-        let arm = format!(
-            "printf '{signal_ansi}\x1b[1m {needs_you}  Kill \"%s\"? [ctrl-y/N]\x1b[0m\\n' {{1}}; {chips}; printf '%s' '{HEADER}'"
+        let armed = r#"{ IFS= read -r _a < "$TX_ARM_FILE"; [ -n "$_a" ] && [ "$_a" = {1} ]; }"#;
+        let header = format!(
+            "if {armed}; then printf '{signal_ansi}\x1b[1m {needs_you}  Kill \"%s\"? [ctrl-y/N]\x1b[0m\\n' {{1}}; else : >\"$TX_ARM_FILE\"; printf '{accent_ansi}\x1b[1m%s\x1b[0m {fg_ansi}\x1b[1m%s\x1b[0m\\n' {{1}} {{2}}; fi; {chips}; printf '%s' '{HEADER}'"
         );
         let unbind = toggle_normal_keys("unbind");
         let search = format!(
-            "change-prompt(  / )+{unbind}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({focus})+change-footer:{}",
+            "change-prompt(  / )+{unbind}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({header})+change-footer:{}",
             search_footer(ALL.message_hint)
         );
         let mut expected: Vec<String> = vec![
@@ -1277,10 +1284,10 @@ mod tests {
             "--bind=alt-m:print(message-search)+accept".into(),
             "--bind=M:print(voice-message)+accept".into(),
             "--bind=alt-M:print(voice-message-search)+accept".into(),
-            format!("--bind=focus:transform-header({focus})+execute-silent(: >\"$TX_ARM_FILE\")"),
-            format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({focus})"),
+            format!("--bind=focus,result:transform-header({header})"),
+            format!("--bind=tab:execute({own} _roles-panel)+{reload}+transform-header({header})"),
             format!(
-                "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({focus})"
+                "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({header})"
             ),
             "--bind=A:print(artifacts)+accept".into(),
             "--bind=alt-A:print(artifacts-search)+accept".into(),
@@ -1291,12 +1298,12 @@ mod tests {
                 "--bind=t:execute({tx} ui _popup '/dev/ttys1' 60% 4 C tag _edit-tag {{1}})+{reload}"
             ),
             format!(
-                "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({arm})"
+                "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({header})"
             ),
             format!(
-                "--bind=ctrl-y:execute-silent([ -s \"$TX_ARM_FILE\" ] && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({focus})"
+                "--bind=ctrl-y:execute-silent({armed} && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({header})"
             ),
-            format!("--bind=n:transform-header({focus})+execute-silent(: >\"$TX_ARM_FILE\")"),
+            format!("--bind=n:execute-silent(: >\"$TX_ARM_FILE\")+transform-header({header})"),
             "--bind=j:down,k:up,g:first,G:last,q:abort".into(),
             "--bind=ctrl-d:half-page-down,ctrl-u:half-page-up".into(),
             format!("--bind=/:{search}"),

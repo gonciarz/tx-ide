@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use tx_tests::{Cli, pane_id_of};
 
@@ -303,6 +304,17 @@ impl<'a> PickerSession<'a> {
         assert!(shown, "the picker never showed {text:?}: {}", self.screen());
     }
 
+    fn hides(&self, text: &str) {
+        let hidden = self.cli.wait_for(10, || !self.screen().contains(text));
+        assert!(hidden, "the picker kept {text:?}: {}", self.screen());
+    }
+
+    /// `/` shows on screen once fzf has handled the keys pressed before it.
+    fn settle(&self) {
+        self.press("/");
+        self.shows("SEARCH");
+    }
+
     fn press(&self, key: &str) {
         self.cli
             .tmux(&["send-keys", "-t", &format!("={}:", self.name), key]);
@@ -379,6 +391,122 @@ fn only_ctrl_y_confirms_a_kill() {
     assert!(
         cli.wait_for(10, || !runs(&cli, "inner")),
         "ctrl-y did not kill"
+    );
+}
+
+/// The picker reloads its list every second.
+const RELOADS: Duration = Duration::from_millis(3500);
+
+#[test]
+fn the_kill_question_outlives_reloads() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    cli.create_fake("other");
+    cli.create_fake("inner");
+    let picker = PickerSession::start(&cli, "Picker");
+
+    picker.press("d");
+    picker.shows("Kill \"inner\"?");
+    std::thread::sleep(RELOADS);
+    picker.shows("Kill \"inner\"?");
+    picker.press("C-y");
+    assert!(
+        cli.wait_for(10, || !runs(&cli, "inner")),
+        "ctrl-y did not kill"
+    );
+    picker.hides("Kill \"");
+    assert!(runs(&cli, "other"), "ctrl-y stopped the other agent too");
+}
+
+#[test]
+fn moving_the_cursor_takes_the_kill_question_back() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    cli.create_fake("other");
+    cli.create_fake("inner");
+    let picker = PickerSession::start(&cli, "Picker");
+
+    picker.press("d");
+    picker.shows("Kill \"inner\"?");
+    picker.press("j");
+    picker.hides("Kill \"");
+    picker.press("C-y");
+    picker.press("k");
+    picker.press("C-y");
+    picker.settle();
+    assert!(runs(&cli, "inner") && runs(&cli, "other"));
+}
+
+#[test]
+fn a_kill_question_goes_when_its_agent_ends() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    cli.create_fake("other");
+    cli.create_fake("inner");
+    let picker = PickerSession::start(&cli, "Picker");
+
+    picker.press("d");
+    picker.shows("Kill \"inner\"?");
+    cli.ok(&["kill", "inner"]);
+    picker.hides("Kill \"");
+    picker.press("C-y");
+    picker.settle();
+    assert!(
+        runs(&cli, "other"),
+        "ctrl-y stopped the agent that moved up"
+    );
+
+    picker.press("Escape");
+    picker.shows("NORMAL");
+    picker.press("d");
+    picker.shows("Kill \"other\"?");
+    cli.ok(&["kill", "other"]);
+    picker.hides("Kill \"");
+}
+
+#[test]
+fn a_kill_question_goes_when_another_agent_takes_its_row() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker"]);
+    let other = cli.create_fake("other");
+    cli.create_fake("inner");
+    let picker = PickerSession::start(&cli, "Picker");
+
+    picker.press("d");
+    picker.shows("Kill \"inner\"?");
+    // The newest activity is listed first, where the cursor stays.
+    let hook = cli.txi(
+        &["hook", "UserPromptSubmit"],
+        &[("TX_SESSION_ID", &other)],
+        "{}",
+    );
+    assert!(hook.status.success());
+    picker.hides("Kill \"");
+    picker.press("C-y");
+    picker.settle();
+    assert!(
+        runs(&cli, "inner") && runs(&cli, "other"),
+        "ctrl-y stopped an agent after its question was gone"
     );
 }
 

@@ -33,6 +33,8 @@ change bumps the minor number and everything else the patch number.
    suite, on GitHub's macOS runner) and `issue-link` checks are green.
 3. That commit is tagged and the tag pushed:
    `git tag -a vX.Y.Z -m "tx-ide X.Y.Z"` then `git push origin vX.Y.Z`.
+4. The `release` workflow builds an archive per platform, installs each one without Rust to test
+   it, and creates the GitHub release with them. It runs for nothing but such a tag.
 
 A hotfix branches off `main`, merges back into `main` by PR, is tagged, and `main` is then merged
 into `develop`. Its issue is closed by hand: GitHub auto-closes issues only for PRs

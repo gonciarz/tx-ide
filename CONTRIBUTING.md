@@ -94,6 +94,18 @@ A release is a merge of `develop` into `main`, tagged.
    ```
 
    Tags are `vMAJOR.MINOR.PATCH` and match the `Cargo.toml` version.
+4. **Wait for the `release` workflow** (`.github/workflows/release.yml`). It builds an archive for
+   macOS arm64, Linux x86_64 and Linux arm64, installs each one from scratch without Rust, and
+   creates the GitHub release with the archives and generated notes. Do not create the release by
+   hand; edit its notes afterwards. A tag that is not on `main`, or that differs from the version
+   in `Cargo.toml`, stops before anything is built. This is the only time archives are built.
+
+   To try the archive of your own checkout:
+
+   ```sh
+   packaging/archive.sh /tmp/tx-archive
+   packaging/smoke-test.sh /tmp/tx-archive/*.tar.xz
+   ```
 
 The docs site (`.github/workflows/docs-site.yml`) builds and deploys on every push to `main`, so
 it is republished with each release, not with each merge into `develop`.

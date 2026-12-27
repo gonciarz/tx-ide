@@ -1234,6 +1234,10 @@ impl App {
         self.lane_shown(&self.payload.lanes[index])
     }
 
+    fn stored_level(&self, index: usize) -> Option<u8> {
+        self.identity.level_of(&self.payload.lanes[index].sid)
+    }
+
     fn store_levels(&mut self, lanes: &[(usize, u8)]) {
         for &(index, level) in lanes {
             self.identity
@@ -1244,9 +1248,9 @@ impl App {
     /// `H` (`delta < 0`) outdents (`3 → 2 → 1`); `L` (`delta > 0`) indents (`1 → 2 → 3`),
     /// enforcing the strict outline guards.
     ///
-    /// What is on screen decides the lane's level and what it can nest under. The unfiltered
-    /// outline, which may hold the lane at another level under a hidden session, gives the
-    /// nested sessions that shift with it (hidden ones too) and the order to save.
+    /// What is on screen decides the lane's level, what it can nest under and what it carries.
+    /// The unfiltered outline, which may hold the lane at another level under a hidden session,
+    /// adds the hidden sessions that shift with it and gives the order to save.
     fn step_cursor_level(&mut self, delta: i8) {
         let Some(row) = self.cursor_lane_row() else {
             return;
@@ -1262,18 +1266,18 @@ impl App {
             self.notice = Some(format!("{target}: {refusal}"));
             return;
         }
-        let Some(CursorGroup {
-            group: group_index,
-            position: cursor_pos,
-            mut lanes,
-        }) = self.cursor_group_lanes(|_| true)
-        else {
+        let Some(outline) = self.cursor_group_lanes(|_| true) else {
             return;
         };
-        let unfiltered_level = lanes[cursor_pos].1;
-        let block_end = span_deeper(&lanes, cursor_pos + 1, unfiltered_level);
-        let block = shifted(&lanes[cursor_pos..block_end], new_level);
-        if let Some(&(too_deep, _)) = block.iter().find(|&&(_, level)| level > MAX_LEVEL) {
+        let Some(on_screen) = self.cursor_group_lanes(|lane| self.lane_shown(lane)) else {
+            return;
+        };
+        let carried = shifted(&self.carried_lanes(&outline, &on_screen), new_level);
+        let (within_limit, past_limit): (Vec<_>, Vec<_>) =
+            carried.iter().partition(|&&(_, level)| level <= MAX_LEVEL);
+        if new_level > row.level
+            && let Some(&(too_deep, _)) = past_limit.first()
+        {
             self.notice = Some(format!(
                 "{target}: nested {} cannot go deeper than level {MAX_LEVEL}",
                 self.outline_name(too_deep)
@@ -1281,17 +1285,123 @@ impl App {
             return;
         }
 
-        self.store_levels(&block);
-        // Moving up: drop the block below any remaining siblings of its old parent so it never
-        // accidentally captures them. Under hidden sessions an indent can move up here too.
-        let parent_block_end = span_deeper(&lanes, block_end, new_level);
-        if parent_block_end > block_end {
-            lanes[cursor_pos..parent_block_end].rotate_left(block_end - cursor_pos);
-            self.save_group_order(group_index, &lanes);
+        let order = self.order_after_level_change(&outline, &on_screen, &carried);
+        self.store_levels(&self.levels_from_spawners(&on_screen, &carried));
+        // One still past the limit after an outdent keeps following its spawner: a stored level
+        // would put it beside that spawner for good.
+        self.store_levels(&within_limit);
+        // A session spawned after the order was saved takes its place from the levels around it:
+        // save it where it is, or the new levels would move it.
+        let group_key = &self.payload.groups[outline.group].key;
+        if order != outline.lanes || self.identity.group_order(group_key).is_some() {
+            self.save_group_order(outline.group, &order);
         }
         self.identity_dirty = true;
         self.ensure_cursor_row_visible();
         self.status = Some(format!("{target}: level {new_level}"));
+    }
+
+    /// The cursor lane and the lanes a level change carries with it, at their current levels:
+    /// those nested under it on screen, and the hidden ones nested under any of these.
+    fn carried_lanes(&self, outline: &CursorGroup, on_screen: &CursorGroup) -> Vec<(usize, u8)> {
+        let level = on_screen.lanes[on_screen.position].1;
+        let nested_end = span_deeper(&on_screen.lanes, on_screen.position + 1, level);
+        let nested_on_screen = &on_screen.lanes[on_screen.position..nested_end];
+
+        let from_cursor = &outline.lanes[outline.position..];
+        let spawner_of = self.spawners(&indexes(from_cursor));
+        let mut carried = vec![nested_on_screen[0]];
+        for (offset, &(index, level)) in from_cursor.iter().enumerate().skip(1) {
+            let current_level = if self.lane_index_shown(index) {
+                level_in(nested_on_screen, index)
+            } else {
+                // Hidden sessions above take up levels, and the unfiltered outline stops at
+                // `MAX_LEVEL`: there, a session shows beside its spawner, not under it.
+                let spawner_at_the_limit = spawner_of.get(&index).copied().filter(|&spawner| {
+                    level == MAX_LEVEL
+                        && level_in(from_cursor, spawner) == Some(MAX_LEVEL)
+                        && self.stored_level(index).is_none()
+                });
+                spawner_at_the_limit
+                    .or_else(|| enclosing_lane(from_cursor, offset))
+                    .and_then(|parent| level_in(&carried, parent))
+                    .map(|parent_level| parent_level + 1)
+            };
+            carried.extend(current_level.map(|level| (index, level)));
+        }
+        carried
+    }
+
+    /// The lanes on screen that take their level from a `carried` spawner without being nested
+    /// under the cursor lane, at the level they take now.
+    fn levels_from_spawners(
+        &self,
+        on_screen: &CursorGroup,
+        carried: &[(usize, u8)],
+    ) -> Vec<(usize, u8)> {
+        let spawner_on_screen = self.spawners(&indexes(&on_screen.lanes));
+        indexes(&on_screen.lanes)
+            .into_iter()
+            .filter(|index| {
+                let spawner = spawner_on_screen.get(index);
+                level_in(carried, *index).is_none()
+                    && spawner.is_some_and(|&spawner| level_in(carried, spawner).is_some())
+                    && self.stored_level(*index).is_none()
+            })
+            .map(|index| (index, self.desired_level(index, &spawner_on_screen)))
+            .collect()
+    }
+
+    /// The group's order, with the levels from before, once the `carried` lanes are at their new
+    /// ones: they stay where they are, in one run with what else is nested under them, or drop
+    /// below the lanes this run would otherwise take in, on screen or in the unfiltered outline.
+    fn order_after_level_change(
+        &self,
+        outline: &CursorGroup,
+        on_screen: &CursorGroup,
+        carried: &[(usize, u8)],
+    ) -> Vec<(usize, u8)> {
+        let new_level = carried[0].1;
+        let (above, from_cursor) = outline.lanes.split_at(outline.position);
+        let mut run = Vec::new();
+        // Nested under the run in the unfiltered outline only, starting with a lane on screen.
+        let mut along: Vec<(usize, u8)> = Vec::new();
+        let mut others = Vec::new();
+        for (offset, &lane) in from_cursor.iter().enumerate() {
+            let nested = enclosing_lane(from_cursor, offset).is_some_and(|parent| {
+                level_in(carried, parent).is_some() || level_in(&along, parent).is_some()
+            });
+            let level_on_screen = level_in(&on_screen.lanes, lane.0);
+            if level_in(carried, lane.0).is_some() {
+                run.push(lane);
+            } else if nested
+                && (!along.is_empty() || level_on_screen.is_some_and(|level| level <= new_level))
+            {
+                along.push(lane);
+            } else {
+                others.push(lane);
+            }
+        }
+
+        let spawner_on_screen = self.spawners(&indexes(&on_screen.lanes));
+        let mut place = 0;
+        while let Some(&(_, level)) = others.get(place) {
+            let taken_in_on_screen = others[place..]
+                .iter()
+                .position(|&(index, _)| self.lane_index_shown(index))
+                .map(|offset| place + offset)
+                .filter(|&next| {
+                    along.is_empty()
+                        && self.desired_level(others[next].0, &spawner_on_screen) > new_level
+                });
+            place = match taken_in_on_screen {
+                Some(next) => next + 1,
+                None if level > new_level => place + 1,
+                None => break,
+            };
+        }
+        let (passed, below) = others.split_at(place);
+        [above, passed, &run, &along, below].concat()
     }
 
     /// Why the visible lane above `lane` cannot take it in at `new_level`, if it can't.
@@ -1677,6 +1787,25 @@ fn shifted(block: &[(usize, u8)], level: u8) -> Vec<(usize, u8)> {
         .iter()
         .map(|&(index, lane_level)| (index, lane_level + level - top))
         .collect()
+}
+
+fn indexes(lanes: &[(usize, u8)]) -> Vec<usize> {
+    lanes.iter().map(|&(index, _)| index).collect()
+}
+
+fn level_in(lanes: &[(usize, u8)], lane: usize) -> Option<u8> {
+    lanes
+        .iter()
+        .find(|&&(index, _)| index == lane)
+        .map(|&(_, level)| level)
+}
+
+/// The lane that the one at `position` is nested under, if it is in `lanes`.
+fn enclosing_lane(lanes: &[(usize, u8)], position: usize) -> Option<usize> {
+    lanes[..position]
+        .iter()
+        .rfind(|&&(_, level)| level < lanes[position].1)
+        .map(|&(index, _)| index)
 }
 
 fn position_of(lanes: &[(usize, u8)], lane: usize) -> usize {
@@ -2716,6 +2845,388 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('H')));
         assert_eq!(visible_levels(&app), vec![(0, 1), (5, 1), (4, 1), (1, 1)]);
         assert_eq!(app.identity.level_of("sid-sibling"), None);
+    }
+
+    /// `name (level)` for each lane on screen in alpha.
+    fn alpha_on_screen(app: &App) -> String {
+        visible_levels(app)
+            .into_iter()
+            .map(|(index, level)| (&app.payload.lanes[index], level))
+            .filter(|(lane, _)| lane.group == "alpha")
+            .map(|(lane, level)| format!("{} {level}", lane.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn press_on(app: &mut App, name: &str, keys: &str) {
+        let index = app.payload.lanes.iter().position(|lane| lane.name == name);
+        app.cursor = index.map(Cursor::Lane);
+        press(app, keys);
+    }
+
+    /// `one` and then a chain in which each session spawned the next, with `hide_ended` on.
+    fn chain_app(chain: &[&str], ended: &[&str]) -> App {
+        let mut world = payload();
+        world.lanes.push(lane(chain[0], "alpha", 20.0, 500.0));
+        for (offset, pair) in chain.windows(2).enumerate() {
+            let start = 30.0 + offset as f64;
+            world
+                .lanes
+                .push(child_lane(pair[1], "alpha", pair[0], start));
+        }
+        for lane in &mut world.lanes {
+            lane.live = !ended.contains(&lane.name.as_str());
+        }
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+        app
+    }
+
+    #[test]
+    fn outdent_carries_what_is_nested_on_screen_below_a_hidden_root() {
+        let mut app = chain_app(&["root", "e", "f", "g"], &["root"]);
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 2, g 3");
+        press_on(&mut app, "f", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 1, g 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, root 1, e 2, f 1, g 2");
+    }
+
+    #[test]
+    fn indent_past_the_depth_limit_below_a_hidden_root_changes_nothing() {
+        let mut app = chain_app(&["root", "e", "f", "g"], &["root"]);
+        let before = app.identity.clone();
+        press_on(&mut app, "e", "L");
+        assert_eq!(app.identity, before);
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("e: nested g cannot go deeper than level 3")
+        );
+    }
+
+    #[test]
+    fn indent_carries_what_is_nested_on_screen_below_a_hidden_middle() {
+        let mut app = chain_app(&["mid", "c", "d"], &["mid"]);
+        app.payload.lanes[2].parent_sid = Some("sid-one".into());
+        assert_eq!(alpha_on_screen(&app), "one 1, c 1, d 2");
+        press_on(&mut app, "c", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, c 2, d 3");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, mid 2, c 2, d 3");
+    }
+
+    #[test]
+    fn a_hidden_session_at_the_end_of_a_chain_counts_for_the_depth_limit() {
+        let mut app = chain_app(&["root", "e", "f", "g"], &["root", "g"]);
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 2");
+        press_on(&mut app, "e", "L");
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("e: nested g (hidden) cannot go deeper than level 3")
+        );
+
+        press_on(&mut app, "f", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, root 1, e 2, f 1, g 2");
+    }
+
+    #[test]
+    fn level_change_carries_folded_sessions_below_a_hidden_root() {
+        let mut app = chain_app(&["root", "e", "f", "g"], &["root"]);
+        press_on(&mut app, "f", "hH");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 1");
+        press_on(&mut app, "f", "l");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 1, g 2");
+    }
+
+    #[test]
+    fn level_change_during_a_search_carries_the_matches_nested_on_screen() {
+        let mut app = chain_app(&["root", "e-hit", "f-hit", "g-hit"], &[]);
+        app.search = "hit".into();
+        assert_eq!(alpha_on_screen(&app), "e-hit 1, f-hit 2, g-hit 3");
+        press_on(&mut app, "f-hit", "H");
+        assert_eq!(alpha_on_screen(&app), "e-hit 1, f-hit 1, g-hit 2");
+        app.search.clear();
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one 1, root 1, e-hit 2, f-hit 1, g-hit 2"
+        );
+    }
+
+    /// `c` counts as nested under `boss` in the unfiltered outline, but shows at the top level
+    /// while the `mid` between them is hidden.
+    #[test]
+    fn level_change_leaves_a_session_not_nested_on_screen() {
+        let mut app = chain_app(&["boss", "mid", "c", "d"], &["mid"]);
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 1, c 1, d 2");
+        press_on(&mut app, "boss", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 2, c 1, d 2");
+        press_on(&mut app, "boss", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 1, c 1, d 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 1, mid 2, c 3, d 3");
+    }
+
+    /// Lanes of alpha below `one`: `(name, spawner, live)`, with `hide_ended` on.
+    fn spawned_app(lanes: &[(&str, &str, bool)]) -> App {
+        let mut world = payload();
+        for (offset, &(name, spawner, live)) in lanes.iter().enumerate() {
+            let mut lane = child_lane(name, "alpha", spawner, 20.0 + offset as f64);
+            lane.live = live;
+            world.lanes.push(lane);
+        }
+        let mut app = app_with(world);
+        app.set_for_run("hide_ended", true.into());
+        app
+    }
+
+    #[test]
+    fn outdent_is_not_refused_for_hidden_sessions_past_the_depth_limit() {
+        let mut app = spawned_app(&[
+            ("a", "one", true),
+            ("b", "a", true),
+            ("c", "b", false),
+            ("d", "c", false),
+        ]);
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 3");
+        press_on(&mut app, "b", "H");
+        assert_eq!(app.notice, None);
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 2, c 3, d 3");
+
+        app.set_for_run("hide_ended", true.into());
+        press_on(&mut app, "b", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 2, b 1, c 2, d 3");
+    }
+
+    #[test]
+    fn outdent_is_not_refused_for_sessions_past_the_depth_limit_hidden_by_a_search() {
+        let mut app = spawned_app(&[
+            ("a-hit", "one", true),
+            ("b-hit", "a-hit", true),
+            ("c", "b-hit", true),
+            ("d", "c", true),
+        ]);
+        app.identity.set_level("sid-a-hit", 2);
+        app.payload.lanes[0].name = "one-hit".into();
+        app.search = "hit".into();
+        assert_eq!(alpha_on_screen(&app), "one-hit 1, a-hit 2, b-hit 3");
+        press_on(&mut app, "b-hit", "HH");
+        assert_eq!(app.notice, None);
+        assert_eq!(alpha_on_screen(&app), "one-hit 1, a-hit 2, b-hit 1");
+        app.search.clear();
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one-hit 1, a-hit 2, b-hit 1, c 2, d 3"
+        );
+    }
+
+    #[test]
+    fn level_change_never_takes_in_a_hidden_session_beside_it() {
+        let mut app = spawned_app(&[
+            ("boss", "one", true),
+            ("mid", "boss", false),
+            ("other", "boss", false),
+            ("e", "mid", true),
+        ]);
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 2, e 1");
+        press_on(&mut app, "e", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 2, e 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, boss 2, mid 3, other 3, e 2");
+    }
+
+    #[test]
+    fn a_carried_hidden_session_stays_under_the_moved_one() {
+        let mut app = spawned_app(&[
+            ("a", "", false),
+            ("b", "a", true),
+            ("c", "a", true),
+            ("d", "a", false),
+            ("e", "a", true),
+        ]);
+        press_on(&mut app, "e", "KL");
+        assert_eq!(alpha_on_screen(&app), "one 1, b 1, e 2, c 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 1, b 2, e 2, d 3, c 2");
+    }
+
+    #[test]
+    fn outdent_drops_below_a_sibling_on_screen_past_a_hidden_session() {
+        let mut app = spawned_app(&[("x", "one", true), ("gone", "", false), ("z", "", true)]);
+        app.identity.set_level("sid-z", 2);
+        assert_eq!(alpha_on_screen(&app), "one 1, x 2, z 2");
+        press_on(&mut app, "x", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, z 2, x 1");
+    }
+
+    #[test]
+    fn outdent_stays_above_a_session_it_cannot_take_in() {
+        let mut app = spawned_app(&[
+            ("x", "one", true),
+            ("mid", "x", false),
+            ("c", "mid", true),
+            ("gone", "", false),
+            ("z", "", true),
+        ]);
+        app.identity.set_level("sid-z", 2);
+        assert_eq!(alpha_on_screen(&app), "one 1, x 2, c 1, z 2");
+        press_on(&mut app, "x", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, x 1, c 1, z 2");
+    }
+
+    #[test]
+    fn jk_after_a_level_change_moves_the_sessions_it_carried() {
+        let mut app = chain_app(&["root", "e", "f", "g"], &["root"]);
+        press_on(&mut app, "f", "HK");
+        assert_eq!(alpha_on_screen(&app), "one 1, f 1, g 2, e 1");
+        press_on(&mut app, "f", "J");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, f 1, g 2");
+    }
+
+    /// A hidden `gone`, with a child of its own, sits between `e` and the `g` shown nested under it.
+    fn carried_lanes_apart(gone_level: u8) -> App {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("e", "alpha", 20.0, 500.0),
+            lane("gone", "alpha", 30.0, 500.0),
+            child_lane("gone-kid", "alpha", "gone", 40.0),
+            lane("g", "alpha", 50.0, 500.0),
+            lane("last", "alpha", 60.0, 500.0),
+        ]);
+        world.lanes[3].live = false;
+        world.lanes[4].live = false;
+        let mut app = app_with(world);
+        app.identity.set_level("sid-gone", gone_level);
+        app.identity.set_level("sid-g", 2);
+        app.set_for_run("hide_ended", true.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, e 1, g 2, last 1");
+        app
+    }
+
+    #[test]
+    fn level_change_leaves_nothing_behind_across_a_hidden_session() {
+        let mut app = carried_lanes_apart(1);
+        press_on(&mut app, "e", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 2, g 3, last 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one 1, e 2, g 3, gone 1, gone-kid 2, last 1"
+        );
+    }
+
+    #[test]
+    fn level_change_takes_along_the_hidden_sessions_nested_under_the_moved_one() {
+        let mut app = carried_lanes_apart(2);
+        press_on(&mut app, "e", "L");
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("e: nested gone-kid (hidden) cannot go deeper than level 3")
+        );
+        app.payload.lanes[4].parent_sid = None;
+        press_on(&mut app, "e", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, e 2, g 3, last 1");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one 1, e 2, gone 3, g 3, gone-kid 1, last 1"
+        );
+    }
+
+    /// `p` and `b` at level 1 in a saved order, then `d` spawned by `p`.
+    fn spawned_after_the_order_was_saved() -> App {
+        let mut world = payload();
+        world.lanes.extend([
+            lane("p", "alpha", 20.0, 500.0),
+            lane("b", "alpha", 30.0, 500.0),
+        ]);
+        let mut app = app_with(world);
+        press_on(&mut app, "b", "KJ");
+        assert!(app.identity.group_order("alpha").is_some());
+        app.payload.lanes.push(child_lane("d", "alpha", "p", 40.0));
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 1");
+        app
+    }
+
+    #[test]
+    fn indent_keeps_the_place_of_a_newly_spawned_session() {
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 2");
+        press_on(&mut app, "b", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 1");
+
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "d", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 1, b 1");
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 1, b 2");
+    }
+
+    #[test]
+    fn indent_keeps_the_place_of_a_newly_spawned_session_that_is_hidden() {
+        let mut app = spawned_after_the_order_was_saved();
+        app.payload.lanes.last_mut().unwrap().live = false;
+        app.set_for_run("hide_ended", true.into());
+        press_on(&mut app, "b", "L");
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, b 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, p 1, d 2, b 2");
+    }
+
+    #[test]
+    fn a_session_spawned_after_a_level_change_lands_below_its_spawner() {
+        let mut app = spawned_after_the_order_was_saved();
+        press_on(&mut app, "d", "H");
+        press_on(&mut app, "b", "L");
+        app.payload.lanes.extend([
+            child_lane("p-kid", "alpha", "p", 50.0),
+            child_lane("b-kid", "alpha", "b", 60.0),
+        ]);
+        assert_eq!(
+            alpha_on_screen(&app),
+            "one 1, p 1, p-kid 2, d 1, b 2, b-kid 3"
+        );
+    }
+
+    #[test]
+    fn level_change_leaves_the_level_of_a_spawned_session_elsewhere() {
+        let mut world = payload();
+        world.lanes.extend([
+            child_lane("p", "alpha", "one", 20.0),
+            child_lane("b", "alpha", "one", 30.0),
+            child_lane("p-kid", "alpha", "p", 40.0),
+        ]);
+        let mut app = app_with(world);
+        let order = ["sid-one", "sid-p", "sid-b", "sid-p-kid"].map(String::from);
+        app.identity.set_group_order("alpha", order.to_vec());
+        assert_eq!(alpha_on_screen(&app), "one 1, p 2, b 2, p-kid 3");
+        press_on(&mut app, "p", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, b 2, p-kid 3, p 1");
+    }
+
+    #[test]
+    fn a_kept_level_is_not_the_lower_one_shown_below_a_hidden_session() {
+        let mut app = chain_app(&["a", "b", "c", "d"], &[]);
+        press_on(&mut app, "c", "J");
+        app.payload.lanes[2].live = false;
+        assert_eq!(alpha_on_screen(&app), "one 1, b 1, d 2, c 3");
+        press_on(&mut app, "c", "H");
+        assert_eq!(alpha_on_screen(&app), "one 1, b 1, d 2, c 2");
+        app.set_for_run("hide_ended", false.into());
+        assert_eq!(alpha_on_screen(&app), "one 1, a 1, b 2, d 3, c 2");
+    }
+
+    #[test]
+    fn a_level_change_saves_no_order_for_a_group_without_one() {
+        let mut app = nested_app();
+        press_on(&mut app, "worker", "H");
+        assert_eq!(app.identity.group_order("alpha"), None);
     }
 
     #[test]

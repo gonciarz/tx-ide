@@ -23,7 +23,7 @@ use flate2::write::GzEncoder;
 use crate::core::{LOCKS_DIR, PROFILES_DIR, archive_lock};
 use crate::{Agent, CoreError, LlmEngineState, TxCore};
 
-use crate::host::user_config::BuildOutput;
+use crate::host::user_config::WorktreePath;
 use crate::locks::CREATE_LOCK;
 
 /// `--older-than` as minutes: `30m`, `2h`, `90s`, `1d`, `1.5h`, or bare minutes.
@@ -173,7 +173,7 @@ pub struct WorktreeOutcome {
 /// returning results in the exact order of `worktrees`.
 pub fn process_worktrees(
     worktrees: Vec<Worktree>,
-    build_outputs: &[BuildOutput],
+    build_outputs: &[WorktreePath],
     worktrees_dir: &Path,
     dry_run: bool,
     prune_worktrees: bool,
@@ -235,7 +235,7 @@ pub fn process_worktrees(
 
 fn run_one_worktree(
     worktree: Worktree,
-    build_outputs: &[BuildOutput],
+    build_outputs: &[WorktreePath],
     worktrees_dir: &Path,
     dry_run: bool,
     prune_worktrees: bool,
@@ -647,7 +647,7 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 /// under a symlink, or git tracks something under it; with `dry_run`, only measures. All existing
 /// symlink-free paths are checked in a single batched `git ls-files` call. A path that fails is
 /// recorded and the rest go on.
-pub fn clean(worktree: &Path, build_outputs: &[BuildOutput], dry_run: bool) -> Outcome {
+pub fn clean(worktree: &Path, build_outputs: &[WorktreePath], dry_run: bool) -> Outcome {
     let mut outcome = Outcome::default();
     let mut candidates: Vec<(&Path, PathBuf, bool)> = Vec::new();
     for output in build_outputs {

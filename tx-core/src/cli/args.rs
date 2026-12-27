@@ -162,6 +162,9 @@ a default tx changes later reaches you:
   worktree:
     build_outputs: [target, node_modules, .venv, dist, .next]
                                 paths in a worktree `gc` may delete; relative, no `..`, not tracked by git
+    copy: [target]              directories a new worktree starts with a copy of (macOS only; [] for none);
+                                only what git ignores, never outside the checkout. Not for directories that
+                                hold absolute paths, such as Python's .venv
   theme:                        colours of everything tx draws (`update` applies a change); or a name alone
     name: terminal              terminal | tokyo-night | <themes/name>
     glyphs: unicode             unicode | ascii

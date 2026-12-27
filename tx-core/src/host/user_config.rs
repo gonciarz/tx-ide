@@ -9,6 +9,7 @@
 //!   effort: 3                    # 1-5 (or the engine's word); null: the engine's own default
 //! worktree:
 //!   build_outputs: [target, node_modules, .venv, dist, .next]  # paths in an agent's worktree `tx gc` may delete
+//!   copy: [target]               # directories a new worktree starts with a copy of (macOS); []: none
 //! plugins:
 //!   engine-codex: { enabled: false }
 //!   assistant:
@@ -145,21 +146,29 @@ impl<'de> Deserialize<'de> for ThemeSettings {
 pub struct WorktreeSettings {
     /// What `tx gc` deletes in the worktree of an ended agent.
     #[serde(default = "default_build_outputs")]
-    pub build_outputs: Vec<BuildOutput>,
+    pub build_outputs: Vec<WorktreePath>,
+    /// What a new worktree starts with a copy of.
+    #[serde(default = "default_copy")]
+    pub copy: Vec<WorktreePath>,
 }
 
 impl Default for WorktreeSettings {
     fn default() -> Self {
         Self {
             build_outputs: default_build_outputs(),
+            copy: default_copy(),
         }
     }
 }
 
-fn default_build_outputs() -> Vec<BuildOutput> {
+fn default_copy() -> Vec<WorktreePath> {
+    vec![WorktreePath(PathBuf::from("target"))]
+}
+
+fn default_build_outputs() -> Vec<WorktreePath> {
     ["target", "node_modules", ".venv", "dist", ".next"]
         .into_iter()
-        .map(|name| BuildOutput(PathBuf::from(name)))
+        .map(|name| WorktreePath(PathBuf::from(name)))
         .collect()
 }
 
@@ -167,15 +176,15 @@ fn default_build_outputs() -> Vec<BuildOutput> {
 /// absolute path, no `.` or `..`, and never `.git`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
-pub struct BuildOutput(PathBuf);
+pub struct WorktreePath(PathBuf);
 
-impl BuildOutput {
+impl WorktreePath {
     pub fn path(&self) -> &Path {
         &self.0
     }
 }
 
-impl TryFrom<String> for BuildOutput {
+impl TryFrom<String> for WorktreePath {
     type Error = String;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
@@ -186,7 +195,7 @@ impl TryFrom<String> for BuildOutput {
                 .all(|component| matches!(component, Component::Normal(_)));
         if !plain || path.starts_with(".git") {
             return Err(format!(
-                "build_outputs: {text:?} must be a path inside the worktree, without `..`, `.` or `.git`"
+                "{text:?} must be a path inside the worktree, without `..`, `.` or `.git`"
             ));
         }
         Ok(Self(path))
@@ -395,7 +404,21 @@ mod tests {
     }
 
     #[test]
-    fn build_outputs_leaving_the_worktree_are_refused() {
+    fn a_new_worktree_copies_target_unless_the_list_says_otherwise() {
+        let copy = |text: &str| -> Vec<PathBuf> {
+            let paths = parse_text(text).unwrap().worktree.copy;
+            paths.iter().map(|path| path.path().to_owned()).collect()
+        };
+        assert_eq!(copy(""), [PathBuf::from("target")]);
+        assert_eq!(
+            copy("worktree:\n  copy: [target, web/node_modules]\n"),
+            [PathBuf::from("target"), PathBuf::from("web/node_modules")]
+        );
+        assert!(copy("worktree:\n  copy: []\n").is_empty());
+    }
+
+    #[test]
+    fn worktree_paths_leaving_the_worktree_are_refused() {
         for bad in [
             "/tmp",
             "../x",
@@ -406,9 +429,11 @@ mod tests {
             ".git/x",
             "\"\"",
         ] {
-            let error = parse_text(&format!("worktree:\n  build_outputs: [{bad}]\n")).unwrap_err();
-            assert!(error.0.starts_with("/c/config.yaml: "), "{bad}: {error}");
-            assert!(error.0.contains("build_outputs"), "{bad}: {error}");
+            for key in ["build_outputs", "copy"] {
+                let error = parse_text(&format!("worktree:\n  {key}: [{bad}]\n")).unwrap_err();
+                assert!(error.0.starts_with("/c/config.yaml: "), "{bad}: {error}");
+                assert!(error.0.contains(key), "{bad}: {error}");
+            }
         }
     }
 

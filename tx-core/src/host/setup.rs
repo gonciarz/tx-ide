@@ -678,7 +678,13 @@ impl Installation {
     ) -> Result<TxCore, Failure> {
         let context = exec_context(global, &self.config);
         let hosted: Vec<&'static str> = plugins.iter().map(|plugin| plugin.id()).collect();
-        let mut core = TxCore::open(self.config.agent_defaults(self.file.agent))?;
+        let copy = self.file.worktree.copy.iter();
+        let copy = copy.map(|directory| directory.path().to_owned()).collect();
+        let mut core = TxCore::open(
+            self.config
+                .agent_defaults(self.file.agent)
+                .worktree_copy(copy),
+        )?;
         // Only now: a core that refuses to open has created nothing, the index included.
         self.index.cache(core.config());
         core.plug(plugins, cfg).map_err(Failure::Plugin)?;

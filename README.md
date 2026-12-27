@@ -350,6 +350,8 @@ agent:                         # defaults for `tx create`; CLI flags override
 
 worktree:
   build_outputs: [target]      # paths `tx gc` may delete in ended worktrees
+  copy: [target]               # directories a new worktree starts with a copy of (macOS); [] for none;
+                               # not .venv, which holds absolute paths
 
 theme:
   name: terminal               # terminal | tokyo-night | a file in themes/

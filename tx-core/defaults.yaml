@@ -11,6 +11,12 @@ worktree:
   # Paths in a worktree that are safe to delete: `tx gc` removes them once its agents have ended,
   # and a respawned agent rebuilds them. Relative to the worktree; no `..`, nothing git tracks.
   build_outputs: [target, node_modules, .venv, dist, .next]
+  # Directories a new worktree starts with a copy of, so that its first build does not begin from
+  # nothing; []: none. Only on macOS (APFS), where a copy takes no space until it changes. Relative
+  # to the checkout, never outside it, and only where git ignores the directory. List only what
+  # survives being copied to another path: `target` and usually `node_modules` do; Python's `.venv`
+  # does not, because it holds absolute paths and would go on using the checkout's.
+  copy: [target]
 
 # The colours of everything tx draws (`tx update` applies a change).
 theme:

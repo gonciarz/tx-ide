@@ -343,6 +343,9 @@ pub struct CoreConfig {
     /// runs (create, fork, and the respawn of a record from before agent definitions); the rest is
     /// applied by [`AgentDefaults::launch`]. [`AgentDefaults::none`] until the caller sets it.
     pub agent_defaults: AgentDefaults,
+    /// `config.yaml`'s `worktree.copy`: what a new worktree starts with a copy of, as plain
+    /// relative paths. Empty until the caller sets it.
+    pub worktree_copy: Vec<PathBuf>,
     /// The caller's environment. Never passed into a session whole: a launch takes from it only
     /// the variables its MCP servers name (`${NAME}`), and refuses when one is unset.
     pub caller_env: Vec<(String, String)>,
@@ -381,6 +384,7 @@ impl CoreConfig {
             env: Vec::new(),
             config_env: BTreeMap::new(),
             agent_defaults: AgentDefaults::none(),
+            worktree_copy: Vec::new(),
             caller_env: Vec::new(),
             profile_dirs: Vec::new(),
             skill_dirs: Vec::new(),
@@ -410,6 +414,11 @@ impl CoreConfig {
 
     pub fn agent_defaults(mut self, defaults: AgentDefaults) -> Self {
         self.agent_defaults = defaults;
+        self
+    }
+
+    pub fn worktree_copy(mut self, directories: Vec<PathBuf>) -> Self {
+        self.worktree_copy = directories;
         self
     }
 

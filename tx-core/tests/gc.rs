@@ -418,3 +418,25 @@ fn gc_compresses_ended_agent_archives_and_respawn_restores_them() {
     assert!(!gz.exists());
     assert_eq!(std::fs::read_to_string(&transcript).unwrap(), payload);
 }
+
+/// What `tx gc` deletes at the end, `worktree.copy` brings along at the start.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agents_worktree_starts_with_the_directories_of_the_setting() {
+    require_tmux!();
+    let cli = Cli::with_fake_engine();
+    let has = |name: &str| {
+        let checkout = cli.repository(name);
+        std::fs::write(checkout.join(".git/info/exclude"), "target/\nweb/\n").unwrap();
+        build_output(&checkout);
+        std::fs::create_dir(checkout.join("web")).unwrap();
+        let worktree = cwd_of(&cli, &cli.create(name));
+        ["target/debug/build.bin", "web"].map(|path| worktree.join(path).exists())
+    };
+
+    assert_eq!(has("by-default"), [true, false]);
+    cli.write_yaml("worktree:\n  copy: [web]\n");
+    assert_eq!(has("listed"), [false, true]);
+    cli.write_yaml("worktree:\n  copy: []\n");
+    assert_eq!(has("switched-off"), [false, false]);
+}

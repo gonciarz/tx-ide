@@ -607,7 +607,8 @@ impl TxCore {
             tmux: Tmux::new(TMUX_BINARY, config.socket_path(), conf).withholding(&config.given),
             events: EventLog::new(directories.data.join(LOG_FILE)),
             engines: EngineRegistry::new(),
-            worktrees: WorktreeManager::new(config.worktrees_dir()),
+            worktrees: WorktreeManager::new(config.worktrees_dir())
+                .copying(config.worktree_copy.clone()),
             locks: Locks::new(directories.state.join(LOCKS_DIR)),
             sinks: Vec::new(),
             host: crate::plugin::Host::default(),

@@ -19,6 +19,8 @@ pub const PLUGIN_ID: &str = "labels";
 
 const NAME_OPTION: &str = "@tx-name";
 const REMOTE_OPTION: &str = "@remote-session";
+/// The session options of a remote proxy, in the order [`remote_proxy_label`] takes their values.
+const PROXY_OPTIONS: [&str; 3] = [REMOTE_HOST_OPTION, REMOTE_AGENT_OPTION, REMOTE_STATE_OPTION];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LabelsPlugin;
@@ -182,11 +184,11 @@ impl Verb for PaneLabel {
         };
         let ui = Ui::from_core(core);
         let theme = active();
-        let (remote, inner) = ui.pane_label_snapshot(pane, REMOTE_OPTION);
-        let pane_badge = ui.pane_option(pane, BADGE_OPTION);
-        let label = if let Some(remote) = remote {
+        let snapshot = ui.pane_label_snapshot(pane, REMOTE_OPTION);
+        let pane_badge = snapshot.badge;
+        let label = if let Some(remote) = snapshot.remote {
             format!("(r) {remote}")
-        } else if let Some((inner_name, tx_id)) = inner {
+        } else if let Some((inner_name, tx_id)) = snapshot.inner {
             nested_label(
                 core,
                 &ui,
@@ -268,9 +270,10 @@ fn nested_label(
     tx_id: Option<&str>,
     pane_badge: Option<&str>,
 ) -> String {
-    let session_badge = ui.session_option(inner, BADGE_OPTION);
+    let [host, agent, state] = PROXY_OPTIONS;
+    let [session_badge, shown, proxy @ ..] =
+        ui.session_options(inner, [BADGE_OPTION, SHOWS_OPTION, host, agent, state]);
     let chips = badge_chips(pane_badge, session_badge.as_deref());
-    let shown = ui.session_option(inner, SHOWS_OPTION);
     let session = tx_id
         .and_then(|id| id.parse::<AgentId>().ok())
         .and_then(|id| core.get_agent(&id).ok())
@@ -294,10 +297,10 @@ fn nested_label(
             label
         }
         None => {
-            if let Some(remote_label) = remote_proxy_label(core, ui, theme, inner).or_else(|| {
-                shown
-                    .as_deref()
-                    .and_then(|target| remote_proxy_label(core, ui, theme, target))
+            if let Some(remote_label) = remote_proxy_label(core, theme, proxy).or_else(|| {
+                shown.as_deref().and_then(|target| {
+                    remote_proxy_label(core, theme, ui.session_options(target, PROXY_OPTIONS))
+                })
             }) {
                 remote_label
             } else if let Some(shown) = shown.as_deref() {
@@ -319,15 +322,12 @@ fn nested_label(
 /// bare name, real tags, and plain host label when connected and cached.
 fn remote_proxy_label(
     core: &TxCore,
-    ui: &Ui,
     theme: &tx_client::theme::Theme,
-    inner: &str,
+    [host, agent, state]: [Option<String>; 3],
 ) -> Option<String> {
-    let host = ui.session_option(inner, REMOTE_HOST_OPTION)?;
-    let agent = ui.session_option(inner, REMOTE_AGENT_OPTION)?;
-    let state = ui
-        .session_option(inner, REMOTE_STATE_OPTION)
-        .unwrap_or_else(|| "connecting".to_owned());
+    let host = host?;
+    let agent = agent?;
+    let state = state.unwrap_or_else(|| "connecting".to_owned());
     let target = format!("{host}:{agent}");
     if state == "connected"
         && let Some(cached) = tx_client::remote::cached_agents(core)

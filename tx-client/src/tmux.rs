@@ -60,6 +60,16 @@ impl UiError {
     }
 }
 
+/// What one pane shows, as far as its label is concerned.
+pub struct PaneLabelSnapshot {
+    /// The pane's remote option.
+    pub remote: Option<String>,
+    /// The pane's own [`BADGE_OPTION`].
+    pub badge: Option<String>,
+    /// The session nested in the pane, and that session's `@tx-id`.
+    pub inner: Option<(String, Option<String>)>,
+}
+
 /// One pane that surfaces a nested session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
@@ -303,6 +313,18 @@ impl Ui {
         )
     }
 
+    /// [`Self::session_option`] for several options of one session, in one tmux call.
+    pub fn session_options<const COUNT: usize>(
+        &self,
+        name: &str,
+        options: [&str; COUNT],
+    ) -> [Option<String>; COUNT] {
+        let target = exact_session_pane(name);
+        let commands = options.map(|option| ["show-options", "-vqt", &target, option]);
+        let (_, sections) = self.quiet_batch(&commands.each_ref().map(<[&str; 4]>::as_slice));
+        std::array::from_fn(|index| non_empty(sections[index].trim()))
+    }
+
     pub fn set_session_option(&self, name: &str, option: &str, value: &str) -> Result<(), UiError> {
         self.run(&["set-option", "-t", &exact_session_pane(name), option, value])
             .map(drop)
@@ -400,15 +422,14 @@ impl Ui {
         parse_attachment_join(&sections[0], &sections[1])
     }
 
-    /// Fetches everything `_pane-label` needs in a single batched tmux call: the pane's
-    /// `remote_option`, the nested inner session name (if any), and that inner session's `@tx-id`.
-    pub fn pane_label_snapshot(
-        &self,
-        pane_id: &str,
-        remote_option: &str,
-    ) -> (Option<String>, Option<(String, Option<String>)>) {
+    /// Fetches what `_pane-label` needs to know about a pane in a single batched tmux call. The
+    /// inner session's own options are a second call ([`Self::session_options`]): which session
+    /// that is follows from this one, and a `#{@option}` in a format would also find a value set
+    /// on its active pane or window, or globally.
+    pub fn pane_label_snapshot(&self, pane_id: &str, remote_option: &str) -> PaneLabelSnapshot {
         let (_, sections) = self.quiet_batch(&[
             &["show-options", "-p", "-vqt", pane_id, remote_option],
+            &["show-options", "-p", "-vqt", pane_id, BADGE_OPTION],
             &["list-clients", "-F", "#{client_tty}\t#{client_session}"],
             &[
                 "list-panes",
@@ -418,18 +439,21 @@ impl Ui {
             ],
             &["list-sessions", "-F", "#{session_name}\t#{@tx-id}"],
         ]);
-        let remote = non_empty(sections[0].trim());
-        let inner = parse_attachment_join(&sections[1], &sections[2])
+        let inner = parse_attachment_join(&sections[2], &sections[3])
             .into_iter()
             .find(|(_, location)| location.pane_id == pane_id)
             .map(|(session_name, _)| {
-                let tx_id = sections[3].lines().find_map(|line| {
+                let tx_id = sections[4].lines().find_map(|line| {
                     let (name, id) = line.split_once('\t')?;
                     (name == session_name).then(|| non_empty(id)).flatten()
                 });
                 (session_name, tx_id)
             });
-        (remote, inner)
+        PaneLabelSnapshot {
+            remote: non_empty(sections[0].trim()),
+            badge: non_empty(sections[1].trim()),
+            inner,
+        }
     }
 
     /// Inner session name → every pane surfacing it, in (host, window, pane) order; entries keep

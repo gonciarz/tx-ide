@@ -521,6 +521,43 @@ fn show_session_from_nested_remote_proxy_keeps_home_view_intact() {
     cli.tmux(&["kill-server"]);
 }
 
+/// A directory with an executable `name` that appends its arguments, one a line, to `log`.
+fn shim(cli: &Cli, name: &str, log: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = cli.dir.path().join(format!("bin-{name}"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let program = bin.join(name);
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn with_no_command_set_a_hop_under_wayland_takes_the_compositors_own() {
+    let cli = Cli::with_plugins(&["ui"]);
+    let asked = cli.dir.path().join("asked");
+    let path = format!(
+        "{}:{}",
+        shim(&cli, "swaymsg", &asked).display(),
+        std::env::var("PATH").unwrap()
+    );
+    let sway = [
+        ("PATH", path.as_str()),
+        ("WAYLAND_DISPLAY", "wayland-1"),
+        ("SWAYSOCK", "/run/user/1000/sway-ipc.sock"),
+    ];
+    let output = cli.run(&["_focus-adjacent-screen", "L", "%0"], &sway, "");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap(),
+        "focus\noutput\nleft\n"
+    );
+}
+
 #[test]
 fn a_hop_past_the_outer_edge_runs_the_command_set_for_its_direction() {
     let cli = Cli::with_plugins(&["ui"]);

@@ -14,7 +14,27 @@ const UI_PLUGIN_ID: &str = "ui";
 const HOP_SETTING: &str = "screen_hop";
 const ACCESSIBILITY_HINT: &str =
     "screen jump needs macOS Accessibility permission — grant in System Settings";
-
+/// Each compositor's command for focusing the screen to the left, and to the right.
+const NIRI_HOP: [&str; 2] = [
+    "niri msg action focus-monitor-left",
+    "niri msg action focus-monitor-right",
+];
+const HYPRLAND_HOP: [&str; 2] = [
+    "hyprctl dispatch focusmonitor l",
+    "hyprctl dispatch focusmonitor r",
+];
+const SWAY_HOP: [&str; 2] = ["swaymsg focus output left", "swaymsg focus output right"];
+/// KWin's global shortcuts, invoked over D-Bus.
+const KWIN_HOP: [&str; 2] = [
+    concat!(
+        "gdbus call --session --dest org.kde.kglobalaccel --object-path /component/kwin ",
+        "--method org.kde.kglobalaccel.Component.invokeShortcut 'Switch to Screen to the Left'"
+    ),
+    concat!(
+        "gdbus call --session --dest org.kde.kglobalaccel --object-path /component/kwin ",
+        "--method org.kde.kglobalaccel.Component.invokeShortcut 'Switch to Screen to the Right'"
+    ),
+];
 pub enum ScreenCommand {
     RefreshTags,
     FocusAdjacent,
@@ -59,7 +79,11 @@ impl Verb for ScreenCommand {
             (Self::FocusAdjacent, [direction, pane, client @ ..]) if client.len() <= 1 => {
                 if let Some(direction) = Direction::parse(direction) {
                     let client = client.first().map(String::as_str);
-                    match hop_command(core.plugin_settings(UI_PLUGIN_ID), direction) {
+                    let own = hop_command(core.plugin_settings(UI_PLUGIN_ID), direction);
+                    let hop = own.or_else(|| {
+                        desktop_hop(&|name| std::env::var(name).ok(), direction).map(str::to_owned)
+                    });
+                    match hop {
                         Some(command) => run_hop_command(&ui, &command, client),
                         None => run_hop(&ui, &backend, direction, pane, client),
                     }
@@ -76,9 +100,9 @@ impl Verb for ScreenCommand {
 }
 
 /// `plugins.ui.settings.screen_hop.{left,right}`: the operator's own command for a hop that way,
-/// a shell line. Set, it replaces the built-in hop, which only macOS has; elsewhere it is how a
-/// hop reaches the next screen, whatever the desktop (`swaymsg focus output left`, `hyprctl
-/// dispatch focusmonitor l`, a script of one's own).
+/// a shell line. Set, it replaces the built-in hop (macOS) and the desktop's own command (Wayland:
+/// [`desktop_hop`]); it is how a hop reaches the next screen on any other desktop (a script of
+/// one's own).
 fn hop_command(settings: Option<&Value>, direction: Direction) -> Option<String> {
     let key = match direction {
         Direction::Left => "left",
@@ -88,7 +112,39 @@ fn hop_command(settings: Option<&Value>, direction: Direction) -> Option<String>
     (!line.is_empty()).then(|| line.to_owned())
 }
 
-/// Runs the operator's hop command through `sh`; a failure is said on the client's status line.
+/// The desktop's own command for a hop, where the operator set none: in a Wayland session, the
+/// compositor's command for focusing the screen beside the focused one. sway, Hyprland and niri
+/// are told by their sockets, KDE by `XDG_CURRENT_DESKTOP`. GNOME has no such command: there, as
+/// on any other desktop, a hop is the operator's `screen_hop`.
+fn desktop_hop(env: &dyn Fn(&str) -> Option<String>, direction: Direction) -> Option<&'static str> {
+    let set = |name: &str| env(name).is_some_and(|value| !value.is_empty());
+    if !set("WAYLAND_DISPLAY") {
+        return None;
+    }
+    let current = env("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let desktop = |name: &str| {
+        current
+            .split(':')
+            .any(|entry| entry.eq_ignore_ascii_case(name))
+    };
+    let [left, right] = if set("NIRI_SOCKET") {
+        NIRI_HOP
+    } else if set("HYPRLAND_INSTANCE_SIGNATURE") {
+        HYPRLAND_HOP
+    } else if set("SWAYSOCK") {
+        SWAY_HOP
+    } else if desktop("KDE") {
+        KWIN_HOP
+    } else {
+        return None;
+    };
+    Some(match direction {
+        Direction::Left => left,
+        Direction::Right => right,
+    })
+}
+
+/// Runs a hop command through `sh`; a failure is said on the client's status line.
 fn run_hop_command(ui: &Ui, command: &str, client_tty: Option<&str>) {
     let failure = match Command::new("sh")
         .args(["-c", command])
@@ -228,5 +284,88 @@ mod tests {
         );
         assert_eq!(hop_command(Some(&json!({})), Direction::Left), None);
         assert_eq!(hop_command(None, Direction::Left), None);
+    }
+
+    /// `desktop_hop` in a session with these variables.
+    fn hop_in(variables: &[(&str, &str)], direction: Direction) -> Option<&'static str> {
+        let env = |name: &str| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        desktop_hop(&env, direction)
+    }
+
+    #[test]
+    fn a_wayland_compositor_hops_with_its_own_command() {
+        let wayland = ("WAYLAND_DISPLAY", "wayland-1");
+        let line = hop_in;
+        assert_eq!(
+            line(&[wayland, ("SWAYSOCK", "/run/sway.sock")], Direction::Left),
+            Some("swaymsg focus output left")
+        );
+        assert_eq!(
+            line(
+                &[wayland, ("HYPRLAND_INSTANCE_SIGNATURE", "x")],
+                Direction::Right
+            ),
+            Some("hyprctl dispatch focusmonitor r")
+        );
+        // niri sets XDG_CURRENT_DESKTOP to niri; its socket is what tells it apart all the same.
+        assert_eq!(
+            line(
+                &[
+                    wayland,
+                    ("NIRI_SOCKET", "/run/niri.sock"),
+                    ("XDG_CURRENT_DESKTOP", "niri")
+                ],
+                Direction::Left
+            ),
+            Some("niri msg action focus-monitor-left")
+        );
+        let kde = line(&[wayland, ("XDG_CURRENT_DESKTOP", "KDE")], Direction::Right).unwrap();
+        assert!(
+            kde.ends_with("invokeShortcut 'Switch to Screen to the Right'"),
+            "{kde}"
+        );
+    }
+
+    #[test]
+    fn without_wayland_or_a_known_desktop_there_is_no_desktop_hop() {
+        // A server reached over ssh has the desktop's variables only if they were passed on.
+        assert_eq!(
+            hop_in(&[("SWAYSOCK", "/run/sway.sock")], Direction::Left),
+            None
+        );
+        assert_eq!(
+            hop_in(
+                &[("WAYLAND_DISPLAY", ""), ("XDG_CURRENT_DESKTOP", "GNOME")],
+                Direction::Left
+            ),
+            None
+        );
+        assert_eq!(
+            hop_in(
+                &[
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                    ("XDG_CURRENT_DESKTOP", "COSMIC")
+                ],
+                Direction::Left
+            ),
+            None
+        );
+        // GNOME has no command for it.
+        assert_eq!(
+            hop_in(
+                &[
+                    ("WAYLAND_DISPLAY", "wayland-0"),
+                    ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME")
+                ],
+                Direction::Left
+            ),
+            None
+        );
+        assert_eq!(hop_in(&[], Direction::Right), None);
     }
 }

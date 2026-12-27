@@ -1,5 +1,7 @@
-//! Fallback screen backend on non-macOS platforms (placeholder for a future Linux/X11
-//! `_NET_WM_NAME` + `_NET_ACTIVE_WINDOW` implementation).
+//! Fallback screen backend on non-macOS platforms: it finds no window, so a hop past a screen's
+//! outer edge is the desktop's own command there (`commands::desktop_hop`) or the operator's
+//! `screen_hop`. Under X11 a backend could find and raise windows through `_NET_WM_NAME` and
+//! `_NET_ACTIVE_WINDOW`; Wayland lets no program do so.
 
 use super::{PlatformBackend, Screen, WindowQuery};
 

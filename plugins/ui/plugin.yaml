@@ -6,7 +6,7 @@ needs: [tmux]
 settings:
   default_view: home             # the view `tx view attach` lands on without a name
   voice: null                    # dictation command for `M` (null: auto-detect Handy, false: disable, or command/argv)
-  screen_hop: null               # commands for C-h/C-l past a screen's outer edge: {left: <shell line>, right: <shell line>}; null: the built-in hop (macOS only)
+  screen_hop: null               # commands for C-h/C-l past a screen's outer edge: {left: <shell line>, right: <shell line>}; null: the built-in hop (macOS), or the desktop's own command (Wayland: sway, Hyprland, niri, KDE)
   keys:
     # After the prefix (C-a). Set an action to null to release its key.
     send_prefix: C-a             # send the active prefix to the program or nested tmux client

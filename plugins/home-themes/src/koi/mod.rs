@@ -22,6 +22,8 @@ const WATER_DEEP: (f32, f32, f32) = (14.0, 16.0, 38.0);
 const WATER_LIGHT: (f32, f32, f32) = (30.0, 40.0, 82.0);
 /// Shades per step from `WATER_DEEP` to `WATER_LIGHT`.
 const WATER_SHADES: f32 = 3.0;
+/// The shimmer's two waves: radians per pixel across, per pixel down and per second.
+const WAVES: [(f32, f32, f64); 2] = [(0.21, 0.13, 0.02), (0.07, -0.19, -0.013)];
 const LOGO_TOP: Color = Color::Rgb(255, 244, 226);
 /// The cream of the top fading into the water's own blue.
 const LOGO_BOTTOM: Color = Color::Rgb(150, 178, 240);
@@ -59,13 +61,46 @@ struct Pond {
     pellets: Vec<Pellet>,
     pointer: Pointer,
     wake: Wake,
+    shimmer: Shimmer,
 }
 
-/// `wake`: the wake's energy here, lightening the water. The shimmer drifts over minutes.
-fn water(x: i32, y: i32, seconds: f64, wake: f32) -> Color {
-    let (x, y) = (x as f32, y as f32);
-    let wave = (x * 0.21 + y * 0.13 + angle(seconds, 0.02)).sin()
-        + (x * 0.07 - y * 0.19 - angle(seconds, 0.013)).sin();
+/// The water's slow shimmer, drifting over minutes. Each wave is `sin(p + q)`, with `p` its part
+/// across and `q` its part down and in time, taken as `sin p·cos q + cos p·sin q`: a frame needs
+/// sines per row, not per pixel.
+#[derive(Default)]
+struct Shimmer {
+    /// `(sin p, cos p)` of each wave, per column.
+    columns: Vec<[(f32, f32); 2]>,
+}
+
+impl Shimmer {
+    fn new(width: usize) -> Self {
+        let column = |x: usize| WAVES.map(|(across, _, _)| (across * x as f32).sin_cos());
+        Self {
+            columns: (0..width).map(column).collect(),
+        }
+    }
+
+    /// The water's pixel row `y` from the left, lightened by the wake there.
+    fn row(&self, y: usize, seconds: f64, wake: &Wake) -> impl Iterator<Item = Color> {
+        let row_parts =
+            WAVES.map(|(_, down, rate)| (down * y as f32 + angle(seconds, rate)).sin_cos());
+        self.columns
+            .iter()
+            .enumerate()
+            .map(move |(x, column_parts)| {
+                let wave = column_parts
+                    .iter()
+                    .zip(&row_parts)
+                    .map(|((sin_p, cos_p), (sin_q, cos_q))| sin_p * cos_q + cos_p * sin_q)
+                    .sum();
+                water(wave, wake.energy(x, y))
+            })
+    }
+}
+
+/// `wave`: the shimmer here, -2 to 2. `wake`: the wake's energy here, lightening the water.
+fn water(wave: f32, wake: f32) -> Color {
     let mix = (wave + 2.0) / 4.0 + WAKE_LIGHT * wake.min(1.0);
     // Few shades and a slow drift: a cell changes only when its shade steps, which keeps the bytes
     // sent to tmux each frame to the fish and ripples.
@@ -101,6 +136,7 @@ impl Pond {
         if area != self.area {
             self.area = area;
             self.wake = Wake::new(usize::from(area.width), usize::from(area.height) * 2);
+            self.shimmer = Shimmer::new(usize::from(area.width));
         }
         for _ in 0..self.steps.due(elapsed, STEP) {
             self.clock += f64::from(STEP);
@@ -174,10 +210,10 @@ impl Backdrop for Pond {
         self.swim(elapsed, area);
         let seconds = elapsed.as_secs_f64();
         let mut pixels = Pixels::new(area.width, area.height);
-        for y in 0..i32::from(pixels.height()) {
-            for x in 0..i32::from(pixels.width()) {
-                let wake = self.wake.energy(x as usize, y as usize);
-                pixels.set(x, y, water(x, y, seconds, wake));
+        for y in 0..pixels.height() {
+            let row = self.shimmer.row(usize::from(y), seconds, &self.wake);
+            for (x, color) in row.enumerate() {
+                pixels.set(x as i32, i32::from(y), color);
             }
         }
         for fish in &self.fish {
@@ -492,11 +528,17 @@ mod tests {
     #[test]
     fn the_shimmer_keeps_its_original_look_at_any_age() {
         let month = 30.0 * 86_400.0;
+        let (shimmer, still) = (Shimmer::new(250), Wake::new(250, 140));
         for seconds in [0.0, 3.0, 1000.0, month, month + 3.0] {
-            let differ = (0..140)
-                .flat_map(|y| (0..250).map(move |x| (x, y)))
-                .filter(|&(x, y)| water(x, y, seconds, 0.0) != original_water(x, y, seconds))
-                .count();
+            let differ: usize = (0..140)
+                .map(|y| {
+                    shimmer
+                        .row(y as usize, seconds, &still)
+                        .zip(0..)
+                        .filter(|&(color, x)| color != original_water(x, y, seconds))
+                        .count()
+                })
+                .sum();
             // A pixel right on a shade boundary may round either way; a changed pattern moves
             // thousands.
             assert!(

@@ -2,6 +2,7 @@
 //! pixels relative to the pond's area; ripples and pellets are drawn as glyph cells over it.
 
 use std::f32::consts::{FRAC_PI_8, PI, TAU};
+use std::iter::once;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -104,6 +105,8 @@ pub struct Wake {
     energy: Vec<f32>,
     /// The next step's energy, kept to avoid allocating every step.
     scratch: Vec<f32>,
+    /// A row without energy: what lies above the top row and below the bottom one.
+    still: Vec<f32>,
 }
 
 impl Wake {
@@ -113,7 +116,8 @@ impl Wake {
             width,
             height,
             energy: vec![0.0; width * height],
-            scratch: Vec::with_capacity(width * height),
+            scratch: vec![0.0; width * height],
+            still: vec![0.0; width],
         }
     }
 
@@ -130,21 +134,34 @@ impl Wake {
 
     /// A 4-neighbour blur and a decay.
     pub fn step(&mut self) {
-        let (width, energy) = (self.width, &self.energy);
-        self.scratch.clear();
-        self.scratch.extend((0..energy.len()).map(|index| {
-            let x = index % width;
-            let left = if x > 0 { energy[index - 1] } else { 0.0 };
-            let right = if x + 1 < width {
-                energy[index + 1]
-            } else {
-                0.0
-            };
-            let up = index.checked_sub(width).map_or(0.0, |above| energy[above]);
-            let down = energy.get(index + width).copied().unwrap_or(0.0);
-            WAKE_DECAY * (energy[index] + left + right + up + down) / 5.0
-        }));
+        // `max`: a wake without width has no rows either, and chunks cannot be empty.
+        let width = self.width.max(1);
+        let rows = self.energy.chunks_exact(width);
+        let above = once(&self.still[..]).chain(rows.clone());
+        let below = rows.clone().skip(1).chain(once(&self.still[..]));
+        let next = self.scratch.chunks_exact_mut(width);
+        for (((next, row), up), down) in next.zip(rows).zip(above).zip(below) {
+            blur_row(next, up, row, down);
+        }
         std::mem::swap(&mut self.energy, &mut self.scratch);
+    }
+}
+
+/// The next energies of `row`, which lies between `up` and `down`. The ends are apart so that the
+/// loop over the inside has no branches and vectorises.
+fn blur_row(next: &mut [f32], up: &[f32], row: &[f32], down: &[f32]) {
+    let blurred = |here: f32, left: f32, right: f32, up: f32, down: f32| {
+        WAKE_DECAY * (here + left + right + up + down) / 5.0
+    };
+    let last = row.len() - 1;
+    let second = row.get(1).copied().unwrap_or(0.0);
+    next[0] = blurred(row[0], 0.0, second, up[0], down[0]);
+    let inside = next[1..].iter_mut().zip(row.windows(3));
+    for (((next, around), up), down) in inside.zip(&up[1..]).zip(&down[1..]) {
+        *next = blurred(around[1], around[0], around[2], *up, *down);
+    }
+    if last > 0 {
+        next[last] = blurred(row[last], row[last - 1], 0.0, up[last], down[last]);
     }
 }
 
@@ -169,6 +186,56 @@ mod tests {
         }
         let left: f32 = wake.energy.iter().sum();
         assert!(left > 0.5, "{left}");
+    }
+
+    /// The blur as first written, pixel by pixel.
+    fn original_step(width: usize, energy: &[f32]) -> Vec<f32> {
+        (0..energy.len())
+            .map(|index| {
+                let x = index % width;
+                let left = if x > 0 { energy[index - 1] } else { 0.0 };
+                let right = if x + 1 < width {
+                    energy[index + 1]
+                } else {
+                    0.0
+                };
+                let up = index.checked_sub(width).map_or(0.0, |above| energy[above]);
+                let down = energy.get(index + width).copied().unwrap_or(0.0);
+                WAKE_DECAY * (energy[index] + left + right + up + down) / 5.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_step_keeps_the_original_energies_bit_for_bit() {
+        let bits = |energy: &[f32]| {
+            energy
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let mut random = fastrand::Rng::with_seed(7);
+        let sizes = [
+            (0, 0),
+            (0, 3),
+            (3, 0),
+            (1, 1),
+            (1, 7),
+            (7, 1),
+            (2, 2),
+            (3, 3),
+            (7, 5),
+            (81, 47),
+        ];
+        for (width, height) in sizes {
+            let mut wake = Wake::new(width, height);
+            wake.energy.fill_with(|| random.f32());
+            for _ in 0..5 {
+                let expected = original_step(width, &wake.energy);
+                wake.step();
+                assert_eq!(bits(&wake.energy), bits(&expected), "{width}x{height}");
+            }
+        }
     }
 
     #[test]

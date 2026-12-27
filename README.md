@@ -92,7 +92,7 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
   agents tagged `issue-<n>` on each card; `s` starts a `developer` agent on an issue, `/` filters
   in GitHub search syntax.
 - **Attention** (`prefix+Space`): agents waiting on you (`▲`) or finishing a turn (`○`) appear on
-  the status line and trigger desktop notifications (`notify-send` under Wayland, OSC 9 on
+  the status line and trigger desktop notifications (`notify-send` on a Linux desktop, OSC 9 on
   iTerm2, Ghostty and WezTerm, or a custom command); `prefix+Space` jumps to the next one.
 
 <p align="center">
@@ -110,9 +110,9 @@ Also in the box: **mockups** (`tx mockup`) for ratatui UI brainstorming with an 
 
 tx runs on macOS and Linux. You need **Rust 1.92+** (`cargo`), **tmux**, **jq** and **git**.
 Use tmux 3.8 or later: older versions can crash their whole server when a control client, which
-remote agents use, is still starting. On a Linux desktop under Wayland, **wl-clipboard**
-(`wl-copy`) carries tmux copies to the clipboard; the local-model engine (`engine-neywa`) needs a
-Mac with Apple silicon.
+remote agents use, is still starting. On a Linux desktop, **wl-clipboard** (`wl-copy`, Wayland)
+or **xclip** or **xsel** (X11) carries tmux copies to the clipboard; the local-model engine
+(`engine-neywa`) needs a Mac with Apple silicon.
 
 ```sh
 git clone https://github.com/tx-devs/tx-ide ~/tx-ide

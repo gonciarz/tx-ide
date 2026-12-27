@@ -257,15 +257,18 @@ pub fn python3_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Takes `WAYLAND_DISPLAY` out of this test process's environment, once, before its first
-/// sandbox: every program a test starts (tx, its tmux servers, the panes' hooks) inherits that,
-/// so none raises a desktop notification on the desktop the suite runs on.
+/// Takes `WAYLAND_DISPLAY` and `DISPLAY` out of this test process's environment, once, before
+/// its first sandbox: every program a test starts (tx, its tmux servers, the panes' hooks)
+/// inherits that, so none raises a desktop notification or copies to the clipboard of the
+/// desktop the suite runs on.
 fn leave_the_desktop_alone() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        // SAFETY: std's environment functions and `Command` hold its environment lock; the
-        // tests' own threads read the environment only through them.
-        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        for name in ["WAYLAND_DISPLAY", "DISPLAY"] {
+            // SAFETY: std's environment functions and `Command` hold its environment lock; the
+            // tests' own threads read the environment only through them.
+            unsafe { std::env::remove_var(name) };
+        }
     });
 }
 

@@ -1,10 +1,10 @@
 //! Telling the operator: a line on the terminal's status line, a desktop notification, the bell.
-//! In a Wayland session with `notify-send` (libnotify) a desktop notification is the desktop's
-//! own, one whatever the terminals, since many Linux terminals show no OSC 9. Elsewhere (macOS,
-//! a server reached over ssh) it is the terminal's own (OSC 9), written to the terminal client's
-//! tty, past tmux: no helper program, and it reaches the terminal over ssh too. A terminal that
-//! is not known to show one gets none; `settings.command`, the operator's own notifier, replaces
-//! the built-in delivery for any terminal.
+//! In a Linux desktop session (Wayland or X11) with `notify-send` (libnotify) a desktop
+//! notification is the desktop's own, one whatever the terminals, since many Linux terminals show
+//! no OSC 9. Elsewhere (macOS, a server reached over ssh) it is the terminal's own (OSC 9),
+//! written to the terminal client's tty, past tmux: no helper program, and it reaches the
+//! terminal over ssh too. A terminal that is not known to show one gets none; `settings.command`,
+//! the operator's own notifier, replaces the built-in delivery for any terminal.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -95,10 +95,10 @@ fn write_to(tty: &str, bytes: &[u8]) -> io::Result<()> {
     OpenOptions::new().write(true).open(tty)?.write_all(bytes)
 }
 
-/// A desktop notification: the desktop's own in a Wayland session with `notify-send`, else
+/// A desktop notification: the desktop's own in a desktop session with `notify-send`, else
 /// through every terminal that shows OSC 9.
 pub fn desktop(terminals: &[Terminal], text: &str) -> io::Result<()> {
-    if wayland_session() && tx_core::program::on_path(NOTIFY_SEND) && notify_send(text).is_ok() {
+    if desktop_session() && tx_core::program::on_path(NOTIFY_SEND) && notify_send(text).is_ok() {
         return Ok(());
     }
     terminals
@@ -107,10 +107,14 @@ pub fn desktop(terminals: &[Terminal], text: &str) -> io::Result<()> {
         .try_for_each(|terminal| write_to(&terminal.tty, format!("\x1b]9;{text}\x07").as_bytes()))
 }
 
-/// Whether this server runs in a Wayland session: started from one, not reached over ssh, so
-/// the desktop that would show the notification is the operator's.
-fn wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+/// Whether this server runs in a Linux desktop session, Wayland's or X11's: started from one,
+/// not reached over ssh, so the desktop that would show the notification is the operator's.
+/// macOS's own is the terminal's, even with an X server (XQuartz) setting DISPLAY.
+fn desktop_session() -> bool {
+    !cfg!(target_os = "macos")
+        && ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|display| !display.is_empty()))
 }
 
 /// `notify-send -a tx-ide -- tx <text>`. Not waited for, like the operator's command.

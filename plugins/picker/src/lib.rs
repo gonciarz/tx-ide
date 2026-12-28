@@ -28,6 +28,7 @@ use tx_client::render::{
     picker_namew_with_host, picker_rows_with_host, role_of,
 };
 use tx_client::show::Show;
+use tx_client::stop;
 use tx_client::theme::{Role, active};
 use tx_client::tmux::{ListSnapshot, Ui};
 use tx_client::views;
@@ -146,9 +147,11 @@ impl Binds {
 }
 
 /// Shell for the fzf binds: whether the kill question is about the row under the cursor. The arm
-/// file holds the name it was asked for, and is empty when there is none.
+/// file holds the armed target on line 1 and the formatted confirmation banner on line 2; it is
+/// empty when disarmed. The notice file holds the target on line 1 and a formatted guard/error
+/// line on line 2 so notices survive 1-second reloads on the same row and clear when moving away.
 const IS_ARMED: &str = r#"{ IFS= read -r _a < "$TX_ARM_FILE"; [ -n "$_a" ] && [ "$_a" = {1} ]; }"#;
-const DISARM: &str = r#": >"$TX_ARM_FILE""#;
+const DISARM: &str = r#": >"$TX_ARM_FILE"; : >"$TX_KILL_NOTICE_FILE""#;
 
 /// The fzf argv, a port of main's `Attach::fzf_opts`: normal mode (`❯`) unless a query is
 /// given, search mode (`/`) then. `{1}`, `{2}`, `$TX_ARM_FILE` and `$FZF_PORT` stay literal for
@@ -205,14 +208,16 @@ pub fn fzf_args_with_hosts(
     let theme = active();
     let accent_ansi = theme.ansi_fg(Role::Accent);
     let fg_ansi = theme.ansi_fg(Role::Text);
-    let signal_ansi = theme.ansi_fg(Role::Signal);
-    let needs_you = theme.glyphs.needs_you;
-    // The kill question while the armed row is under the cursor; any other row disarms it.
+    // The kill question (or refusal/error notice) while its row stays under the cursor; any other
+    // row clears both and restores the focus line.
     let header_cmd = format!(
-        "if {IS_ARMED}; then \
-         printf '{signal_ansi}{BOLD} {needs_you}  Kill \"%s\"? [ctrl-y/N]{RESET}\\n' {{1}}; \
-         else {DISARM}; \
-         printf '{accent_ansi}{BOLD}%s{RESET} {fg_ansi}{BOLD}%s{RESET}\\n' {{1}} {{2}}; fi; {chips}; \
+        "if {{ IFS= read -r _a && IFS= read -r _m; }} < \"$TX_ARM_FILE\" && [ -n \"$_a\" ] && [ \"$_a\" = {{1}} ]; then \
+         printf '%s\\n' \"$_m\"; \
+         else : >\"$TX_ARM_FILE\"; \
+         if {{ IFS= read -r _n && IFS= read -r _m; }} < \"$TX_KILL_NOTICE_FILE\" && [ -n \"$_n\" ] && [ \"$_n\" = {{1}} ]; then \
+         printf '%s\\n' \"$_m\"; \
+         else : >\"$TX_KILL_NOTICE_FILE\"; \
+         printf '{accent_ansi}{BOLD}%s{RESET} {fg_ansi}{BOLD}%s{RESET}\\n' {{1}} {{2}}; fi; fi; {chips}; \
          printf '%s' '{header_cols}'"
     );
     let unbind_normal = toggle_normal_keys("unbind");
@@ -305,12 +310,12 @@ pub fn fzf_args_with_hosts(
     }
     if binds.kill {
         args.push(format!(
-            "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({header_cmd})"
+            "--bind=d:execute-silent({own} _picker-key arm {{1}})+transform-header({header_cmd})"
         ));
         // fzf runs the binds for pasted text too, so what confirms is a control character, which
         // text does not hold.
         args.push(format!(
-            "--bind=ctrl-y:execute-silent({IS_ARMED} && {tx} kill {{1}} >/dev/null 2>&1; {DISARM})+{reload}+transform-header({header_cmd})"
+            "--bind=ctrl-y:execute-silent({IS_ARMED} && {own} _picker-key confirm {{1}}; : >\"$TX_ARM_FILE\")+{reload}+transform-header({header_cmd})"
         ));
     } else {
         args.push("--bind=d:ignore,ctrl-y:ignore".to_owned());
@@ -499,8 +504,8 @@ impl Verb for List {
         let namew = namew_from(std::env::var("NAMEW").ok().as_deref());
         let ui = Ui::from_core(core);
         let listing = Listing::gather(core, &ui)?;
-        let hostw = hostw_from(std::env::var("HOSTW").ok().as_deref())
-            .unwrap_or_else(|| listing.hostw());
+        let hostw =
+            hostw_from(std::env::var("HOSTW").ok().as_deref()).unwrap_or_else(|| listing.hostw());
         let text = listing.feed(namew, hostw);
         io.stdout
             .write_all(text.as_bytes())
@@ -557,18 +562,24 @@ impl Verb for Pick {
             initial_listing.as_ref().map_or(0, Listing::longest_name),
             hostw,
         );
-        // The two-press kill's arm file and cached role-chips header line; removed on drop.
+        // The two-press kill's arm/notice files and cached role-chips header line; removed on drop.
         let arm_file = tempfile::Builder::new()
             .prefix("tx-kill-arm.")
             .rand_bytes(8)
             .tempfile()
-            .map_err(|e| VerbError::Failed(format!("arm file: {e}")))?
+            .map_err(|error| VerbError::Failed(format!("arm file: {error}")))?
+            .into_temp_path();
+        let kill_notice_file = tempfile::Builder::new()
+            .prefix("tx-kill-notice.")
+            .rand_bytes(8)
+            .tempfile()
+            .map_err(|error| VerbError::Failed(format!("kill notice file: {error}")))?
             .into_temp_path();
         let chips_file = tempfile::Builder::new()
             .prefix("tx-picker-chips.")
             .rand_bytes(8)
             .tempfile()
-            .map_err(|e| VerbError::Failed(format!("chips file: {e}")))?
+            .map_err(|error| VerbError::Failed(format!("chips file: {error}")))?
             .into_temp_path();
         let own = own_command(core)?;
         let tx = tx_command(core);
@@ -601,8 +612,9 @@ impl Verb for Pick {
                     chips_line_with_hosts(hidden, available_hosts, hidden_hosts)
                 ),
             );
-            // A question left open when fzf closed is not asked again.
+            // A question or notice left open when fzf closed is not shown again.
             let _ = std::fs::write(&arm_file, "");
+            let _ = std::fs::write(&kill_notice_file, "");
             let text = listing.feed(namew, hostw);
             let mut args = fzf_args_with_hosts(
                 &own,
@@ -646,7 +658,16 @@ impl Verb for Pick {
             if !load_actions.is_empty() {
                 args.push(format!("--bind=load:{}", load_actions.join("+")));
             }
-            let Some(output) = select(&args, namew, hostw, &arm_file, &chips_file, &text)? else {
+            let Some(output) = select(
+                &args,
+                namew,
+                hostw,
+                &arm_file,
+                &kill_notice_file,
+                &chips_file,
+                &text,
+            )?
+            else {
                 if !ui.inside() {
                     print!("\x1b[2J\x1b[H");
                     let _ = std::io::stdout().flush();
@@ -918,6 +939,7 @@ fn select(
     namew: i64,
     hostw: i64,
     arm_file: &Path,
+    kill_notice_file: &Path,
     chips_file: &Path,
     feed: &str,
 ) -> Result<Option<String>, VerbError> {
@@ -926,6 +948,7 @@ fn select(
         .env("NAMEW", namew.to_string())
         .env("HOSTW", hostw.to_string())
         .env("TX_ARM_FILE", arm_file)
+        .env("TX_KILL_NOTICE_FILE", kill_notice_file)
         .env("TX_CHIPS_FILE", chips_file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -981,7 +1004,36 @@ fn tx_command(core: &TxCore) -> String {
     )
 }
 
-/// `_picker-key esc`: the picker's Esc handler for `transform(...)`.
+fn format_signal_line(message: &str) -> String {
+    let theme = active();
+    let signal_ansi = theme.ansi_fg(Role::Signal);
+    let single_line = message.replace(['\r', '\n'], " ");
+    format!("{signal_ansi}{BOLD} {single_line}{RESET}")
+}
+
+fn write_optional_env_file(variable: &str, content: &str) {
+    if let Ok(path) = std::env::var(variable) {
+        let _ = std::fs::write(path, content);
+    }
+}
+
+fn write_target_line(variable: &str, target: &str, formatted_line: &str) {
+    write_optional_env_file(variable, &format!("{target}\n{formatted_line}\n"));
+}
+
+fn take_armed_target() -> String {
+    let Ok(path) = std::env::var("TX_ARM_FILE") else {
+        return String::new();
+    };
+    let target = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|content| content.lines().next().map(str::to_owned))
+        .unwrap_or_default();
+    let _ = std::fs::write(&path, "");
+    target
+}
+
+/// `_picker-key`: fzf key handlers (`esc`, `arm`, `confirm`).
 pub struct PickerKey;
 
 impl Verb for PickerKey {
@@ -990,19 +1042,65 @@ impl Verb for PickerKey {
     }
 
     fn usage(&self) -> &'static str {
-        "_picker-key esc   the picker's Esc handler (internal)"
+        "_picker-key esc|arm|confirm   the picker's key handlers (internal)"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
-        if argv != ["esc"] {
+        let Some(action) = argv.first().map(String::as_str) else {
             let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
             return Ok(2);
+        };
+        match action {
+            "esc" if argv.len() == 1 => {
+                let searching =
+                    std::env::var("FZF_PROMPT").is_ok_and(|prompt| prompt == SEARCH_PROMPT);
+                let message_hint = Messenger::from_core(core).key_hint();
+                writeln!(io.stdout, "{}", picker_keys::esc(searching, message_hint))
+                    .map_err(|error| VerbError::Failed(format!("write: {error}")))?;
+                Ok(0)
+            }
+            "arm" => {
+                let target = argv.get(1).map_or("", String::as_str);
+                write_optional_env_file("TX_KILL_NOTICE_FILE", "");
+                if target.is_empty() {
+                    write_optional_env_file("TX_ARM_FILE", "");
+                } else {
+                    let ui = Ui::from_core(core);
+                    match stop::check_target(core, &ui, target) {
+                        Ok(checked) => {
+                            let banner =
+                                format_signal_line(&stop::confirm_banner(&checked.display_name));
+                            write_target_line("TX_ARM_FILE", target, &banner);
+                        }
+                        Err(error) => {
+                            write_optional_env_file("TX_ARM_FILE", "");
+                            let needs_you = active().glyphs.needs_you;
+                            let notice = format_signal_line(&format!("{needs_you}  {error}"));
+                            write_target_line("TX_KILL_NOTICE_FILE", target, &notice);
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            "confirm" => {
+                let target = argv.get(1).map_or("", String::as_str);
+                let armed = take_armed_target();
+                write_optional_env_file("TX_KILL_NOTICE_FILE", "");
+                if !target.is_empty() && armed == target {
+                    let ui = Ui::from_core(core);
+                    if let Err(error) = stop::stop_session(core, &ui, target) {
+                        let needs_you = active().glyphs.needs_you;
+                        let notice = format_signal_line(&format!("{needs_you}  {error}"));
+                        write_target_line("TX_KILL_NOTICE_FILE", target, &notice);
+                    }
+                }
+                Ok(0)
+            }
+            _ => {
+                let _ = writeln!(io.stderr, "usage: tx {}", self.usage());
+                Ok(2)
+            }
         }
-        let searching = std::env::var("FZF_PROMPT").is_ok_and(|prompt| prompt == SEARCH_PROMPT);
-        let message_hint = Messenger::from_core(core).key_hint();
-        writeln!(io.stdout, "{}", picker_keys::esc(searching, message_hint))
-            .map_err(|e| VerbError::Failed(format!("write: {e}")))?;
-        Ok(0)
     }
 }
 
@@ -1209,7 +1307,12 @@ mod tests {
 
     #[test]
     fn parse_pick_accepts_query_client_and_pane() {
-        let words = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+        let words = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(parse_pick(&words(&[])), Some(PickOptions::default()));
         assert_eq!(
             parse_pick(&words(&[
@@ -1239,15 +1342,20 @@ mod tests {
         let theme = active();
         let accent_ansi = theme.ansi_fg(Role::Accent);
         let fg_ansi = theme.ansi_fg(Role::Text);
-        let signal_ansi = theme.ansi_fg(Role::Signal);
-        let needs_you = theme.glyphs.needs_you;
         let armed = r#"{ IFS= read -r _a < "$TX_ARM_FILE"; [ -n "$_a" ] && [ "$_a" = {1} ]; }"#;
+        let disarm = r#": >"$TX_ARM_FILE"; : >"$TX_KILL_NOTICE_FILE""#;
         let header = format!(
-            "if {armed}; then printf '{signal_ansi}\x1b[1m {needs_you}  Kill \"%s\"? [ctrl-y/N]\x1b[0m\\n' {{1}}; else : >\"$TX_ARM_FILE\"; printf '{accent_ansi}\x1b[1m%s\x1b[0m {fg_ansi}\x1b[1m%s\x1b[0m\\n' {{1}} {{2}}; fi; {chips}; printf '%s' '{HEADER}'"
+            "if {{ IFS= read -r _a && IFS= read -r _m; }} < \"$TX_ARM_FILE\" && [ -n \"$_a\" ] && [ \"$_a\" = {{1}} ]; then \
+             printf '%s\\n' \"$_m\"; \
+             else : >\"$TX_ARM_FILE\"; \
+             if {{ IFS= read -r _n && IFS= read -r _m; }} < \"$TX_KILL_NOTICE_FILE\" && [ -n \"$_n\" ] && [ \"$_n\" = {{1}} ]; then \
+             printf '%s\\n' \"$_m\"; \
+             else : >\"$TX_KILL_NOTICE_FILE\"; \
+             printf '{accent_ansi}\x1b[1m%s\x1b[0m {fg_ansi}\x1b[1m%s\x1b[0m\\n' {{1}} {{2}}; fi; fi; {chips}; printf '%s' '{HEADER}'"
         );
         let unbind = toggle_normal_keys("unbind");
         let search = format!(
-            "change-prompt(  / )+{unbind}+execute-silent(: >\"$TX_ARM_FILE\")+transform-header({header})+change-footer:{}",
+            "change-prompt(  / )+{unbind}+execute-silent({disarm})+transform-header({header})+change-footer:{}",
             search_footer(ALL.message_hint)
         );
         let mut expected: Vec<String> = vec![
@@ -1298,12 +1406,12 @@ mod tests {
                 "--bind=t:execute({tx} ui _popup '/dev/ttys1' 60% 4 C tag _edit-tag {{1}})+{reload}"
             ),
             format!(
-                "--bind=d:execute-silent(printf '%s' {{1}} >\"$TX_ARM_FILE\")+transform-header({header})"
+                "--bind=d:execute-silent({own} _picker-key arm {{1}})+transform-header({header})"
             ),
             format!(
-                "--bind=ctrl-y:execute-silent({armed} && {tx} kill {{1}} >/dev/null 2>&1; : >\"$TX_ARM_FILE\")+{reload}+transform-header({header})"
+                "--bind=ctrl-y:execute-silent({armed} && {own} _picker-key confirm {{1}}; : >\"$TX_ARM_FILE\")+{reload}+transform-header({header})"
             ),
-            format!("--bind=n:execute-silent(: >\"$TX_ARM_FILE\")+transform-header({header})"),
+            format!("--bind=n:execute-silent({disarm})+transform-header({header})"),
             "--bind=j:down,k:up,g:first,G:last,q:abort".into(),
             "--bind=ctrl-d:half-page-down,ctrl-u:half-page-up".into(),
             format!("--bind=/:{search}"),
@@ -1358,7 +1466,8 @@ mod tests {
     fn fzf_args_without_kill_ignores_d_and_ctrl_y() {
         let actual = args(Binds { kill: false, ..ALL });
         assert!(actual.contains(&"--bind=d:ignore,ctrl-y:ignore".to_owned()));
-        assert!(!actual.iter().any(|arg| arg.contains("/s kill ")));
+        assert!(!actual.iter().any(|arg| arg.contains("_picker-key arm")));
+        assert!(!actual.iter().any(|arg| arg.contains("_picker-key confirm")));
         assert_eq!(actual.len(), args(ALL).len() - 1);
         for key in ["ctrl-t", "t", "n", "ctrl-r"] {
             assert!(bind_of(&actual, key).is_some(), "{key}");
@@ -1440,6 +1549,9 @@ mod tests {
             .unwrap();
         assert!(header.contains("○ local"), "{header}");
         assert!(header.contains("● vps-wiktor"), "{header}");
-        assert!(header.contains("NAME               HOST        LOCATION"), "{header}");
+        assert!(
+            header.contains("NAME               HOST        LOCATION"),
+            "{header}"
+        );
     }
 }

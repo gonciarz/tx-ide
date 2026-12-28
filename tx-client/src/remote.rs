@@ -486,6 +486,32 @@ pub fn upsert_host_cache_agent(
     write_host_cache(&directory, &cache)
 }
 
+/// Marks a cached remote agent as ended in `<cache>/remotes/<host>.json` when present so picker
+/// reloads and timeline refreshes reflect an explicit stop without waiting for the next sync.
+pub fn mark_cached_agent_ended(
+    core: &TxCore,
+    host_name: &str,
+    agent_id: &AgentId,
+    ended_at: f64,
+) -> io::Result<()> {
+    let Some(mut cache) = read_host_cache(core, host_name) else {
+        return Ok(());
+    };
+    let Some(entry) = cache
+        .agents
+        .iter_mut()
+        .find(|candidate| candidate.agent.id == *agent_id)
+    else {
+        return Ok(());
+    };
+    entry.agent.state = tx_core::LlmEngineState::Ended;
+    entry.agent.ended_at = Some(ended_at);
+    entry.agent.last_modified_at = ended_at;
+    entry.agent.waiting_on = None;
+    cache.fetched_at = tx_core::events::now();
+    write_host_cache(&cache_directory(core), &cache)
+}
+
 /// Reads `<cache>/remotes/<host>/artifacts-state.json` if present and valid.
 pub fn read_artifacts_mirror_state(core: &TxCore, host: &str) -> Option<RemoteArtifactsMirrorState> {
     let path = remote_artifacts_state_path(core, host);
@@ -1738,5 +1764,21 @@ mod tests {
         write_artifacts_mirror_state(&core, "vps", &state).unwrap();
         remove_host_cache(&cache_directory(&core), "vps");
         assert!(!host_directory(&core, "vps").exists());
+    }
+
+    #[test]
+    fn mark_cached_agent_ended_updates_state_and_ended_at() {
+        let temporary = tempfile::tempdir().unwrap();
+        let core = test_core(&temporary, "vps");
+        let agent = sample_agent("agent-1", "worker", &["dev"]);
+        upsert_host_cache_agent(&core, "vps", "example.host", "remote:vps", agent.clone()).unwrap();
+
+        mark_cached_agent_ended(&core, "vps", &agent.id, 999.0).unwrap();
+        let cache = read_host_cache(&core, "vps").unwrap();
+        assert_eq!(cache.agents.len(), 1);
+        assert_eq!(cache.agents[0].agent.state, tx_core::LlmEngineState::Ended);
+        assert_eq!(cache.agents[0].agent.ended_at, Some(999.0));
+        assert_eq!(cache.agents[0].agent.last_modified_at, 999.0);
+        assert!(cache.agents[0].agent.waiting_on.is_none());
     }
 }

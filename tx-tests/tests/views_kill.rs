@@ -101,11 +101,31 @@ fn prefix_x_closes_a_shell_process_after_confirming() {
     attach_outer_client(&cli, "qa-shell");
     press_prefix_x(&cli, "qa-shell");
     assert!(
-        cli.wait_for(5, || outer_screen(&cli).contains("kill \"qa-shell\"")),
+        cli.wait_for(5, || {
+            outer_screen(&cli).contains("Kill \"qa-shell\"? [ctrl-y/N]")
+        }),
         "no confirmation prompt: {}",
         outer_screen(&cli)
     );
+    // Plain `y` cancels and leaves the session running.
     outer_send_keys(&cli, "y");
+    assert!(
+        cli.wait_for(5, || !outer_screen(&cli).contains("Kill \"qa-shell\"?")),
+        "popup did not close on y: {}",
+        outer_screen(&cli)
+    );
+    assert!(has_session(&cli, "qa-shell"), "plain y closed the session");
+
+    // Ctrl-Y confirms and stops the session.
+    press_prefix_x(&cli, "qa-shell");
+    assert!(
+        cli.wait_for(5, || {
+            outer_screen(&cli).contains("Kill \"qa-shell\"? [ctrl-y/N]")
+        }),
+        "no confirmation prompt: {}",
+        outer_screen(&cli)
+    );
+    outer_send_keys(&cli, "C-y");
     assert!(
         cli.wait_for(5, || !has_session(&cli, "qa-shell")),
         "the shell process is still there: {}",
@@ -148,11 +168,18 @@ fn prefix_x_shows_why_a_remote_agent_did_not_stop_until_dismissed() {
     );
     outer_send_keys(&cli, "X");
     assert!(
-        cli.wait_for(5, || outer_screen(&cli).contains("kill \"worker@rbox\"")),
+        cli.wait_for(5, || {
+            outer_screen(&cli).contains("Kill \"rbox:worker\"? [ctrl-y/N]")
+        }),
         "no confirmation prompt: {}",
         outer_screen(&cli)
     );
-    outer_send_keys(&cli, "y");
+    outer_send_keys(&cli, "C-y");
+    assert!(
+        cli.wait_for(5, || !outer_screen(&cli).contains("Kill \"rbox:worker\"?")),
+        "popup did not close after Ctrl-Y: {}",
+        outer_screen(&cli)
+    );
     outer_send_keys(&cli, "typed");
     assert!(
         cli.wait_for(2, || outer_screen(&cli).contains("typed")),
@@ -198,7 +225,60 @@ fn prefix_x_refuses_the_home_view() {
         "no refusal shown: {}",
         outer_screen(&cli)
     );
-    outer_send_keys(&cli, "y");
+    outer_send_keys(&cli, "C-y");
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(has_session(&cli, "home"), "the home view was closed");
+}
+
+#[test]
+fn prefix_x_refuses_tx_assistant_local_and_remote_proxy() {
+    tx_tests::require_tmux!();
+    let cli = Cli::shipped();
+    installed_server(&cli);
+    cli.create("tx-assistant");
+    attach_outer_client(&cli, "tx-assistant");
+    press_prefix_x(&cli, "tx-assistant");
+    assert!(
+        cli.wait_for(5, || outer_screen(&cli).contains("is guarded")),
+        "no refusal shown for tx-assistant: {}",
+        outer_screen(&cli)
+    );
+    outer_send_keys(&cli, "C-y");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_ne!(
+        state_of(&cli, "tx-assistant"),
+        "ended",
+        "tx-assistant was stopped"
+    );
+
+    cli.tmux_out(&["new-session", "-d", "-s", "tx-assistant@rbox", "sleep", "60"]);
+    for (option, value) in [
+        ("@tx-view", "1"),
+        ("@tx-view-kind", "remote"),
+        ("@tx-remote-host", "rbox"),
+        ("@tx-remote-agent", "tx-assistant"),
+        ("@tx-remote-agent-id", "ra1"),
+    ] {
+        cli.tmux_out(&["set-option", "-t", "=tx-assistant@rbox:", option, value]);
+    }
+    cli.tmux_out(&["switch-client", "-t", "=tx-assistant@rbox"]);
+    assert!(
+        cli.wait_for(5, || cli
+            .tmux_out(&["list-clients", "-F", "#{client_session}"])
+            .lines()
+            .any(|line| line == "tx-assistant@rbox")),
+        "client did not switch to remote assistant proxy"
+    );
+    press_prefix_x(&cli, "tx-assistant@rbox");
+    assert!(
+        cli.wait_for(5, || outer_screen(&cli).contains("is guarded")),
+        "no refusal shown for remote tx-assistant proxy: {}",
+        outer_screen(&cli)
+    );
+    outer_send_keys(&cli, "C-y");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(
+        has_session(&cli, "tx-assistant@rbox"),
+        "remote tx-assistant proxy was closed"
+    );
 }

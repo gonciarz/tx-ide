@@ -1,53 +1,9 @@
 #!/usr/bin/env bash
-# prefix+X: confirm, then `tx kill` the session in the active pane, tmux-native style.
-# Mirrors the stock prefix+x / prefix+& UX (a `confirm-before` status-line prompt). Agents and
-# other processes end the same way: `tx kill` kills the tmux session, and for an agent marks its record
-# ended first — never a raw `kill-session` that would leave the store stale (COMMON.md).
-#
-# Target: the session attached INSIDE the pane when it hosts a nested `tmux attach`
-# (the same pane→client join the border label uses), else the outer session itself
-# (a direct foreground attach). Views are protected.
-#
-# The prompt shows the store-owned DISPLAY name (a PROCESS is tmux-named by its id);
-# the kill targets the tmux name, which `tx kill` resolves either way.
+# prefix+X: resolve the session in the active pane, enforce guarded sessions, confirm with
+# Ctrl-Y, and stop through `tx kill` (the shared session-stopping path).
 set -eu
 
-TX="$(tmux show-option -gv @tx-bin) $(tmux show-option -gv @tx-arguments)"
-
-pane_id="${1:-}"
-outer="${2:-}"
-# The terminal that pressed the key: its prompt and messages go there, not to another screen.
-client="${3:-}"
-[[ -z "$pane_id" || -z "$outer" ]] && exit 0
-
-# The pane's tty is the nested client's tty.
-pane_tty=$(tmux display-message -p -t "$pane_id" '#{pane_tty}' 2>/dev/null) || exit 0
-inner=$(tmux list-clients -F '#{client_tty} #{client_session}' 2>/dev/null |
-  awk -v t="$pane_tty" '$1==t {print $2; exit}')
-
-target="${inner:-$outer}"
-
-kind=$(tmux show-options -vqt "$target" @tx-view-kind 2>/dev/null) || kind=""
-if [[ "$kind" == home || "$kind" == layout || "$kind" == tutor ]]; then
-  tmux display-message ${client:+-c "$client"} "tx: '$target' is a view. Use tx ui view close to close it."
-  exit 0
-fi
-
-# Display name from the record (@tx-id → `_pane-info` line 1); the raw tmux name for a program,
-# or when `_pane-info` is unavailable (the `labels` plugin is off) or prints nothing.
-name="$target"
-tx_id=$(tmux show-options -vqt "$target" @tx-id 2>/dev/null) || tx_id=""
-if [[ -n "$tx_id" ]]; then
-  resolved=""
-  # shellcheck disable=SC2086 # TX is a command plus its directory flags
-  IFS= read -r resolved < <($TX _pane-info "$tx_id" 2>/dev/null) || true
-  if [[ -n "$resolved" ]]; then
-    name="$resolved"
-  fi
-fi
-
-# Silence successful kills, and treat `n` as cancellation. `-b`: a remote host may take long to
-# answer, and the terminal must take keys meanwhile. An error opens in this pane and stays
-# until it is dismissed with q.
-tmux confirm-before ${client:+-t "$client"} -p "kill \"$name\"? (y/n)" \
-  "run-shell -b -t '$pane_id' \"$TX kill '$target' 2>&1 >/dev/null\"" || true
+TX_BIN="$(tmux show-option -gv @tx-bin)"
+TX_ARGS="$(tmux show-option -gv @tx-arguments)"
+# shellcheck disable=SC2086 # @tx-arguments is the directory flags written by `tx update`
+exec "$TX_BIN" $TX_ARGS _kill-pane "${1:-}" "${2:-}" "${3:-}"

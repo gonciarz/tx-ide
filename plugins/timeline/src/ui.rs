@@ -1038,7 +1038,9 @@ fn draw_footer(app: &App, buffer: &mut Buffer, rect: Rect) {
         return;
     }
     let theme = active();
-    let status_style = if app.notice.is_some() {
+    let status_style = if app.confirm_stop.is_some() {
+        theme.bold(Role::Signal)
+    } else if app.notice.is_some() {
         theme.style(Role::Failed)
     } else if app.status.is_some() {
         theme.style(Role::Working)
@@ -1122,6 +1124,7 @@ mod tests {
             waiting: false,
             waiting_on: None,
             sys: false,
+            guarded: false,
             live: true,
             attached,
             kill: None,
@@ -1361,6 +1364,7 @@ mod tests {
             waiting: false,
             waiting_on: None,
             sys: false,
+            guarded: false,
             live,
             attached: false,
             kill: (!live).then_some(5.0),
@@ -1487,6 +1491,7 @@ mod tests {
             waiting: false,
             waiting_on: None,
             sys: false,
+            guarded: false,
             live: true,
             attached: false,
             kill: None,

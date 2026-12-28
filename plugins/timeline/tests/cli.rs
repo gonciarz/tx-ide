@@ -276,3 +276,293 @@ fn peek_m_and_shift_m_send_messages_to_the_focused_agent() {
         "Enter/i must not enter live mode"
     );
 }
+
+struct TimelineSession<'a> {
+    cli: &'a Cli,
+    name: &'static str,
+}
+
+impl<'a> TimelineSession<'a> {
+    fn start_with_path(cli: &'a Cli, name: &'static str, path: Option<&str>) -> Self {
+        let prefix = match path {
+            Some(path) => format!("env PATH='{path}' "),
+            None => String::new(),
+        };
+        let command = format!(
+            "{prefix}{} {} timeline",
+            tx_tests::tx_bin().display(),
+            cli.arguments()
+        );
+        let started = cli.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            name,
+            "-x",
+            "140",
+            "-y",
+            "30",
+            &command,
+        ]);
+        assert!(started.status.success());
+        let session = Self { cli, name };
+        session.shows("d ^y kill");
+        session
+    }
+
+    fn start(cli: &'a Cli, name: &'static str) -> Self {
+        Self::start_with_path(cli, name, None)
+    }
+
+    fn screen(&self) -> String {
+        self.cli
+            .tmux_out(&["capture-pane", "-p", "-t", &format!("={}:", self.name)])
+    }
+
+    fn shows(&self, text: &str) {
+        let shown = self.cli.wait_for(10, || self.screen().contains(text));
+        assert!(shown, "timeline never showed {text:?}:\n{}", self.screen());
+    }
+
+    fn press(&self, key: &str) {
+        self.cli
+            .tmux(&["send-keys", "-t", &format!("={}:", self.name), key]);
+    }
+
+    fn paste(&self, text: &str) {
+        self.cli.tmux(&["set-buffer", text]);
+        self.cli
+            .tmux(&["paste-buffer", "-p", "-t", &format!("={}:", self.name)]);
+    }
+}
+
+#[test]
+fn timeline_d_guards_assistant_ignores_paste_and_stops_local_agent_with_ctrl_y() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["timeline"]);
+    cli.create_fake("worker");
+    cli.create_fake("tx-assistant");
+
+    let timeline = TimelineSession::start(&cli, "TlStop");
+    timeline.shows("worker");
+    timeline.shows("tx-assistant");
+
+    // Navigate cursor to `worker` using `/` search so order is deterministic.
+    timeline.press("/");
+    timeline.press("worker");
+    timeline.press("Enter");
+    timeline.shows("worker");
+
+    // Pasting text with `d` and `y` must not stop the lane.
+    timeline.paste("hey buddy");
+    timeline.press("d");
+    timeline.shows("Kill \"worker\"? [ctrl-y/N]");
+    timeline.press("y");
+    assert_ne!(tx_tests::state_of(&cli, "worker"), "ended");
+
+    // Pressing `d` then `Ctrl-Y` stops `worker` and keeps its record for respawn.
+    timeline.press("d");
+    timeline.shows("Kill \"worker\"? [ctrl-y/N]");
+    timeline.press("C-y");
+    assert!(
+        cli.wait_for(10, || tx_tests::state_of(&cli, "worker") == "ended"),
+        "worker was not stopped:\n{}",
+        timeline.screen()
+    );
+    timeline.shows("Stopped \"worker\"");
+    cli.ok(&["respawn", "worker"]);
+    assert_ne!(tx_tests::state_of(&cli, "worker"), "ended");
+
+    // Clear search and move to `tx-assistant`: `d` refuses and never arms.
+    timeline.press("Escape");
+    timeline.press("/");
+    timeline.press("tx-assistant");
+    timeline.press("Enter");
+    timeline.press("d");
+    timeline.shows("is guarded");
+    timeline.press("C-y");
+    assert_ne!(tx_tests::state_of(&cli, "tx-assistant"), "ended");
+}
+
+#[test]
+fn timeline_d_stops_remote_agent_and_refuses_remote_assistant() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["timeline", "remote"]);
+    cli.write_yaml("remotes:\n  rbox: { ssh: rbox.example }\n");
+    cli.create_fake("local-anchor");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let epoch_ms = ((now - 600.0) * 1000.0) as i64;
+    let remote_worker = serde_json::json!({
+        "version": 2,
+        "id": "rw1",
+        "name": "rworker",
+        "engine": "claude",
+        "working_directory": "/repo",
+        "roles": [],
+        "state": "idle",
+        "created_at": now - 300.0,
+        "last_modified_at": now - 10.0,
+        "tags": ["work"]
+    });
+    let remote_assistant = serde_json::json!({
+        "version": 2,
+        "id": "ra1",
+        "name": "tx-assistant",
+        "engine": "claude",
+        "working_directory": "/repo",
+        "roles": [],
+        "definition": { "agent": "tx-assistant" },
+        "state": "idle",
+        "created_at": now - 300.0,
+        "last_modified_at": now - 20.0,
+        "tags": ["tx-system"]
+    });
+    let cache_dir = cli.state().join("remotes");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("rbox.json"),
+        serde_json::json!({
+            "host": "rbox",
+            "ssh": "rbox.example",
+            "fetched_at": now,
+            "agents": [
+                {
+                    "host": "rbox",
+                    "target": "rbox:rworker",
+                    "remote_tag": "remote:rbox",
+                    "agent": remote_worker,
+                },
+                {
+                    "host": "rbox",
+                    "target": "rbox:tx-assistant",
+                    "remote_tag": "remote:rbox",
+                    "agent": remote_assistant,
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cache_dir.join("rbox-timeline.json"),
+        serde_json::json!({
+            "epoch_ms": epoch_ms,
+            "t1": 10.0,
+            "days": [],
+            "groups": [
+                { "k": "work", "color": "#ff8787" },
+                { "k": "tx-system", "color": "#87afff" }
+            ],
+            "sessions": [
+                {
+                    "sid": "rw1",
+                    "id": "rworker",
+                    "g": "work",
+                    "meta": "claude · idle · 1 msgs",
+                    "blurb": "hi",
+                    "state": "idle",
+                    "sys": 0,
+                    "live": 1,
+                    "kill": null,
+                    "a": 5.0,
+                    "b": 10.0,
+                    "segs": [[5.0, 10.0]],
+                    "fsegs": [[5.0, 10.0]],
+                    "ev": []
+                },
+                {
+                    "sid": "ra1",
+                    "id": "tx-assistant",
+                    "g": "tx-system",
+                    "meta": "claude · idle · 1 msgs",
+                    "blurb": "hi",
+                    "state": "idle",
+                    "sys": 1,
+                    "live": 1,
+                    "kill": null,
+                    "a": 5.0,
+                    "b": 10.0,
+                    "segs": [[5.0, 10.0]],
+                    "fsegs": [[5.0, 10.0]],
+                    "ev": []
+                }
+            ],
+            "edges": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Open a local proxy for `rbox:rworker` to verify it closes when stopped from timeline.
+    cli.tmux_out(&["new-session", "-d", "-s", "rworker@rbox", "sleep", "60"]);
+    for (option, value) in [
+        ("@tx-view", "1"),
+        ("@tx-view-kind", "remote"),
+        ("@tx-remote-host", "rbox"),
+        ("@tx-remote-agent", "rworker"),
+        ("@tx-remote-agent-id", "rw1"),
+    ] {
+        cli.tmux_out(&["set-option", "-t", "=rworker@rbox:", option, value]);
+    }
+
+    let stops_file = cli.state().join("timeline-remote-stops");
+    let path = cli.shim_path(&[(
+        "ssh",
+        &format!(
+            r#"case "$*" in
+  *"-O check"*|*tx_program=*) exit 1 ;;
+  *show*) echo '{remote_worker}' ;;
+  *stop*) echo "$*" >> '{}'; exit 0 ;;
+esac"#,
+            stops_file.display()
+        ),
+    )]);
+    cli.tmux_out(&["set-environment", "-g", "PATH", &path]);
+
+    let timeline = TimelineSession::start_with_path(&cli, "TlRemote", Some(&path));
+    timeline.shows("rworker");
+
+    // Remote tx-assistant is refused before SSH runs.
+    timeline.press("/");
+    timeline.press("rbox:tx-assistant");
+    timeline.press("Enter");
+    timeline.press("d");
+    timeline.shows("is guarded");
+    timeline.press("C-y");
+    assert!(
+        std::fs::read_to_string(&stops_file)
+            .unwrap_or_default()
+            .is_empty(),
+        "guarded remote assistant triggered ssh stop"
+    );
+
+    // Remote worker stops on d then Ctrl-Y and closes its local proxy.
+    timeline.press("Escape");
+    timeline.press("/");
+    timeline.press("rbox:rworker");
+    timeline.press("Enter");
+    timeline.press("d");
+    timeline.shows("Kill \"rbox:rworker\"? [ctrl-y/N]");
+    timeline.press("C-y");
+    assert!(
+        cli.wait_for(10, || {
+            std::fs::read_to_string(&stops_file).is_ok_and(|content| content.contains("rw1"))
+        }),
+        "remote stop never ran:\n{}",
+        timeline.screen()
+    );
+    assert!(
+        cli.wait_for(10, || !cli
+            .tmux(&["has-session", "-t", "=rworker@rbox"])
+            .status
+            .success()),
+        "proxy session stayed open after timeline stop"
+    );
+    timeline.shows("Stopped \"rbox:rworker\"");
+}

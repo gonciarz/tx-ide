@@ -118,6 +118,7 @@ pub struct Lane {
     pub waiting: bool,
     pub waiting_on: Option<WaitingOn>,
     pub sys: bool,
+    pub guarded: bool,
     pub live: bool,
     pub attached: bool,
     pub kill: Option<f64>,
@@ -497,6 +498,7 @@ impl Payload {
                 waiting,
                 waiting_on,
                 sys: session.get("sys").and_then(Value::as_u64) == Some(1),
+                guarded: tx_client::stop::is_assistant_name(remote_name),
                 live: session.get("live").and_then(Value::as_u64) == Some(1),
                 attached: false,
                 kill,
@@ -591,8 +593,13 @@ impl Payload {
                     lane.parent_sid = Some(scoped);
                 }
             }
+            lane.guarded |= tx_client::stop::is_assistant_agent(agent);
             lane.live = agent.state != LlmEngineState::Ended;
             lane.state = agent.state.as_str().to_owned();
+            if !lane.live && lane.kill.is_none() {
+                let ended_at = agent.ended_at.unwrap_or(agent.last_modified_at);
+                lane.kill = Some(round2((ended_at - epoch) / 60.0));
+            }
             lane.waiting = lane.live && agent.needs_operator();
             lane.waiting_on = (agent.state == LlmEngineState::Waiting)
                 .then_some(agent.waiting_on)
@@ -1375,6 +1382,7 @@ impl Builder {
                 waiting,
                 waiting_on,
                 sys: tags.contains(SYSTEM_GROUP),
+                guarded: records.iter().any(tx_client::stop::is_assistant_agent),
                 live,
                 attached: false,
                 kill: kill.map(|at| round2(minutes(at))),
@@ -1622,6 +1630,7 @@ mod tests {
                 waiting: false,
                 waiting_on: None,
                 sys: false,
+                guarded: false,
                 live: true,
                 attached: false,
                 kill: None,
@@ -1664,6 +1673,7 @@ mod tests {
                 waiting: false,
                 waiting_on: Some(WaitingOn::new(1, 0)),
                 sys: false,
+                guarded: false,
                 live: true,
                 attached: false,
                 kill: None,

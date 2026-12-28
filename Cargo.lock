@@ -2127,6 +2127,7 @@ dependencies = [
 name = "tx-kill"
 version = "0.3.1"
 dependencies = [
+ "serde_json",
  "tempfile",
  "tx-client",
  "tx-core",

@@ -8,9 +8,17 @@ settings:
 
 verbs:
   - name: kill
-    usage: "kill <name>   stop a process or close a view (prefix+X only stops processes)"
+    usage: "kill <name>   stop a process or agent through the shared guarded path"
     bin: tx-kill
     args: [kill]
+  - name: _kill-pane
+    usage: "_kill-pane <pane_id> <outer> [<client>]   prefix+X: check guards and confirm before stopping (internal)"
+    bin: tx-kill
+    args: [_kill-pane]
+  - name: _kill-confirm
+    usage: "_kill-confirm <target> <display_name> <pane_id>   confirm stopping a session with Ctrl-Y (internal)"
+    bin: tx-kill
+    args: [_kill-confirm]
 
 resources:
   - keys/kill.tmux

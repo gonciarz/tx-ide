@@ -392,6 +392,121 @@ fn only_ctrl_y_confirms_a_kill() {
         cli.wait_for(10, || !runs(&cli, "inner")),
         "ctrl-y did not kill"
     );
+    // The record stays intact so `tx respawn` still works.
+    cli.ok(&["respawn", "inner"]);
+    assert!(runs(&cli, "inner"));
+}
+
+#[test]
+fn d_refuses_guarded_tx_assistant_and_stops_remote_agents() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["kill", "picker", "remote"]);
+    cli.write_yaml("remotes:\n  rbox: { ssh: rbox.example }\n");
+    cli.create_fake("tx-assistant");
+
+    let remote_worker = serde_json::json!({
+        "version": 2,
+        "id": "r1",
+        "name": "worker",
+        "engine": "claude",
+        "working_directory": "/repo",
+        "roles": [],
+        "state": "idle",
+        "created_at": 10.0,
+        "last_modified_at": 10.0,
+        "tags": []
+    });
+    let cache_dir = cli.state().join("remotes");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        cache_dir.join("rbox.json"),
+        serde_json::json!({
+            "host": "rbox",
+            "ssh": "rbox.example",
+            "fetched_at": 100.0,
+            "agents": [{
+                "host": "rbox",
+                "target": "rbox:worker",
+                "remote_tag": "remote:rbox",
+                "agent": remote_worker,
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let stops_file = cli.state().join("remote-stops");
+    let path = cli.shim_path(&[(
+        "ssh",
+        &format!(
+            r#"case "$*" in
+  *"-O check"*|*tx_program=*) exit 1 ;;
+  *show*) echo '{remote_worker}' ;;
+  *stop*) echo "$*" >> '{}'; exit 0 ;;
+esac"#,
+            stops_file.display()
+        ),
+    )]);
+    cli.tmux_out(&["set-environment", "-g", "PATH", &path]);
+
+    let pick = format!(
+        "env PATH='{path}' {} {} pick",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "GuardPicker",
+            "-x",
+            "160",
+            "-y",
+            "30",
+            &pick,
+        ])
+        .status
+        .success()
+    );
+    let picker = PickerSession {
+        cli: &cli,
+        name: "GuardPicker",
+    };
+    picker.shows("NORMAL");
+    picker.shows("tx-assistant");
+    picker.shows("worker");
+
+    // Highlight `tx-assistant` (newest activity: local fake agent was created now).
+    picker.press("d");
+    picker.shows("is guarded");
+    picker.press("C-y");
+    assert!(runs(&cli, "tx-assistant"), "tx-assistant must not be stopped");
+
+    // Move to `rbox:worker` (notice clears) and stop it with d then Ctrl-Y.
+    picker.press("j");
+    picker.hides("is guarded");
+    picker.press("d");
+    picker.shows("Kill \"rbox:worker\"? [ctrl-y/N]");
+    picker.press("C-y");
+    assert!(
+        cli.wait_for(10, || {
+            std::fs::read_to_string(&stops_file)
+                .is_ok_and(|content| content.contains("r1"))
+        }),
+        "remote stop never ran; screen:\n{}",
+        picker.screen()
+    );
+    assert!(
+        cli.wait_for(10, || !picker.screen().contains("rbox:worker")),
+        "stopped remote worker stayed in picker:\n{}",
+        picker.screen()
+    );
+    assert!(runs(&cli, "tx-assistant"));
 }
 
 /// The picker reloads its list every second.

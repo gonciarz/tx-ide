@@ -293,10 +293,12 @@ Tier `core`; its program is `tx-labels` (`plugins/labels/plugin.yaml`). The
 fragment asks `_label-program` once, when the server's configuration loads, and has tmux run that
 program for the border label directly, not through `tx`.
 
-**`kill`**: `kill <name>` stops an agent through core, closes a program or closes a view by name.
-Given the local proxy of a remote agent, it stops the agent on its host.
-Prefix+X asks for confirmation before stopping the active process and protects views. An error
-stays in the pane until you press `q`.
+**`kill`**: `kill <name>` stops a local or remote agent (keeping its record so `tx respawn` still
+works) or closes a managed process by name, enforcing the shared guard policy that protects
+attachable views (`home`, `layout`, `tutor`) and `tx-assistant` (local or remote). Given the local
+proxy of a remote agent, it stops the agent on its host and closes the proxy. Prefix+X checks the
+same guards, confirms with Ctrl-Y in a compact popup (so pasted text cannot stop a session), and
+runs `tx kill` in the background; an error stays in the pane until you press `q`.
 Tier `core`; its program is `tx-kill`.
 
 **`nuke`**: `nuke` starts the IDE again from scratch: every running agent is stopped through
@@ -311,8 +313,10 @@ Tier `ui` (it requires `ui`); its program is `tx-nuke`.
 
 **`picker`**: `pick` is the fzf process picker on prefix+t. It lists running agents and other programs,
 newest activity first, with vim-style normal and search modes, a roles panel on TAB and Ctrl-T to
-tag. `d` arms a kill of the highlighted row and Ctrl-Y confirms it: pasted text reaches the picker as
-key presses, and ordinary text holds no Ctrl-Y. Enter attaches the pick where the picker was opened
+tag. `d` arms a kill of the highlighted row and Ctrl-Y confirms it through the same shared guarded
+stop path as prefix+X and the timeline (refusing guarded sessions such as `tx-assistant`, keeping
+agent records for `tx respawn`, and stopping local or remote agents alike): pasted text reaches the
+picker as key presses, and ordinary text holds no Ctrl-Y. Enter attaches the pick where the picker was opened
 (nested into the launching view's pane, else the terminal switched to it). As on a timeline lane, f
 focuses the pane already showing it, a
 picks a pane to attach it into, p opens it in a full-screen popup, m writes it a message and M
@@ -388,7 +392,9 @@ markers; `timeline health` prints, per agent record, what the timeline can read 
 agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
 `timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup. The number left of each row is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
+popup, and d arms a stop of the highlighted live agent (Ctrl-Y confirms through the same shared
+guarded stop path as the picker and prefix+X; guarded sessions such as `tx-assistant`, ended lanes,
+and pasted text never stop an agent). The number left of each row is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
 the first or last row, and Esc clears it. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is
 kept per `--key`. On a session, J/K past the first or last place in its group move it and the
 sessions nested under it to the group above or below: its group tag changes, and so does a

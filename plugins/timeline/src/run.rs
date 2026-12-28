@@ -258,8 +258,8 @@ fn event_loop(
             let mut operator = is_input(&event);
             dispatch(app, terminal, event, &mut last_wheel_zoom)?;
             // drain what arrived in the same burst (wheel notches, drag moves), but only up to a
-            // move to another group: what follows acts on its outcome
-            while app.regroup.is_none() && event::poll(Duration::ZERO)? {
+            // move to another group or a confirmed stop: what follows acts on its outcome
+            while app.regroup.is_none() && app.stop_lane.is_none() && event::poll(Duration::ZERO)? {
                 let event = event::read()?;
                 operator |= is_input(&event);
                 dispatch(app, terminal, event, &mut last_wheel_zoom)?;
@@ -328,6 +328,23 @@ fn event_loop(
         }
         if let Some(index) = app.artifacts.take() {
             open_artifacts(app, index, core, tmux, resident, terminal)?;
+        }
+        if let Some(request) = app.stop_lane.take() {
+            if request.remote {
+                app.status = Some(format!("Stopping \"{}\"…", request.display_name));
+                terminal.draw(|frame| ui::render(app, frame))?;
+            }
+            match tx_client::stop::stop_session(core, tmux, &request.token) {
+                Ok(stopped) => {
+                    app.status = Some(format!("Stopped \"{}\"", stopped.display_name));
+                    next_tick = Instant::now();
+                }
+                Err(error) => {
+                    app.status = None;
+                    app.notice = Some(error.to_string());
+                }
+            }
+            dirty = true;
         }
         let tick_due = Instant::now() >= next_tick;
         let current_remote_fingerprint = tx_client::remote::cache_fingerprint(core);

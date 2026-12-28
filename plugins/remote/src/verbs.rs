@@ -1141,14 +1141,17 @@ fn stop_remote_agent(
     };
     let record = noted(core, host_name, ssh::show_agent(host_name, &host, agent))
         .map_err(|error| VerbError::Failed(error.to_string()))?;
-    if record.state == LlmEngineState::Ended {
+    let ended_at = if record.state == LlmEngineState::Ended {
         let _ = writeln!(io.stdout, "{}\tended", record.id);
+        record.ended_at.unwrap_or_else(tx_core::events::now)
     } else {
         let status = forward_verb(core, io, host_name, &host, &["stop", record.id.as_str()])?;
         if status != 0 {
             return Ok(status);
         }
-    }
+        tx_core::events::now()
+    };
+    let _ = tx_client::remote::mark_cached_agent_ended(core, host_name, &record.id, ended_at);
     proxy::close(&Ui::from_core(core), record.id.as_str());
     Ok(0)
 }

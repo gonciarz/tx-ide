@@ -27,6 +27,96 @@ fn kill_stops_and_reports() {
     cli.create_fake("a");
     assert_eq!(cli.ok(&["kill", "a"]), "Killed 'a'\n");
     assert_eq!(state_of(&cli, "a"), "ended");
+    // The record stays intact so `tx respawn` can bring the agent back.
+    cli.ok(&["respawn", "a"]);
+    assert_ne!(state_of(&cli, "a"), "ended");
+}
+
+#[test]
+fn kill_refuses_attachable_views() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["kill"]);
+    cli.create_fake("a");
+    for (name, kind) in [("home", "home"), ("work", "layout"), ("learn", "tutor")] {
+        assert!(
+            cli.tmux(&["new-session", "-d", "-s", name, "sleep", "60"])
+                .status
+                .success()
+        );
+        for (option, value) in [("@tx-view", "1"), ("@tx-view-kind", kind)] {
+            assert!(
+                cli.tmux(&["set-option", "-t", &format!("={name}:"), option, value])
+                    .status
+                    .success()
+            );
+        }
+        let output = cli.run(&["kill", name], &[], "");
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("is a view"), "{name}: {stderr:?}");
+        assert!(
+            cli.tmux(&["has-session", "-t", &format!("={name}")])
+                .status
+                .success(),
+            "{name} was closed"
+        );
+    }
+}
+
+#[test]
+fn kill_refuses_tx_assistant_local_renamed_and_remote() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let remote = RemoteHost::new("idle", "exit 0");
+    let assistant_id = remote.cli.create_fake("tx-assistant");
+    let output = remote.cli.run(&["kill", "tx-assistant"], &[], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("is guarded"),
+        "{output:?}"
+    );
+    assert_ne!(state_of(&remote.cli, "tx-assistant"), "ended");
+
+    // A renamed agent whose definition is `tx-assistant` is guarded too.
+    let renamed_id = remote.cli.create_fake("helper");
+    let record_path = tx_tests::record_path(&remote.cli, &renamed_id);
+    let mut record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+    record["definition"] = serde_json::json!({ "agent": "tx-assistant" });
+    std::fs::write(&record_path, record.to_string()).unwrap();
+    let renamed_output = remote.cli.run(&["kill", "helper"], &[], "");
+    assert_eq!(renamed_output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&renamed_output.stderr).contains("is guarded"),
+        "{renamed_output:?}"
+    );
+    assert_ne!(state_of(&remote.cli, "helper"), "ended");
+
+    // Remote `tx-assistant` (by target or proxy) is refused before SSH runs.
+    let remote_output = remote.kill("rbox:tx-assistant");
+    assert_eq!(remote_output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&remote_output.stderr).contains("is guarded"),
+        "{remote_output:?}"
+    );
+    remote.open_session(
+        "tx-assistant@rbox",
+        &[
+            ("@tx-remote-host", "rbox"),
+            ("@tx-remote-agent", "tx-assistant"),
+            ("@tx-remote-agent-id", "a-assistant"),
+        ],
+    );
+    let proxy_output = remote.kill("tx-assistant@rbox");
+    assert_eq!(proxy_output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&proxy_output.stderr).contains("is guarded"),
+        "{proxy_output:?}"
+    );
+    assert!(remote.has_session("tx-assistant@rbox"));
+    assert_eq!(remote.stops(), "");
+    assert!(!assistant_id.is_empty());
 }
 
 #[test]

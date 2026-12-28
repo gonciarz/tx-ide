@@ -15,6 +15,7 @@ use tx_client::message::{MessageAction, MessageBox, Messenger};
 use tx_client::settings::{Setting, Values, display, value_of};
 use tx_client::settings_panel::{Action, Panel};
 use tx_client::show::Show;
+use tx_client::stop;
 
 use super::identity::{IdentityStore, MAX_LEVEL, MIN_LEVEL};
 use super::model::{Edge, EdgeKind, Lane, Payload, SYSTEM_GROUP, saved_position};
@@ -65,6 +66,18 @@ impl RowItem {
     }
 }
 
+/// A pending or confirmed stop for a lane, carried between [`App`] and the event loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopRequest {
+    /// Local agent record id (for local lanes) or `<host>:<name>` (for remote lanes).
+    pub token: String,
+    /// Name shown in the confirmation banner and status feedback.
+    pub display_name: String,
+    /// Lane `sid`, used to disarm if a refresh removes or ends the lane.
+    pub sid: String,
+    pub remote: bool,
+}
+
 /// Where the last frame put things; mouse hits resolve against it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Geometry {
@@ -113,6 +126,10 @@ pub struct App {
     pub goto_peek: bool,
     /// `A` on a lane: the event loop opens that agent's artifacts popup, then clears it.
     pub artifacts: Option<usize>,
+    /// `d` on a lane armed a stop; only Ctrl-Y confirms it.
+    pub confirm_stop: Option<StopRequest>,
+    /// Confirmed stop for the event loop to execute through [`tx_client::stop::stop_session`].
+    pub stop_lane: Option<StopRequest>,
     /// A one-shot message for the status line (a failed jump); the next key clears it.
     pub notice: Option<String>,
     /// One-line confirmation shown in the status bar until the next key (e.g. `→ agent: sent`).
@@ -173,6 +190,8 @@ impl App {
             goto: None,
             goto_peek: false,
             artifacts: None,
+            confirm_stop: None,
+            stop_lane: None,
             notice,
             status: None,
             panel: None,
@@ -802,6 +821,24 @@ impl App {
             self.handle_search_key(key);
             return;
         }
+        if let Some(armed) = self.confirm_stop.take() {
+            if stop::is_confirm_key(key) {
+                self.stop_lane = Some(armed);
+                return;
+            }
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && matches!(
+                    key.code,
+                    KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up
+                )
+            {
+                // Fall through so cursor movement disarms and moves in one press, matching picker.
+            } else {
+                return;
+            }
+        }
         let count = self.count.take();
         if !key
             .modifiers
@@ -839,6 +876,9 @@ impl App {
             KeyCode::Char('a') => self.show_cursor_lane(Show::AttachTo),
             KeyCode::Char('p') => self.show_cursor_lane(Show::Popup),
             KeyCode::Char('A') => self.artifacts = self.cursor_lane_index(),
+            KeyCode::Char('d') if !control && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.arm_stop_cursor_lane();
+            }
             KeyCode::Char(code) if Messenger::accepts_key(code) => {
                 if let Some(index) = self.cursor_lane_index() {
                     let lane = &self.payload.lanes[index];
@@ -879,6 +919,8 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         if let Some((_, message_box)) = &mut self.message_box {
             message_box.handle_paste(text);
+        } else {
+            self.confirm_stop = None;
         }
     }
 
@@ -901,6 +943,35 @@ impl App {
 
     fn show_cursor_lane(&mut self, show: Show) {
         self.goto = self.cursor_lane_index().map(|lane| (show, lane));
+    }
+
+    fn arm_stop_cursor_lane(&mut self) {
+        let Some(index) = self.cursor_lane_index() else {
+            return;
+        };
+        let lane = &self.payload.lanes[index];
+        let target = lane.target();
+        if !lane.live || lane.state == "ended" {
+            self.notice = Some(format!("{target}: not running"));
+            return;
+        }
+        if lane.guarded || lane.hub() {
+            self.notice =
+                Some(stop::assistant_guard_reason(&target, lane.host.is_some()).to_string());
+            return;
+        }
+        let remote = lane.host.is_some();
+        let token = if remote {
+            target.clone()
+        } else {
+            lane.sid.clone()
+        };
+        self.confirm_stop = Some(StopRequest {
+            token,
+            display_name: target,
+            sid: lane.sid.clone(),
+            remote,
+        });
     }
 
     fn cursor_lane_row(&self) -> Option<LaneRow> {
@@ -1597,6 +1668,7 @@ impl App {
             }
             // A click only focuses the pane; on the canvas it can start a drag.
             MouseEventKind::Down(MouseButton::Left) => {
+                self.confirm_stop = None;
                 self.drag = over_canvas.then_some((column, self.left));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1638,6 +1710,14 @@ impl App {
             .map(Cursor::Lane)
             .or_else(|| Some(Cursor::Group(self.group_index(&cursor_group?)?)));
         self.keep_cursor_visible();
+        if let Some(armed) = &self.confirm_stop {
+            let still_selected_and_live = self
+                .cursor_lane()
+                .is_some_and(|lane| lane.sid == armed.sid && lane.live && lane.state != "ended");
+            if !still_selected_and_live {
+                self.confirm_stop = None;
+            }
+        }
         self.message = message_at.and_then(|at| {
             self.messages()
                 .into_iter()
@@ -1653,6 +1733,9 @@ impl App {
     // ----- footer text -----------------------------------------------------------------------
 
     pub fn status_line(&self) -> String {
+        if let Some(armed) = &self.confirm_stop {
+            return stop::confirm_banner(&armed.display_name);
+        }
         if let Some(notice) = &self.notice {
             return notice.clone();
         }
@@ -1688,8 +1771,8 @@ impl App {
                     parts.push(host.clone());
                 }
                 parts.push(lane.name.clone());
-                let show_tags = lane.tags.len() > 1
-                    || lane.tags.iter().any(|tag| tag != &lane.group);
+                let show_tags =
+                    lane.tags.len() > 1 || lane.tags.iter().any(|tag| tag != &lane.group);
                 if show_tags {
                     parts.push(format!("[{}]", lane.tags.join(", ")));
                 }
@@ -1759,7 +1842,7 @@ impl App {
             .count
             .map_or_else(String::new, |count| format!("{count}  "));
         format!(
-            "{count}h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
+            "{count}h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  d ^y kill  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -1845,6 +1928,7 @@ mod tests {
             waiting: false,
             waiting_on: None,
             sys: false,
+            guarded: false,
             live: true,
             attached: false,
             kill: None,
@@ -2480,12 +2564,156 @@ mod tests {
     fn shift_a_requests_artifacts_for_live_and_ended_lanes() {
         let mut app = app();
         assert!(app.hint_line().contains("A artifacts"));
+        assert!(app.hint_line().contains("d ^y kill"));
         app.handle_key(KeyEvent::from(KeyCode::Char('A')));
         assert_eq!(app.artifacts.take(), Some(0));
 
         app.payload.lanes[0].live = false;
         app.handle_key(KeyEvent::from(KeyCode::Char('A')));
         assert_eq!(app.artifacts.take(), Some(0));
+    }
+
+    #[test]
+    fn d_arms_only_ctrl_y_confirms_and_paste_or_other_keys_disarm() {
+        let mut app = app();
+        // Ctrl-D is reserved for Vim half-page navigation (#367) and must not arm stop.
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(app.confirm_stop.is_none());
+
+        // Cursor starts on live lane `one`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_some());
+        assert!(
+            app.status_line().contains("Kill \"one\"? [ctrl-y/N]"),
+            "{}",
+            app.status_line()
+        );
+
+        // Plain `y` disarms and does NOT stop.
+        app.handle_key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(app.confirm_stop.is_none());
+        assert!(app.stop_lane.is_none());
+
+        // Pasted text (even containing Ctrl-Y) disarms and does NOT stop.
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_some());
+        app.handle_paste("hey buddy\x19");
+        assert!(app.confirm_stop.is_none());
+        assert!(app.stop_lane.is_none());
+
+        // `n` disarms without jumping to now; `Esc` disarms without clearing search.
+        app.follow = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(app.confirm_stop.is_none());
+        assert!(!app.follow);
+
+        app.search = "one".into();
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.confirm_stop.is_none());
+        assert_eq!(app.search, "one");
+        app.search.clear();
+
+        // Refresh keeps confirmation while armed lane stays live under cursor, and disarms if it ends.
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_some());
+        app.refresh(payload(), 700.0 * 60.0);
+        assert!(app.confirm_stop.is_some());
+        let mut ended_payload = payload();
+        ended_payload.lanes[0].live = false;
+        ended_payload.lanes[0].state = "ended".into();
+        app.refresh(ended_payload, 700.0 * 60.0);
+        assert!(app.confirm_stop.is_none());
+        app.refresh(payload(), 700.0 * 60.0);
+
+        // `j` disarms and moves cursor to the next row (the `beta` group header), then `j` again to `two`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(app.confirm_stop.is_none());
+        assert_eq!(app.cursor, Some(Cursor::Group(1)));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.cursor, Some(Cursor::Lane(1)));
+
+        // `d` then `Ctrl-Y` confirms and requests stopping the lane.
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(
+            app.status_line().contains("Kill \"two\"? [ctrl-y/N]"),
+            "{}",
+            app.status_line()
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        assert!(app.confirm_stop.is_none());
+        let request = app.stop_lane.take().expect("Ctrl-Y should confirm stop");
+        assert_eq!(request.token, "sid-two");
+        assert_eq!(request.display_name, "two");
+        assert!(!request.remote);
+    }
+
+    #[test]
+    fn d_refuses_guarded_ended_and_group_headers_and_arms_remote() {
+        let mut payload = payload();
+        let mut ended = lane("done", "alpha", 10.0, 20.0);
+        ended.live = false;
+        ended.state = "ended".into();
+        let mut local_assistant = lane("tx-assistant", "alpha", 10.0, 50.0);
+        local_assistant.guarded = true;
+        let mut remote_assistant = lane("tx-assistant", "alpha", 10.0, 50.0);
+        remote_assistant.sid = "rbox__asst".into();
+        remote_assistant.host = Some("rbox".into());
+        remote_assistant.guarded = true;
+        let mut remote_worker = lane("worker", "alpha", 10.0, 50.0);
+        remote_worker.sid = "rbox__w1".into();
+        remote_worker.host = Some("rbox".into());
+        payload.lanes = vec![ended, local_assistant, remote_assistant, remote_worker];
+        let mut app = App::new(payload, 600.0 * 60.0, Values::new(), Values::new());
+
+        // Group header: no-op.
+        app.cursor = Some(Cursor::Group(0));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_none());
+        assert!(app.notice.is_none());
+
+        // Ended lane: refused.
+        app.cursor = Some(Cursor::Lane(0));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_none());
+        assert_eq!(app.notice.as_deref(), Some("done: not running"));
+
+        // Local tx-assistant: refused.
+        app.cursor = Some(Cursor::Lane(1));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some("'tx-assistant' is guarded. Use tx stop tx-assistant to stop it.")
+        );
+
+        // Remote tx-assistant: refused.
+        app.cursor = Some(Cursor::Lane(2));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(app.confirm_stop.is_none());
+        assert_eq!(
+            app.notice.as_deref(),
+            Some(
+                "'rbox:tx-assistant' is guarded. Use tx remote stop rbox:tx-assistant to stop it."
+            )
+        );
+
+        // Remote worker: arms with `<host>:<name>` target and confirms on Ctrl-Y.
+        app.cursor = Some(Cursor::Lane(3));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(
+            app.status_line()
+                .contains("Kill \"rbox:worker\"? [ctrl-y/N]"),
+            "{}",
+            app.status_line()
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        let request = app.stop_lane.take().expect("Ctrl-Y should confirm remote");
+        assert_eq!(request.token, "rbox:worker");
+        assert_eq!(request.display_name, "rbox:worker");
+        assert!(request.remote);
     }
 
     #[test]
@@ -2630,7 +2858,12 @@ mod tests {
         assert_eq!(app.identity.level_of("sid-second"), Some(2));
         app.handle_key(KeyEvent::from(KeyCode::Char('L')));
         assert_eq!(app.identity.level_of("sid-second"), Some(2));
-        assert!(app.notice.as_deref().unwrap().contains("cannot set level 3"));
+        assert!(
+            app.notice
+                .as_deref()
+                .unwrap()
+                .contains("cannot set level 3")
+        );
 
         // `third` below L2: `L` -> 2, `L` -> 3; outdenting `second` carries `third` to 2.
         app.handle_key(KeyEvent::from(KeyCode::Char('j')));

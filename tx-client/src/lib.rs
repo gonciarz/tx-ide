@@ -15,6 +15,7 @@ pub mod render;
 pub mod settings;
 pub mod settings_panel;
 pub mod show;
+pub mod stop;
 pub mod theme;
 pub mod tmux;
 pub mod views;

@@ -18,7 +18,7 @@ verbs:
     bin: tx-picker
     args: [pick]
   - name: _picker-key
-    usage: "_picker-key esc   the picker's Esc handler (internal)"
+    usage: "_picker-key esc|arm|confirm   the picker's key handlers (internal)"
     bin: tx-picker
     args: [_picker-key]
   - name: _roles

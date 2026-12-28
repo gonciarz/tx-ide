@@ -195,6 +195,71 @@ fn warm_without_the_roles_installed_fails() {
 }
 
 #[test]
+fn ask_with_session_delivers_minimal_focus_envelope() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["engine-claude", "assistant"]);
+    let assistant_def = cli.state().join("harness/agents/tx-assistant.md");
+    std::fs::create_dir_all(assistant_def.parent().unwrap()).unwrap();
+    std::fs::write(
+        &assistant_def,
+        "---\nname: tx-assistant\ndescription: stand-in assistant\ntools: [Read]\n---\nStand-in.\n",
+    )
+    .unwrap();
+    let assistant_repo = cli.repository("assistant-home");
+    cli.ok(&[
+        "create",
+        "tx-assistant",
+        "--cwd",
+        assistant_repo.to_str().unwrap(),
+        "--engine",
+        "fake",
+        "--agent",
+        "tx-assistant",
+        "--tag",
+        "tx-system",
+        "--prompt",
+        "start",
+    ]);
+    cli.create_fake("worker-a");
+
+    cli.ok(&[
+        "assistant",
+        "ask",
+        "--session",
+        "worker-a",
+        "--",
+        "update this session",
+    ]);
+    let expected = "<from-user session=\"worker-a\">update this session</from-user>";
+    let delivered = cli.wait_for(10, || {
+        let pane = cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:",
+        ]);
+        pane.contains(expected) && !pane.contains("<tx-command-prompt")
+    });
+    assert!(
+        delivered,
+        "expected {expected:?} in tx-assistant pane: {}",
+        cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:"
+        ])
+    );
+}
+
+#[test]
 fn warm_takes_no_other_subcommand() {
     let cli = Cli::new();
     assert!(

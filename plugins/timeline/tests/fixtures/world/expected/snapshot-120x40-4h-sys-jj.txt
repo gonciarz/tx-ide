@@ -37,4 +37,4 @@
                                                                                                                       │
                                                                                                                       │
 claude-opus-4 · effort high · ctx 6.0K · lead · claude · working · 4 msgs · 3 messages
-h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  m message  A artifacts  d ^y kill  tab  /  s/i  n  C
+h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  m message  @ ask  A artifacts  d ^y kill  tab  /  s/i

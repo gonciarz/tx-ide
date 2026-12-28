@@ -764,6 +764,86 @@ fn picker_is_listed_active() {
 }
 
 #[test]
+fn at_messages_tx_assistant_with_selected_session_and_paste_protection() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    if Command::new("fzf").arg("--version").output().is_err() {
+        eprintln!("fzf not available; skipping");
+        return;
+    }
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "engine-claude", "assistant", "picker"]);
+    let assistant_def = cli.state().join("harness/agents/tx-assistant.md");
+    std::fs::create_dir_all(assistant_def.parent().unwrap()).unwrap();
+    std::fs::write(
+        &assistant_def,
+        "---\nname: tx-assistant\ndescription: stand-in assistant\ntools: [Read]\n---\nStand-in.\n",
+    )
+    .unwrap();
+    let assistant_repo = cli.repository("assistant-home");
+    cli.ok(&[
+        "create",
+        "tx-assistant",
+        "--cwd",
+        assistant_repo.to_str().unwrap(),
+        "--engine",
+        "fake",
+        "--agent",
+        "tx-assistant",
+        "--tag",
+        "tx-system",
+        "--prompt",
+        "start",
+    ]);
+    cli.create_fake("inner");
+
+    let picker = PickerSession::start(&cli, "AtPicker");
+    picker.shows("@ ask");
+
+    picker.press("@");
+    picker.shows("@tx-assistant (inner)");
+    // Dictated/pasted text containing newlines and picker/kill shortcuts stays literal inside the box.
+    picker.paste("hey buddy\nfix /q @d in this session");
+    picker.shows("hey buddy fix /q @d in this session");
+    picker.press("Enter");
+    picker.shows("→ tx-assistant (inner): sent");
+    assert!(runs(&cli, "inner"), "pasted text must not kill inner");
+
+    let assistant_pane = cli.wait_for(10, || {
+        let screen = cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:",
+        ]);
+        screen.contains(
+            "<from-user session=\"inner\">hey buddy fix /q @d in this session</from-user>",
+        ) && !screen.contains("<tx-command-prompt")
+    });
+    assert!(
+        assistant_pane,
+        "tx-assistant never received focused message: {}",
+        cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:"
+        ])
+    );
+
+    // `/` still enters search mode, and `@` inside search types `@` instead of opening the drawer.
+    picker.press("/");
+    picker.shows("SEARCH");
+    picker.press("@");
+    picker.shows("/ @");
+}
+
+#[test]
 fn disabled_picker_hides_its_verbs() {
     let cli = Cli::with_plugins(&["picker"]);
     cli.write_yaml("plugins:\n  picker: { enabled: false }\n");

@@ -159,6 +159,125 @@ fn a_disabled_engine_never_fails_the_view_and_health_reports_it() {
 }
 
 #[test]
+fn at_messages_tx_assistant_with_selected_lane_and_paste_protection() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "engine-claude", "assistant", "timeline"]);
+    let assistant_def = cli.state().join("harness/agents/tx-assistant.md");
+    std::fs::create_dir_all(assistant_def.parent().unwrap()).unwrap();
+    std::fs::write(
+        &assistant_def,
+        "---\nname: tx-assistant\ndescription: stand-in assistant\ntools: [Read]\n---\nStand-in.\n",
+    )
+    .unwrap();
+    let assistant_repo = cli.repository("assistant-home");
+    cli.ok(&[
+        "create",
+        "tx-assistant",
+        "--cwd",
+        assistant_repo.to_str().unwrap(),
+        "--engine",
+        "fake",
+        "--agent",
+        "tx-assistant",
+        "--tag",
+        "tx-system",
+        "--prompt",
+        "start",
+    ]);
+    cli.create_fake("tailscale-fix");
+
+    let command = format!(
+        "{} {} timeline",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "TimelineTest",
+            "-x",
+            "140",
+            "-y",
+            "30",
+            &command,
+        ])
+        .status
+        .success()
+    );
+    let screen = || cli.tmux_out(&["capture-pane", "-p", "-t", "=TimelineTest:"]);
+    assert!(
+        cli.wait_for(10, || {
+            let text = screen();
+            text.contains("tailscale-fix") && text.contains("@ ask")
+        }),
+        "timeline never rendered: {}",
+        screen()
+    );
+
+    // Cursor starts on tx-assistant (created first); move 2 rows down (`2j`) onto tailscale-fix.
+    cli.tmux(&["send-keys", "-t", "=TimelineTest:", "2", "j", "@"]);
+    assert!(
+        cli.wait_for(5, || screen().contains("@tx-assistant (tailscale-fix)")),
+        "assistant box never opened: {}",
+        screen()
+    );
+    cli.tmux(&["set-buffer", "hey buddy\ncheck /q @j in this session"]);
+    cli.tmux(&["paste-buffer", "-p", "-t", "=TimelineTest:"]);
+    assert!(
+        cli.wait_for(5, || screen()
+            .contains("hey buddy check /q @j in this session")),
+        "pasted text never landed in box: {}",
+        screen()
+    );
+    cli.tmux(&["send-keys", "-t", "=TimelineTest:", "Enter"]);
+    assert!(
+        cli.wait_for(10, || screen()
+            .contains("→ tx-assistant (tailscale-fix): sent")),
+        "timeline never confirmed send: {}",
+        screen()
+    );
+
+    let delivered = cli.wait_for(10, || {
+        let pane = cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:",
+        ]);
+        pane.contains(
+            "<from-user session=\"tailscale-fix\">hey buddy check /q @j in this session</from-user>",
+        ) && !pane.contains("<tx-command-prompt")
+    });
+    assert!(
+        delivered,
+        "tx-assistant never received focused message: {}",
+        cli.tmux_out(&[
+            "capture-pane",
+            "-p",
+            "-J",
+            "-S",
+            "-50",
+            "-t",
+            "=tx-assistant:"
+        ])
+    );
+
+    // `/` still opens search and `@` types literally into search.
+    cli.tmux(&["send-keys", "-t", "=TimelineTest:", "/", "@"]);
+    assert!(
+        cli.wait_for(5, || screen().contains("search: @")),
+        "search did not accept @: {}",
+        screen()
+    );
+}
+
+#[test]
 fn usage_mistakes_exit_2() {
     let cli = Cli::with_plugins(&["timeline"]);
     for args in [

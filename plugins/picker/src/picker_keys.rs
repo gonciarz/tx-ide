@@ -7,9 +7,9 @@ use tx_client::theme::{Role, active};
 pub const NORMAL_PROMPT: &str = "  › ";
 pub const SEARCH_PROMPT: &str = "  / ";
 
-const ACTION_KEYS: [&str; 20] = [
+const ACTION_KEYS: [&str; 21] = [
     "j", "k", "g", "G", "ctrl-d", "ctrl-u", "/", "i", "d", "t", "r", "q", "ctrl-y", "n", "a", "p",
-    "f", "m", "M", "A",
+    "f", "m", "M", "@", "A",
 ];
 
 /// Every printable key but the action keys, and space: bound to `ignore` in normal mode.
@@ -39,14 +39,14 @@ pub fn toggle_normal_keys(action: &str) -> String {
 pub fn normal_footer(message_hint: &str) -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ here · f focus · a attach · p popup · {message_hint} · A artifacts · / search · d ^y kill · t tags"
+        "{accent}{BOLD} NORMAL{RESET}  j/k · ⏎ · f focus · a attach · p popup · {message_hint} · @ ask · A artifacts · / find · d ^y kill · t tags"
     )
 }
 
 pub fn search_footer(message_hint: &str) -> String {
     let accent = active().ansi_fg(Role::Accent);
     format!(
-        "{accent}{BOLD} SEARCH{RESET}  esc normal · enter here · alt-f focus · alt-a attach · alt-p popup · alt-{message_hint} · alt-A artifacts"
+        "{accent}{BOLD} SEARCH{RESET}  esc · ⏎ here · alt-f focus · alt-a attach · alt-p popup · alt-{message_hint} · alt-@ ask · alt-A artifacts"
     )
 }
 
@@ -77,10 +77,10 @@ mod tests {
 
     #[test]
     fn footers_show_the_message_hint() {
-        assert!(normal_footer("m/M message").contains("· m/M message ·"));
-        assert!(search_footer("m/M message").contains("· alt-m/M message ·"));
-        assert!(normal_footer("m message").contains("· m message ·"));
-        assert!(search_footer("m message").contains("· alt-m message ·"));
+        assert!(normal_footer("m/M message").contains("· m/M message · @ ask ·"));
+        assert!(search_footer("m/M message").contains("· alt-m/M message · alt-@ ask ·"));
+        assert!(normal_footer("m message").contains("· m message · @ ask ·"));
+        assert!(search_footer("m message").contains("· alt-m message · alt-@ ask ·"));
     }
 
     #[test]
@@ -89,7 +89,7 @@ mod tests {
         for digit in '0'..='9' {
             assert!(ignored.contains(&digit.to_string()), "{digit}");
         }
-        for key in ["j", "/", "a", "p", "f", "m", "M", "A", "d"] {
+        for key in ["j", "/", "a", "p", "f", "m", "M", "@", "A", "d"] {
             assert!(!ignored.contains(&key.to_owned()), "{key}");
         }
         assert!(ignored.contains(&"space".to_owned()));
@@ -100,7 +100,7 @@ mod tests {
     fn toggling_puts_parens_in_brackets() {
         let unbind = toggle_normal_keys("unbind");
         assert!(
-            unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,ctrl-y,n,a,p,f,m,M,A,")
+            unbind.starts_with("unbind(j,k,g,G,ctrl-d,ctrl-u,/,i,d,t,r,q,ctrl-y,n,a,p,f,m,M,@,A,")
         );
         assert!(unbind.ends_with("+unbind[(,)]"));
     }

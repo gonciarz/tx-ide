@@ -271,6 +271,15 @@ fn start_new(core: &TxCore, settings: &Settings) -> Result<AgentId, CoreError> {
     core.create_agent(create_options(core, settings)?)
 }
 
+/// Which focus context `ask_with_focus` attaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskFocus<'a> {
+    /// Firing tmux pane (`prefix+/`): `<from-user session="…"><tx-command-prompt …/> …</from-user>`.
+    Pane(&'a str),
+    /// Targeted session (`@` in the timeline or picker): `<from-user session="SESSION">…</from-user>`.
+    Session(&'a str),
+}
+
 /// Delivers `text` to the running assistant (started when there is none) as the operator. Typed
 /// in `pane`: via that pane's session, behind its focus envelope; else via the key that asks
 /// (`prefix+/`, [`tx_core::keys::label`]): a line with no firing pane to name (`ask TEXT…`, or a
@@ -282,9 +291,31 @@ pub fn ask(
     text: &str,
     pane: Option<&str>,
 ) -> Result<AgentId, CoreError> {
+    ask_with_focus(core, settings, text, pane.map(AskFocus::Pane))
+}
+
+/// Delivers `text` to the running assistant (started when there is none) as the operator,
+/// carrying either a firing pane's `<tx-command-prompt …/>` focus envelope or a targeted
+/// `<from-user session="…">` session name.
+pub fn ask_with_focus(
+    core: &TxCore,
+    settings: &Settings,
+    text: &str,
+    focus: Option<AskFocus<'_>>,
+) -> Result<AgentId, CoreError> {
     let ui = Ui::from_core(core);
-    let (via, text) = match pane.and_then(|pane| focus::focus(&ui, pane)) {
-        Some(focus) => (focus.session_name, format!("{} {text}", focus.envelope)),
+    let (via, body) = match focus {
+        Some(AskFocus::Pane(pane)) => match focus::focus(&ui, pane) {
+            Some(resolved) => (
+                resolved.session_name,
+                format!("{} {text}", resolved.envelope),
+            ),
+            None => (
+                tx_core::keys::label(core, PLUGIN_ID, "ask"),
+                text.to_owned(),
+            ),
+        },
+        Some(AskFocus::Session(session)) => (session.to_owned(), text.to_owned()),
         None => (
             tx_core::keys::label(core, PLUGIN_ID, "ask"),
             text.to_owned(),
@@ -292,7 +323,7 @@ pub fn ask(
     };
     let id = warm(core, settings)?;
     let options = SendOptions::from(Sender::User { via: Some(via) }).start_wait(START_TIMEOUT);
-    core.send_message(&id, &text, options)?;
+    core.send_message(&id, &body, options)?;
     Ok(id)
 }
 
@@ -311,14 +342,74 @@ fn take_input_buffer(core: &TxCore) -> String {
 fn ask_from_buffer(
     core: &TxCore,
     settings: &Settings,
-    pane: Option<&str>,
+    focus: Option<AskFocus<'_>>,
 ) -> Result<(), CoreError> {
     let text = take_input_buffer(core);
     if text.trim().is_empty() {
         return Ok(());
     }
-    ask(core, settings, text.trim_end_matches('\n'), pane)?;
+    ask_with_focus(core, settings, text.trim_end_matches('\n'), focus)?;
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AskArguments {
+    from_buffer: bool,
+    pane: Option<String>,
+    session: Option<String>,
+    words: Vec<String>,
+}
+
+fn parse_ask_arguments(arguments: &[String]) -> Option<AskArguments> {
+    let mut from_buffer = false;
+    let mut pane: Option<String> = None;
+    let mut session: Option<String> = None;
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        match arguments[index].as_str() {
+            "--" => {
+                words.extend(arguments[index + 1..].iter().cloned());
+                break;
+            }
+            "--from-buffer" if words.is_empty() => {
+                from_buffer = true;
+                index += 1;
+            }
+            "--pane" if words.is_empty() => {
+                let value = arguments.get(index + 1)?;
+                if value.is_empty() {
+                    return None;
+                }
+                pane = Some(value.clone());
+                index += 2;
+            }
+            "--session" if words.is_empty() => {
+                let value = arguments.get(index + 1)?;
+                if value.is_empty() {
+                    return None;
+                }
+                session = Some(value.clone());
+                index += 2;
+            }
+            _ => {
+                words.extend(arguments[index..].iter().cloned());
+                break;
+            }
+        }
+    }
+    if pane.is_some() && session.is_some() {
+        return None;
+    }
+    if from_buffer != words.is_empty() {
+        return None;
+    }
+    Some(AskArguments {
+        from_buffer,
+        pane,
+        session,
+        words,
+    })
 }
 
 /// Leaves the reason a warm failed in `FAILURE_FILE`, or removes the file after a warm that
@@ -347,11 +438,11 @@ impl Verb for Assistant {
     }
 
     fn usage(&self) -> &'static str {
-        "assistant warm | new | ask --from-buffer [--pane PANE] | ask TEXT…   start the tx-assistant \
+        "assistant warm | new | ask --from-buffer [--pane PANE | --session SESSION] | ask [--pane PANE | --session SESSION] [--] TEXT…   start the tx-assistant \
          session unless it is running (a stopped one is respawned in place) and print its name; \
          new: a new one, the running one stopped first, and print its name; \
          deliver a line to it as the operator (from the tx-assistant-input paste buffer, \
-         or the words given): typed in PANE's session behind its focus envelope, else via prefix+/"
+         or the words given): typed in PANE's session behind its focus envelope, or for SESSION, else via prefix+/"
     }
 
     fn run(&self, core: &TxCore, io: &mut VerbIo<'_>, argv: &[String]) -> Result<i32, VerbError> {
@@ -370,24 +461,33 @@ impl Verb for Assistant {
                     .map_err(|error| VerbError::Failed(format!("write: {error}")))?;
                 Ok(0)
             }
-            [sub, flag] if sub == "ask" && flag == "--from-buffer" => {
-                ask_from_buffer(core, &self.settings, None)?;
-                Ok(0)
-            }
-            [sub, flag, pane_flag, pane]
-                if sub == "ask" && flag == "--from-buffer" && pane_flag == "--pane" =>
-            {
-                ask_from_buffer(core, &self.settings, Some(pane))?;
-                Ok(0)
-            }
-            [sub, words @ ..] if sub == "ask" && !words.is_empty() => {
-                ask(core, &self.settings, &words.join(" "), None)?;
+            [sub, rest @ ..] if sub == "ask" => {
+                let Some(parsed) = parse_ask_arguments(rest) else {
+                    let _ = writeln!(
+                        io.stderr,
+                        "usage: tx assistant warm | new | ask --from-buffer [--pane PANE | --session SESSION] | ask [--pane PANE | --session SESSION] [--] TEXT…"
+                    );
+                    return Ok(2);
+                };
+                let focus = match (parsed.pane.as_deref(), parsed.session.as_deref()) {
+                    (Some(pane), None) => Some(AskFocus::Pane(pane)),
+                    (None, Some(session)) => Some(AskFocus::Session(session)),
+                    _ => None,
+                };
+                if parsed.from_buffer {
+                    ask_from_buffer(core, &self.settings, focus)?;
+                } else {
+                    let text = parsed.words.join(" ");
+                    if !text.trim().is_empty() {
+                        ask_with_focus(core, &self.settings, &text, focus)?;
+                    }
+                }
                 Ok(0)
             }
             _ => {
                 let _ = writeln!(
                     io.stderr,
-                    "usage: tx assistant warm | new | ask --from-buffer [--pane PANE] | ask TEXT…"
+                    "usage: tx assistant warm | new | ask --from-buffer [--pane PANE | --session SESSION] | ask [--pane PANE | --session SESSION] [--] TEXT…"
                 );
                 Ok(2)
             }
@@ -449,5 +549,58 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_ask_arguments_supports_buffer_pane_session_and_separator() {
+        let words = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_ask_arguments(&words(&["--from-buffer", "--pane", "%5"])),
+            Some(AskArguments {
+                from_buffer: true,
+                pane: Some("%5".to_owned()),
+                session: None,
+                words: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse_ask_arguments(&words(&[
+                "--session",
+                "tailscale-topology-fix",
+                "--",
+                "--check",
+                "this",
+            ])),
+            Some(AskArguments {
+                from_buffer: false,
+                pane: None,
+                session: Some("tailscale-topology-fix".to_owned()),
+                words: words(&["--check", "this"]),
+            })
+        );
+        assert_eq!(
+            parse_ask_arguments(&words(&["hello", "world"])),
+            Some(AskArguments {
+                from_buffer: false,
+                pane: None,
+                session: None,
+                words: words(&["hello", "world"]),
+            })
+        );
+        assert_eq!(parse_ask_arguments(&words(&[])), None);
+        assert_eq!(
+            parse_ask_arguments(&words(&["--pane", "%5", "--session", "a", "hi"])),
+            None
+        );
+        assert_eq!(
+            parse_ask_arguments(&words(&["--from-buffer", "extra"])),
+            None
+        );
+        assert_eq!(parse_ask_arguments(&words(&["--session"])), None);
     }
 }

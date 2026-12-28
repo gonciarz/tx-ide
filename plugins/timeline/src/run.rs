@@ -26,13 +26,13 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use tx_client::message::{Messenger, deliver_as_operator};
+use tx_client::message::{Messenger, ask_assistant, deliver_as_operator};
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
 use tx_core::{CoreError, TxCore};
 
-use super::app::App;
+use super::app::{App, OutgoingMessage};
 use super::focus::{self, FocusEntry, FocusPublisher};
 use super::identity::IdentityStore;
 use super::model::{Builder, Payload, load_sessions, transcripts};
@@ -162,6 +162,7 @@ pub fn run(
         focus_key,
     ));
     app.messenger = Messenger::from_core(core);
+    app.assistant_available = core.verb("assistant").is_some();
     let mut terminal = ratatui::try_init()?;
     execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let result = event_loop(
@@ -268,10 +269,28 @@ fn event_loop(
             dirty = true;
         }
         app.poll_message_submit();
-        if let Some((sid, name, text)) = app.send_message.take() {
-            match deliver_as_operator(core, &sid, &name, &text) {
-                Ok(confirmation) => app.status = Some(confirmation),
-                Err(error) => app.notice = Some(error),
+        if let Some(message) = app.send_message.take() {
+            match message {
+                OutgoingMessage::Agent { sid, name, text } => {
+                    match deliver_as_operator(core, &sid, &name, &text) {
+                        Ok(confirmation) => app.status = Some(confirmation),
+                        Err(error) => app.notice = Some(error),
+                    }
+                }
+                OutgoingMessage::Assistant {
+                    selected_session,
+                    text,
+                } => {
+                    app.status = Some("→ tx-assistant: sending…".to_owned());
+                    terminal.draw(|frame| ui::render(app, frame))?;
+                    match ask_assistant(core, selected_session.as_deref(), &text) {
+                        Ok(confirmation) => app.status = Some(confirmation),
+                        Err(error) => {
+                            app.status = None;
+                            app.notice = Some(error);
+                        }
+                    }
+                }
             }
             dirty = true;
         }

@@ -12,7 +12,7 @@ settings:
 
 verbs:
   - name: assistant
-    usage: "assistant warm | new | ask --from-buffer [--pane PANE] | ask TEXT…   start the tx-assistant session unless it is running (a stopped one is respawned in place) and print its name; new: a new one, the running one stopped first, and print its name; deliver a line to it as the operator (from the tx-assistant-input paste buffer, or the words given): typed in PANE's session behind its focus envelope, else via prefix+/"
+    usage: "assistant warm | new | ask --from-buffer [--pane PANE | --session SESSION] | ask [--pane PANE | --session SESSION] [--] TEXT…   start the tx-assistant session unless it is running (a stopped one is respawned in place) and print its name; new: a new one, the running one stopped first, and print its name; deliver a line to it as the operator (from the tx-assistant-input paste buffer, or the words given): typed in PANE's session behind its focus envelope, or for SESSION, else via prefix+/"
     bin: tx-assistant
     args: [assistant]
 

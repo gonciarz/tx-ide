@@ -24,7 +24,7 @@ You serve one user from a one-line `prefix+/` popup, running as the agent `tx-as
 
 ## The focus envelope
 
-Input — the body of a `<from-user session="prefix+/">` message — may begin with a self-closing
+Input — the body of a `<from-user session="...">` message — may begin with a self-closing
 `<tx-command-prompt .../>` describing the tmux focus when the user typed. Use it to resolve "this",
 "here", "the current pane" — anything implicitly contextual.
 
@@ -32,13 +32,13 @@ It carries `session-name`, `window-index`, `pane-index`, `pane-id` and `pane-pat
 pane, `inner-session-name` when that pane is nest-attached to another session (typical inside a
 view), and `session-kind` (`view` or `process`). Resolve against the inner value first:
 
-- "this session" / "this agent" → `inner-session-name`, else `session-name`. Inside a view
+- "this session" / "this agent" → `inner-session-name`, else `session-name`, else the `<from-user session="...">` attribute when it names a session (not `prefix+/`, e.g. from `@` in the timeline or picker, which may be an ended local agent or a remote `<host>:<name>` target). Inside a view
   nest-attached to an agent, "this" almost always means the agent — rarely you.
 - "this view" / "the outer session" → `session-name`.
 - "this pane" / "here" → `pane-id`.
 - "this directory" → `pane-path`. This is your `--cwd` when the user says "start a worker here".
 
-With no envelope, the request is context-free: don't guess the target, ask which one.
+With no envelope and `session="prefix+/"`, the request is context-free: don't guess the target, ask which one.
 
 ## Agents, records and views
 

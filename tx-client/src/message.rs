@@ -9,6 +9,7 @@
 
 use std::io::{self, Write};
 use std::ops::Range;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -129,6 +130,7 @@ enum VoiceState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageBox {
     target_name: String,
+    prefix_label: String,
     characters: Vec<char>,
     cursor: usize,
     scroll_row: usize,
@@ -141,8 +143,30 @@ pub struct MessageBox {
 
 impl MessageBox {
     pub fn new(target_name: impl Into<String>) -> Self {
+        let target_name = target_name.into();
+        let prefix_label = format!("message {target_name}");
         Self {
-            target_name: target_name.into(),
+            target_name,
+            prefix_label,
+            characters: Vec::new(),
+            cursor: 0,
+            scroll_row: 0,
+            last_content_width: 0,
+            voice_state: VoiceState::Idle,
+            dictation: None,
+        }
+    }
+
+    /// Open a message drawer addressed to `tx-assistant`, showing the selected session when one
+    /// was highlighted when `@` was pressed.
+    pub fn for_assistant(selected_session: Option<&str>) -> Self {
+        let prefix_label = match selected_session {
+            Some(session) => format!("@tx-assistant ({session})"),
+            None => "@tx-assistant".to_owned(),
+        };
+        Self {
+            target_name: "tx-assistant".to_owned(),
+            prefix_label,
             characters: Vec::new(),
             cursor: 0,
             scroll_row: 0,
@@ -352,7 +376,7 @@ impl MessageBox {
     }
 
     fn prefix(&self) -> String {
-        format!("message {} {} ", self.target_name, active().glyphs.prompt)
+        format!("{} {} ", self.prefix_label, active().glyphs.prompt)
     }
 
     fn prefix_width(prefix: &str, content_width: usize) -> usize {
@@ -606,6 +630,50 @@ pub fn sent_confirmation(name: &str) -> String {
     format!("→ {name}: sent")
 }
 
+/// Confirmation message shown after a successful `@` send to `tx-assistant`.
+pub fn assistant_sent_confirmation(selected_session: Option<&str>) -> String {
+    match selected_session {
+        Some(session) => format!("→ tx-assistant ({session}): sent"),
+        None => sent_confirmation("tx-assistant"),
+    }
+}
+
+/// Deliver `text` to `tx-assistant` via `tx assistant ask`, carrying `selected_session` as
+/// `<from-user session="<selected>">` when present.
+pub fn ask_assistant(
+    core: &TxCore,
+    selected_session: Option<&str>,
+    text: &str,
+) -> Result<String, String> {
+    if core.verb("assistant").is_none() {
+        return Err("assistant plugin is not enabled".to_owned());
+    }
+    let mut command = Command::new(tx_core::sdk::tx_bin());
+    command
+        .args(core.config().cli_arguments())
+        .args(["assistant", "ask"]);
+    if let Some(session) = selected_session {
+        command.args(["--session", session]);
+    }
+    command
+        .args(["--", text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let output = command
+        .output()
+        .map_err(|error| format!("tx assistant ask: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if detail.is_empty() {
+            format!("tx assistant ask exited {}", output.status)
+        } else {
+            detail
+        });
+    }
+    Ok(assistant_sent_confirmation(selected_session))
+}
+
 /// Resolve the `via` view label for an operator-originated message (never `$TX_SESSION_ID`).
 pub fn resolve_via(core: &TxCore) -> Option<String> {
     std::env::var("TMUX_PANE")
@@ -702,12 +770,13 @@ fn run_drawer_overlay(mut message_box: MessageBox) -> io::Result<Option<String>>
             continue;
         }
         match read_event()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => match message_box.handle_key(key)
-            {
-                MessageAction::Stay => {}
-                MessageAction::Cancel => return Ok(None),
-                MessageAction::Submit(text) => return Ok(Some(text)),
-            },
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                match message_box.handle_key(key) {
+                    MessageAction::Stay => {}
+                    MessageAction::Cancel => return Ok(None),
+                    MessageAction::Submit(text) => return Ok(Some(text)),
+                }
+            }
             Event::Paste(text) => message_box.handle_paste(&text),
             Event::Resize(_, _) => max_drawn_height = 0,
             _ => {}
@@ -752,6 +821,31 @@ pub fn compose(core: &TxCore, target: &str, mode: MessageMode) -> Result<Option<
     send_as_operator(core, &id, &text, resolve_via(core))
         .map_err(|error| format!("message {}: {error}", agent.name))?;
     let confirmation = sent_confirmation(&agent.name);
+    if ui.inside()
+        && let Ok(client) = ui.terminal_client()
+    {
+        ui.display_status(&client, &confirmation);
+    }
+    Ok(Some(confirmation))
+}
+
+/// Open the bottom drawer overlay addressed to `tx-assistant` (optionally carrying
+/// `selected_session` in its focus envelope), deliver via `tx assistant ask`, and show
+/// confirmation on tmux's status line when inside tmux.
+pub fn compose_assistant(
+    core: &TxCore,
+    selected_session: Option<&str>,
+) -> Result<Option<String>, String> {
+    if core.verb("assistant").is_none() {
+        return Err("assistant plugin is not enabled".to_owned());
+    }
+    let Some(text) = run_drawer_overlay(MessageBox::for_assistant(selected_session))
+        .map_err(|error| format!("terminal: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let confirmation = ask_assistant(core, selected_session, &text)?;
+    let ui = Ui::from_core(core);
     if ui.inside()
         && let Ok(client) = ui.terminal_client()
     {
@@ -1107,5 +1201,33 @@ mod tests {
             message_box.handle_key(key(KeyCode::Esc)),
             MessageAction::Cancel
         );
+    }
+
+    #[test]
+    fn assistant_box_renders_selected_session_and_keeps_dictated_text_literal() {
+        let mut message_box = MessageBox::for_assistant(Some("tailscale-topology-fix"));
+        assert_eq!(message_box.target_name(), "tx-assistant");
+        message_box.handle_paste("hey buddy\nfix /q @j k in this session");
+        assert_eq!(message_box.text(), "hey buddy fix /q @j k in this session");
+        let area = Rect::new(0, 0, 80, message_box.drawer_height(80));
+        let mut buffer = Buffer::empty(area);
+        message_box.render_drawer(&mut buffer, area);
+        let lines = buffer_lines(&buffer);
+        assert!(
+            lines[1].contains("@tx-assistant (tailscale-topology-fix)"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            message_box.handle_key(key(KeyCode::Enter)),
+            MessageAction::Submit("hey buddy fix /q @j k in this session".to_owned())
+        );
+
+        let mut general = MessageBox::for_assistant(None);
+        let area = Rect::new(0, 0, 80, DRAWER_HEIGHT);
+        let mut buffer = Buffer::empty(area);
+        general.render_drawer(&mut buffer, area);
+        let lines = buffer_lines(&buffer);
+        assert!(lines[1].contains("@tx-assistant "), "{lines:?}");
+        assert!(!lines[1].contains("()"), "{lines:?}");
     }
 }

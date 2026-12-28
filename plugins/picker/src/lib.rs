@@ -22,7 +22,7 @@ use std::time::Duration;
 use tx_core::events::now;
 use tx_core::{Agent, AgentId, Plugin, PluginError, Registry, TxCore, Verb, VerbError, VerbIo};
 
-use tx_client::message::{MessageMode, Messenger, compose};
+use tx_client::message::{MessageMode, Messenger, compose, compose_assistant};
 use tx_client::render::{
     BOLD, LOCATION_W, PickerEntry, RESET, ROLE_W, Row, listed, picker_hostw,
     picker_namew_with_host, picker_rows_with_host, role_of,
@@ -125,13 +125,15 @@ fn tty_columns() -> Option<i64> {
 }
 
 /// Which binds of other plugins' verbs the picker offers: `t` and ctrl-t need `_edit-tag`, `d`
-/// and `ctrl-y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`; without them those keys are
-/// ignored. `message_hint` is how the footer names the message keys.
+/// and `ctrl-y` need `kill`, `A` and alt-A need `ui` and `_artifact-menu`, `@` and `alt-@` need
+/// `assistant`; without them those keys are ignored. `message_hint` is how the footer names the
+/// message keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binds {
     pub edit_tag: bool,
     pub kill: bool,
     pub artifacts: bool,
+    pub assistant: bool,
     pub message_hint: &'static str,
 }
 
@@ -141,6 +143,7 @@ impl Binds {
             edit_tag: core.verb("_edit-tag").is_some(),
             kill: core.verb("kill").is_some(),
             artifacts: core.verb("ui").is_some() && core.verb("_artifact-menu").is_some(),
+            assistant: core.verb("assistant").is_some(),
             message_hint: Messenger::from_core(core).key_hint(),
         }
     }
@@ -288,6 +291,18 @@ pub fn fzf_args_with_hosts(
         ),
     ]
     .into();
+    if binds.assistant {
+        args.push(format!(
+            "--bind=@:{}",
+            choose(Choice::Assistant { searching: false })
+        ));
+        args.push(format!(
+            "--bind=alt-@:{}",
+            choose(Choice::Assistant { searching: true })
+        ));
+    } else {
+        args.push("--bind=@:ignore".to_owned());
+    }
     if binds.artifacts {
         args.push(format!(
             "--bind=A:{}",
@@ -675,6 +690,27 @@ impl Verb for Pick {
                 return Ok(0);
             };
             let (returned_query, choice, selection) = split_pick(&output);
+            if let Choice::Assistant { searching } = choice {
+                let selected = (!selection.trim().is_empty())
+                    .then(|| selection.split('\t').next().unwrap_or_default())
+                    .filter(|name| !name.is_empty());
+                query = returned_query.to_owned();
+                start_in_search = searching || !query.is_empty();
+                focus_target = selected.map(str::to_owned);
+                status_banner = match compose_assistant(core, selected) {
+                    Ok(Some(confirmation)) => Some(format!(
+                        "{}{BOLD} {confirmation}{RESET}",
+                        active().ansi_fg(Role::Working)
+                    )),
+                    Ok(None) => None,
+                    Err(reason) => Some(format!(
+                        "{}{BOLD} {}  {reason}{RESET}",
+                        active().ansi_fg(Role::Signal),
+                        active().glyphs.needs_you
+                    )),
+                };
+                continue;
+            }
             // A pick on an empty list prints only the query and choice lines: nothing picked.
             if selection.trim().is_empty() {
                 return Ok(0);
@@ -788,13 +824,15 @@ impl Verb for Pick {
 }
 
 /// What a pick does: Enter attaches it where the picker was opened, `m`/`alt-m` opens the bottom
-/// message drawer, `M`/`alt-M` opens it dictating, `A`/`alt-A` opens its artifacts popup, and the
-/// other keys show it as other lists of agents do.
+/// message drawer, `M`/`alt-M` opens it dictating, `@`/`alt-@` asks `tx-assistant` about the
+/// highlighted session, `A`/`alt-A` opens its artifacts popup, and the other keys show it as other
+/// lists of agents do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Attach,
     Show(Show),
     Message { mode: MessageMode, searching: bool },
+    Assistant { searching: bool },
     Artifacts { searching: bool },
 }
 
@@ -818,6 +856,8 @@ impl Choice {
                 mode: MessageMode::Voice,
                 searching: true,
             }),
+            "assistant" => Some(Self::Assistant { searching: false }),
+            "assistant-search" => Some(Self::Assistant { searching: true }),
             "artifacts" => Some(Self::Artifacts { searching: false }),
             "artifacts-search" => Some(Self::Artifacts { searching: true }),
             _ => Show::parse(text).map(Self::Show),
@@ -834,6 +874,8 @@ impl Choice {
                 (MessageMode::Voice, false) => "voice-message",
                 (MessageMode::Voice, true) => "voice-message-search",
             },
+            Self::Assistant { searching: false } => "assistant",
+            Self::Assistant { searching: true } => "assistant-search",
             Self::Artifacts { searching: false } => "artifacts",
             Self::Artifacts { searching: true } => "artifacts-search",
         }
@@ -873,8 +915,8 @@ fn show_pick(
     let shown = match choice {
         Choice::Attach => ui.open_session(client, name, pane),
         Choice::Show(show) => ui.show_session(client, show, name, pane),
-        Choice::Message { .. } | Choice::Artifacts { .. } => {
-            unreachable!("message and artifacts choices are handled in Pick")
+        Choice::Message { .. } | Choice::Assistant { .. } | Choice::Artifacts { .. } => {
+            unreachable!("message, assistant and artifacts choices are handled in Pick")
         }
     };
     match shown {
@@ -1274,6 +1316,7 @@ mod tests {
         edit_tag: true,
         kill: true,
         artifacts: true,
+        assistant: true,
         message_hint: "m/M message",
     };
 
@@ -1397,6 +1440,8 @@ mod tests {
             format!(
                 "--bind=click-header:execute-silent({own} _toggle-hide --click \"$FZF_CLICK_HEADER_COLUMN\" \"$FZF_CLICK_HEADER_WORD\")+{reload}+transform-header({header})"
             ),
+            "--bind=@:print(assistant)+accept".into(),
+            "--bind=alt-@:print(assistant-search)+accept".into(),
             "--bind=A:print(artifacts)+accept".into(),
             "--bind=alt-A:print(artifacts-search)+accept".into(),
             format!(
@@ -1486,6 +1531,17 @@ mod tests {
     }
 
     #[test]
+    fn fzf_args_without_assistant_ignores_at() {
+        let actual = args(Binds {
+            assistant: false,
+            ..ALL
+        });
+        assert_eq!(bind_of(&actual, "@"), Some("ignore"));
+        assert_eq!(bind_of(&actual, "alt-@"), None, "{actual:?}");
+        assert_eq!(actual.len(), args(ALL).len() - 1);
+    }
+
+    #[test]
     fn the_choice_line_is_split_from_the_selection() {
         let row = "sh\t\tL\t$4\tsh\n";
         let popup = Choice::Show(Show::Popup);
@@ -1501,6 +1557,14 @@ mod tests {
         assert_eq!(
             split_choice(&format!("attach\n{row}")),
             (Choice::Attach, row)
+        );
+        assert_eq!(
+            split_choice(&format!("assistant\n{row}")),
+            (Choice::Assistant { searching: false }, row)
+        );
+        assert_eq!(
+            split_choice(&format!("assistant-search\n{row}")),
+            (Choice::Assistant { searching: true }, row)
         );
         assert_eq!(
             split_choice(&format!("artifacts\n{row}")),

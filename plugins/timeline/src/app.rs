@@ -78,6 +78,27 @@ pub struct StopRequest {
     pub remote: bool,
 }
 
+/// Who the open bottom message drawer is addressed to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrawerTarget {
+    Lane(usize),
+    Assistant { selected_session: Option<String> },
+}
+
+/// A message submitted from the bottom drawer, waiting for the event loop to deliver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutgoingMessage {
+    Agent {
+        sid: String,
+        name: String,
+        text: String,
+    },
+    Assistant {
+        selected_session: Option<String>,
+        text: String,
+    },
+}
+
 /// Where the last frame put things; mouse hits resolve against it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Geometry {
@@ -140,12 +161,14 @@ pub struct App {
     pub identity: IdentityStore,
     /// Set when the operator changes manual lane levels; the event loop persists it.
     pub identity_dirty: bool,
-    /// The message drawer for `(lane_index, box)`, while open.
-    pub message_box: Option<(usize, MessageBox)>,
+    /// The message drawer for `(target, box)`, while open.
+    pub message_box: Option<(DrawerTarget, MessageBox)>,
     /// Shared message drawer entry point.
     pub messenger: Messenger,
-    /// A message submitted from `message_box`: `(sid, name, text)` for the event loop to deliver.
-    pub send_message: Option<(String, String, String)>,
+    /// Whether the `assistant` plugin is enabled (checked at startup in `run`).
+    pub assistant_available: bool,
+    /// A message submitted from `message_box` for the event loop to deliver.
+    pub send_message: Option<OutgoingMessage>,
     /// `J` / `K` past the edge of a group: the move for the event loop to write to the records.
     pub regroup: Option<Regroup>,
     /// A change made in the panel: `Some(value)` saves it to `config.yaml` and calls
@@ -199,6 +222,7 @@ impl App {
             identity_dirty: false,
             message_box: None,
             messenger: Messenger::text_only(),
+            assistant_available: true,
             send_message: None,
             regroup: None,
             save: None,
@@ -806,13 +830,12 @@ impl App {
             }
             return;
         }
-        if let Some((lane_index, mut message_box)) = self.message_box.take() {
+        if let Some((target, mut message_box)) = self.message_box.take() {
             match message_box.handle_key(key) {
-                MessageAction::Stay => self.message_box = Some((lane_index, message_box)),
+                MessageAction::Stay => self.message_box = Some((target, message_box)),
                 MessageAction::Cancel => {}
                 MessageAction::Submit(text) => {
-                    let lane = &self.payload.lanes[lane_index];
-                    self.send_message = Some((lane.sid.clone(), lane.target(), text));
+                    self.send_message = Some(self.outgoing_message(target, text));
                 }
             }
             return;
@@ -884,12 +907,30 @@ impl App {
                     let lane = &self.payload.lanes[index];
                     if lane.live {
                         match self.messenger.open_for_key(code, lane.target()) {
-                            Ok(message_box) => self.message_box = Some((index, message_box)),
+                            Ok(message_box) => {
+                                self.message_box = Some((DrawerTarget::Lane(index), message_box))
+                            }
                             Err(reason) => self.notice = Some(reason),
                         }
                     } else {
                         self.notice = Some(format!("{}: not running", lane.target()));
                     }
+                }
+            }
+            KeyCode::Char('@')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if !self.assistant_available {
+                    self.notice = Some("assistant plugin is not enabled".to_owned());
+                } else {
+                    let selected_session = self.cursor_lane().map(Lane::target);
+                    let message_box = MessageBox::for_assistant(selected_session.as_deref());
+                    self.message_box = Some((
+                        DrawerTarget::Assistant { selected_session },
+                        message_box,
+                    ));
                 }
             }
             KeyCode::Tab | KeyCode::Char('.') => self.select_message(1),
@@ -931,13 +972,29 @@ impl App {
     }
 
     pub fn poll_message_submit(&mut self) {
-        if let Some((lane_index, mut message_box)) = self.message_box.take() {
+        if let Some((target, mut message_box)) = self.message_box.take() {
             if let Some(text) = message_box.poll_submit() {
-                let lane = &self.payload.lanes[lane_index];
-                self.send_message = Some((lane.sid.clone(), lane.target(), text));
+                self.send_message = Some(self.outgoing_message(target, text));
             } else {
-                self.message_box = Some((lane_index, message_box));
+                self.message_box = Some((target, message_box));
             }
+        }
+    }
+
+    fn outgoing_message(&self, target: DrawerTarget, text: String) -> OutgoingMessage {
+        match target {
+            DrawerTarget::Lane(lane_index) => {
+                let lane = &self.payload.lanes[lane_index];
+                OutgoingMessage::Agent {
+                    sid: lane.sid.clone(),
+                    name: lane.target(),
+                    text,
+                }
+            }
+            DrawerTarget::Assistant { selected_session } => OutgoingMessage::Assistant {
+                selected_session,
+                text,
+            },
         }
     }
 
@@ -1842,7 +1899,7 @@ impl App {
             .count
             .map_or_else(String::new, |count| format!("{count}  "));
         format!(
-            "{count}h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  A artifacts  d ^y kill  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
+            "{count}h/l fold  H/L lvl  J/K move  ←/→ pan  [] zoom  j/k  ⏎ peek  f/a/p  {message_hint}  @ ask  A artifacts  d ^y kill  tab  /{host_hint}  s/i  n  C cfg  q   {zoom} {}",
             flags.join(" ")
         )
     }
@@ -2513,7 +2570,11 @@ mod tests {
         assert!(app.message_box.is_none());
         assert_eq!(
             app.send_message.take(),
-            Some(("sid-one".into(), "one".into(), "ship it".into()))
+            Some(OutgoingMessage::Agent {
+                sid: "sid-one".into(),
+                name: "one".into(),
+                text: "ship it".into(),
+            })
         );
 
         app.payload.lanes[0].live = false;
@@ -2551,13 +2612,77 @@ mod tests {
         assert!(!app.goto_peek);
         assert_eq!(
             app.send_message.take(),
-            Some(("sid-one".into(), "one".into(), "hello world".into()))
+            Some(OutgoingMessage::Agent {
+                sid: "sid-one".into(),
+                name: "one".into(),
+                text: "hello world".into(),
+            })
         );
 
         app.payload.lanes[0].live = false;
         app.handle_key(KeyEvent::from(KeyCode::Char('M')));
         assert!(app.message_box.is_none());
         assert_eq!(app.notice.as_deref(), Some("one: not running"));
+    }
+
+    #[test]
+    fn at_opens_assistant_drawer_for_live_ended_and_group_rows_and_keeps_pastes_literal() {
+        let mut app = app();
+        assert!(app.hint_line().contains("@ ask"));
+        // Live lane: carries selected session name; pasted text with shortcuts stays literal.
+        app.handle_key(KeyEvent::from(KeyCode::Char('@')));
+        assert!(app.message_box.is_some());
+        app.handle_paste("change foo\nq/d @j k in this session");
+        assert!(!app.quit);
+        assert!(!app.searching);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.message_box.is_none());
+        assert_eq!(
+            app.send_message.take(),
+            Some(OutgoingMessage::Assistant {
+                selected_session: Some("one".into()),
+                text: "change foo q/d @j k in this session".into(),
+            })
+        );
+
+        // Ended lane: `@` still works so the operator can ask tx-assistant to respawn/inspect it.
+        app.payload.lanes[0].live = false;
+        app.handle_key(KeyEvent::from(KeyCode::Char('@')));
+        assert!(app.message_box.is_some());
+        for character in "respawn this".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.send_message.take(),
+            Some(OutgoingMessage::Assistant {
+                selected_session: Some("one".into()),
+                text: "respawn this".into(),
+            })
+        );
+
+        // Group header: opens assistant drawer with no selected session.
+        app.cursor = Some(Cursor::Group(0));
+        app.handle_key(KeyEvent::from(KeyCode::Char('@')));
+        assert!(app.message_box.is_some());
+        for character in "status?".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(character)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(
+            app.send_message.take(),
+            Some(OutgoingMessage::Assistant {
+                selected_session: None,
+                text: "status?".into(),
+            })
+        );
+
+        // `/` still enters search and `@` inside search types `@`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert!(app.searching);
+        app.handle_key(KeyEvent::from(KeyCode::Char('@')));
+        assert_eq!(app.search, "@");
+        assert!(app.message_box.is_none());
     }
 
     #[test]

@@ -319,8 +319,9 @@ agent records for `tx respawn`, and stopping local or remote agents alike): past
 picker as key presses, and ordinary text holds no Ctrl-Y. Enter attaches the pick where the picker was opened
 (nested into the launching view's pane, else the terminal switched to it). As on a timeline lane, f
 focuses the pane already showing it, a
-picks a pane to attach it into, p opens it in a full-screen popup, m writes it a message and M
-dictates one (alt-f, alt-a, alt-p, alt-m and alt-M while searching). M needs Handy or a command in
+picks a pane to attach it into, p opens it in a full-screen popup, m writes it a message, M
+dictates one, and @ opens a message box to `tx-assistant` carrying the highlighted session as
+`<from-user session="<selected>">` (alt-f, alt-a, alt-p, alt-m, alt-M and alt-@ while searching; `/` stays search). M needs Handy or a command in
 `plugins.ui.settings.voice`; press it again to finish and send. A custom command
 cannot be cancelled, so a transcript that arrives after the drawer has closed can reach the picker
 as key presses, as can any other text pasted there.
@@ -339,7 +340,7 @@ Tier `ui` (it requires `ui` and needs `nvim`); its program is `tx-spawn`. The fo
 **`assistant`**: `assistant warm` starts the `tx-assistant` agent (Claude, `opus`, effort
 `medium`, roles COMMON and TX-ASSISTANT, tag `tx-system`) unless it is running, respawning a
 stopped one in place under a lock. It runs in a worktree of its own small repository under
-`<data>/plugins/assistant/home`. `assistant ask` delivers one line to it; prefix+/ is the key (see
+`<data>/plugins/assistant/home`. `assistant ask` delivers one line to it (`--session` sets `<from-user session="…">`); prefix+/, and `@` in the timeline and picker, use it (see
 [Messaging](messaging.md)).
 Tier `ui`; it runs as the program `tx-assistant` (`plugins/assistant/plugin.yaml`), which
 starts the assistant through the Claude engine's program (`engine-claude`).
@@ -392,7 +393,7 @@ markers; `timeline health` prints, per agent record, what the timeline can read 
 agent (when no pane shows it, the timeline stays open and says so), Enter goes to the linked
 `timeline-peek` pane (or says there is none), a picks a pane to attach the agent into (h/j/k/l, arrows, a pane number or a click, under a gold border, starting
 on the pane prefix+T was pressed in; Enter attaches, Esc cancels), p opens it in a full-screen
-popup, and d arms a stop of the highlighted live agent (Ctrl-Y confirms through the same shared
+popup, `@` opens the bottom message box to `tx-assistant` carrying the selected lane's session as `<from-user session="<selected>">` (live or ended; `/` stays search), and d arms a stop of the highlighted live agent (Ctrl-Y confirms through the same shared
 guarded stop path as the picker and prefix+X; guarded sessions such as `tx-assistant`, ended lanes,
 and pasted text never stop an agent). The number left of each row is how many presses of j or k reach it, so 5j or 3k goes straight there; a count stops at
 the first or last row, and Esc clears it. j/k also stop on the group headers; there J/K move the whole group down or up, and the order is

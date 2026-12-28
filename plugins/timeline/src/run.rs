@@ -26,7 +26,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 
-use tx_client::message::{Messenger, resolve_via, send_as_operator, sent_confirmation};
+use tx_client::message::{Messenger, deliver_as_operator};
 use tx_client::settings::{Store, Values};
 use tx_client::show::Show;
 use tx_client::tmux::Ui;
@@ -269,16 +269,8 @@ fn event_loop(
         }
         app.poll_message_submit();
         if let Some((sid, name, text)) = app.send_message.take() {
-            let outcome = if tx_client::remote::split_target(&name).is_some() {
-                tx_client::remote::send_message(core, &name, &text)
-            } else {
-                core.resolve(&sid)
-                    .and_then(|id| send_as_operator(core, &id, &text, resolve_via(core)))
-                    .map(drop)
-                    .map_err(|error| error.to_string())
-            };
-            match outcome {
-                Ok(()) => app.status = Some(sent_confirmation(&name)),
+            match deliver_as_operator(core, &sid, &name, &text) {
+                Ok(confirmation) => app.status = Some(confirmation),
                 Err(error) => app.notice = Some(error),
             }
             dirty = true;

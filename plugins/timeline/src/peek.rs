@@ -3,7 +3,9 @@
 //!
 //! Renders a clean, flicker-free stripped-text view of the focused session's conversation with
 //! the bottom Claude / Codex / Antigravity input box stripped and instant scrollback
-//! (`j`/`k`, `Ctrl-u`/`Ctrl-d`, `PageUp`/`PageDown`, mouse wheel, `g`/`G`).
+//! (`j`/`k`, `Ctrl-u`/`Ctrl-d`, `PageUp`/`PageDown`, mouse wheel, `g`/`G`), plus `m`/`M` to
+//! open the shared typed/voice message drawer for the shown session while staying view-only
+//! otherwise.
 //!
 //! Focus observation and all tmux switching / sizing / capture work run off the UI thread behind
 //! a single-element latest-wins queue, so timeline navigation never waits on peek and rapid moves
@@ -19,14 +21,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
-    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
+use tx_client::message::{
+    DRAWER_HEIGHT, MessageAction, MessageBox, Messenger, deliver_as_operator,
+};
 use tx_client::show::Show;
-use tx_client::theme::active;
+use tx_client::theme::{Role, active};
 use tx_client::tmux::{BADGE_OPTION, PREVIEW_CLIENT_TERM, SHOWS_OPTION, Ui};
 use tx_client::views::{self, ViewKind, ViewRequest};
 use tx_core::TxCore;
@@ -46,6 +52,8 @@ const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SETTLE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Longer dwell before opening a brand-new SSH remote proxy for an unproxied remote lane.
 const REMOTE_OPEN_DWELL: Duration = Duration::from_millis(350);
+/// How long a transient confirmation or error notice stays visible on the bottom row.
+const NOTICE_TTL: Duration = Duration::from_secs(4);
 const MOUSE_WHEEL_LINES: usize = 3;
 const FOCUS_IN_BYTES: &str = "1b 5b 49";
 
@@ -82,7 +90,12 @@ impl ViewerTerminal {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         write!(stdout, "\x1b[?1049h\x1b[?25l")?;
-        execute!(stdout, EnableMouseCapture, EnableFocusChange)?;
+        execute!(
+            stdout,
+            EnableMouseCapture,
+            EnableFocusChange,
+            EnableBracketedPaste
+        )?;
         stdout.flush()?;
         Ok(Some(Self))
     }
@@ -91,7 +104,12 @@ impl ViewerTerminal {
 impl Drop for ViewerTerminal {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableMouseCapture, DisableFocusChange);
+        let _ = execute!(
+            stdout,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            DisableFocusChange
+        );
         let _ = write!(stdout, "\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
         let _ = disable_raw_mode();
@@ -384,16 +402,40 @@ impl SelectionQueue {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MessageTarget {
+    sid: String,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PeekTarget {
+    Live(MessageTarget),
+    NotRunning(String),
+    Unavailable(String),
+}
+
 enum ViewContent {
     Lines {
         session: String,
+        target: MessageTarget,
         lines: Vec<String>,
     },
     Status {
+        target: PeekTarget,
         title: String,
         detail: String,
         hint: String,
     },
+}
+
+impl ViewContent {
+    fn target(&self) -> PeekTarget {
+        match self {
+            Self::Lines { target, .. } => PeekTarget::Live(target.clone()),
+            Self::Status { target, .. } => target.clone(),
+        }
+    }
 }
 
 /// Creates (or reuses) the managed `timeline-peek[-<key>]` `tx` session and optionally shows it.
@@ -533,6 +575,7 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
             size_holder: None,
             held_size: None,
             displayed_session: None,
+            displayed_target: None,
             displayed_generation: 0,
         };
         worker.run();
@@ -545,6 +588,12 @@ pub fn run(core: &TxCore, key: Option<&str>) -> io::Result<()> {
         displayed_session: None,
         scroll_offset: 0,
         last_frame: None,
+        messenger: Messenger::from_core(core),
+        message_box: None,
+        notice: None,
+        deliver: |target: &MessageTarget, text: &str| {
+            deliver_as_operator(core, &target.sid, &target.name, text)
+        },
     };
 
     let result = viewer.run();
@@ -594,6 +643,7 @@ struct PeekWorker {
     size_holder: Option<SizeHolder>,
     held_size: Option<(String, usize, usize, u64)>,
     displayed_session: Option<String>,
+    displayed_target: Option<MessageTarget>,
     displayed_generation: u64,
 }
 
@@ -717,8 +767,10 @@ impl PeekWorker {
 
         let Some(entry) = selection.entry else {
             self.displayed_session = None;
+            self.displayed_target = None;
             self.release_size_holder();
             self.send_status(
+                PeekTarget::Unavailable("no session focused".to_owned()),
                 self.channel_label.clone(),
                 "waiting for timeline focus".to_owned(),
                 "move cursor in tx timeline (or prefix+T)  ·  q quit".to_owned(),
@@ -731,6 +783,7 @@ impl PeekWorker {
 
         if !entry.live {
             self.displayed_session = None;
+            self.displayed_target = None;
             self.has_shown_once = true;
             self.release_size_holder();
             let detail = if entry.meta.is_empty() {
@@ -739,6 +792,7 @@ impl PeekWorker {
                 format!("ended  ·  {}", entry.meta)
             };
             self.send_status(
+                PeekTarget::NotRunning(entry.name.clone()),
                 entry.name.clone(),
                 detail,
                 "j/k in timeline  ·  A artifacts  ·  q quit".to_owned(),
@@ -748,6 +802,11 @@ impl PeekWorker {
             }
             return;
         }
+
+        let message_target = MessageTarget {
+            sid: entry.sid.clone(),
+            name: entry.name.clone(),
+        };
 
         if let Some((host, agent)) = tx_client::remote::split_target(&entry.name) {
             let proxy_session = tx_client::remote::proxy_session_name(host, agent);
@@ -762,7 +821,7 @@ impl PeekWorker {
                 .is_some()
             {
                 if !self.queue.is_superseded(generation) {
-                    self.show_live_session(&proxy_session, generation);
+                    self.show_live_session(&proxy_session, message_target, generation);
                 }
                 return;
             }
@@ -777,9 +836,11 @@ impl PeekWorker {
                 .map(|(_, reason)| reason.clone())
             {
                 self.displayed_session = None;
+                self.displayed_target = None;
                 self.has_shown_once = true;
                 self.release_size_holder();
                 self.send_status(
+                    PeekTarget::Unavailable(format!("{}: {reason}", entry.name)),
                     entry.name.clone(),
                     reason,
                     "move cursor in timeline  ·  q quit".to_owned(),
@@ -801,9 +862,11 @@ impl PeekWorker {
             }
 
             self.displayed_session = None;
+            self.displayed_target = None;
             self.has_shown_once = true;
             self.release_size_holder();
             self.send_status(
+                PeekTarget::Live(message_target),
                 entry.name.clone(),
                 "connecting remote proxy...".to_owned(),
                 "move cursor in timeline to cancel  ·  q quit".to_owned(),
@@ -831,9 +894,11 @@ impl PeekWorker {
                 return;
             }
             self.displayed_session = None;
+            self.displayed_target = None;
             self.has_shown_once = true;
             self.release_size_holder();
             self.send_status(
+                PeekTarget::NotRunning(entry.name.clone()),
                 entry.name.clone(),
                 "session not running".to_owned(),
                 "move cursor in timeline  ·  q quit".to_owned(),
@@ -845,17 +910,19 @@ impl PeekWorker {
         }
 
         if !self.queue.is_superseded(generation) {
-            self.show_live_session(&entry.name, generation);
+            self.show_live_session(&entry.name, message_target, generation);
         }
     }
 
-    fn show_live_session(&mut self, target_session: &str, generation: u64) {
-        if self.own_session.as_deref() == Some(target_session) {
+    fn show_live_session(&mut self, capture_session: &str, target: MessageTarget, generation: u64) {
+        if self.own_session.as_deref() == Some(capture_session) {
             self.displayed_session = None;
+            self.displayed_target = None;
             self.has_shown_once = true;
             self.release_size_holder();
             self.send_status(
-                target_session.to_owned(),
+                PeekTarget::Unavailable("cannot message own session".to_owned()),
+                capture_session.to_owned(),
                 "cannot peek own session".to_owned(),
                 "move cursor in timeline  ·  q quit".to_owned(),
             );
@@ -865,14 +932,15 @@ impl PeekWorker {
             return;
         }
 
-        self.displayed_session = Some(target_session.to_owned());
+        self.displayed_session = Some(capture_session.to_owned());
+        self.displayed_target = Some(target);
         self.displayed_generation = generation;
         self.has_shown_once = true;
 
-        self.refresh_displayed(target_session, generation);
+        self.refresh_displayed(capture_session, generation);
 
         if !self.queue.is_superseded(generation) {
-            self.publish_shows(target_session);
+            self.publish_shows(capture_session);
         }
     }
 
@@ -914,10 +982,15 @@ impl PeekWorker {
             Ok(output) => output,
             Err(_) => {
                 if !self.queue.is_superseded(generation) && !self.ui.has_session(target_session) {
+                    let display_name = self
+                        .displayed_target
+                        .take()
+                        .map_or_else(|| target_session.to_owned(), |target| target.name);
                     self.displayed_session = None;
                     self.release_size_holder();
                     self.send_status(
-                        target_session.to_owned(),
+                        PeekTarget::NotRunning(display_name.clone()),
+                        display_name,
                         "session not running".to_owned(),
                         "move cursor in timeline  ·  q quit".to_owned(),
                     );
@@ -931,8 +1004,16 @@ impl PeekWorker {
         }
 
         let lines = strip::prepare_lines(&captured);
+        let target = self
+            .displayed_target
+            .clone()
+            .unwrap_or_else(|| MessageTarget {
+                sid: String::new(),
+                name: target_session.to_owned(),
+            });
         let _ = self.sender.send(ViewContent::Lines {
             session: target_session.to_owned(),
+            target,
             lines,
         });
     }
@@ -1028,8 +1109,9 @@ impl PeekWorker {
         self.ui.refresh_labels();
     }
 
-    fn send_status(&self, title: String, detail: String, hint: String) {
+    fn send_status(&self, target: PeekTarget, title: String, detail: String, hint: String) {
         let _ = self.sender.send(ViewContent::Status {
+            target,
             title,
             detail,
             hint,
@@ -1037,19 +1119,39 @@ impl PeekWorker {
     }
 }
 
-struct PeekViewer {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Status,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Notice {
+    kind: NoticeKind,
+    text: String,
+    expires_at: Instant,
+}
+
+struct PeekViewer<D> {
     queue: Arc<SelectionQueue>,
     content_receiver: Receiver<ViewContent>,
     current_content: Option<ViewContent>,
     displayed_session: Option<String>,
     scroll_offset: usize,
-    last_frame: Option<String>,
+    last_frame: Option<Vec<u8>>,
+    messenger: Messenger,
+    message_box: Option<(MessageTarget, MessageBox)>,
+    notice: Option<Notice>,
+    deliver: D,
 }
 
-impl PeekViewer {
+impl<D> PeekViewer<D>
+where
+    D: FnMut(&MessageTarget, &str) -> Result<String, String>,
+{
     fn run(&mut self) -> io::Result<()> {
-        while !STOP_REQUESTED.load(Ordering::SeqCst) {
-            let mut content_updated = false;
+        'viewer: while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            let mut needs_render = false;
             while let Ok(content) = self.content_receiver.try_recv() {
                 match &content {
                     ViewContent::Lines { session, .. } => {
@@ -1065,29 +1167,126 @@ impl PeekViewer {
                     }
                 }
                 self.current_content = Some(content);
-                content_updated = true;
+                needs_render = true;
             }
 
-            if content_updated {
+            let now = Instant::now();
+            if self.poll_message_submit(now) {
+                needs_render = true;
+            }
+            if self.expire_notice(now) {
+                needs_render = true;
+            }
+
+            if needs_render {
                 self.render()?;
             }
 
-            if event::poll(UI_POLL_INTERVAL)? {
+            let poll_timeout = self.poll_timeout(Instant::now());
+            if event::poll(poll_timeout)? {
                 let mut should_render = false;
                 if self.handle_event(event::read()?, &mut should_render) {
-                    break;
+                    break 'viewer;
                 }
                 while event::poll(Duration::ZERO)? {
                     if self.handle_event(event::read()?, &mut should_render) {
-                        return Ok(());
+                        break 'viewer;
                     }
+                }
+                if self.poll_message_submit(Instant::now()) {
+                    should_render = true;
                 }
                 if should_render {
                     self.render()?;
                 }
             }
         }
+        self.cancel_open_message_box();
         Ok(())
+    }
+
+    fn poll_timeout(&self, now: Instant) -> Duration {
+        let mut timeout = UI_POLL_INTERVAL;
+        if let Some((_, message_box)) = &self.message_box
+            && let Some(message_wait) = message_box.pending_timeout()
+        {
+            timeout = timeout.min(message_wait);
+        }
+        if let Some(notice) = &self.notice {
+            timeout = timeout.min(notice.expires_at.saturating_duration_since(now));
+        }
+        timeout
+    }
+
+    fn set_notice(&mut self, kind: NoticeKind, text: String, now: Instant) {
+        self.notice = Some(Notice {
+            kind,
+            text,
+            expires_at: now + NOTICE_TTL,
+        });
+    }
+
+    fn expire_notice(&mut self, now: Instant) -> bool {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.expires_at)
+        {
+            self.notice = None;
+            return true;
+        }
+        false
+    }
+
+    fn open_message_box(&mut self, code: char, now: Instant) {
+        let target = match self.current_content.as_ref().map(ViewContent::target) {
+            Some(PeekTarget::Live(target)) => target,
+            Some(PeekTarget::NotRunning(name)) => {
+                self.set_notice(NoticeKind::Error, format!("{name}: not running"), now);
+                return;
+            }
+            Some(PeekTarget::Unavailable(reason)) => {
+                self.set_notice(NoticeKind::Error, reason, now);
+                return;
+            }
+            None => {
+                self.set_notice(NoticeKind::Error, "no session focused".to_owned(), now);
+                return;
+            }
+        };
+        match self.messenger.open_for_key(code, &target.name) {
+            Ok(message_box) => {
+                self.notice = None;
+                self.message_box = Some((target, message_box));
+            }
+            Err(reason) => self.set_notice(NoticeKind::Error, reason, now),
+        }
+    }
+
+    fn submit_message(&mut self, target: &MessageTarget, text: &str, now: Instant) {
+        match (self.deliver)(target, text) {
+            Ok(confirmation) => self.set_notice(NoticeKind::Status, confirmation, now),
+            Err(error) => self.set_notice(NoticeKind::Error, error, now),
+        }
+    }
+
+    fn poll_message_submit(&mut self, now: Instant) -> bool {
+        let Some((target, mut message_box)) = self.message_box.take() else {
+            return false;
+        };
+        if let Some(text) = message_box.poll_submit() {
+            self.submit_message(&target, &text, now);
+            true
+        } else {
+            self.message_box = Some((target, message_box));
+            false
+        }
+    }
+
+    fn cancel_open_message_box(&mut self) {
+        if let Some((_, mut message_box)) = self.message_box.take() {
+            let _ = message_box.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
     }
 
     fn handle_event(&mut self, incoming: Event, should_render: &mut bool) -> bool {
@@ -1098,31 +1297,56 @@ impl PeekViewer {
 
         match incoming {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Char('q') => return true,
-                    KeyCode::Char('c') if control => return true,
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                if let Some((target, mut message_box)) = self.message_box.take() {
+                    match message_box.handle_key(key) {
+                        MessageAction::Stay => self.message_box = Some((target, message_box)),
+                        MessageAction::Cancel => {}
+                        MessageAction::Submit(text) => {
+                            self.submit_message(&target, &text, Instant::now());
+                        }
                     }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(1);
+                    *should_render = true;
+                } else {
+                    if self.notice.take().is_some() {
+                        *should_render = true;
                     }
-                    KeyCode::Char('d') if control => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
+                    match key.code {
+                        KeyCode::Char('q') => return true,
+                        KeyCode::Char('c') if control => return true,
+                        KeyCode::Char(code) if !control && !alt && Messenger::accepts_key(code) => {
+                            self.open_message_box(code, Instant::now());
+                            *should_render = true;
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            self.scroll_offset = self.scroll_offset.saturating_add(1);
+                        }
+                        KeyCode::Char('d') if control => {
+                            self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                        }
+                        KeyCode::Char('u') if control => {
+                            self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
+                        }
+                        KeyCode::PageUp => {
+                            self.scroll_offset = self.scroll_offset.saturating_add(half_page);
+                        }
+                        KeyCode::Char('G') => self.scroll_offset = 0,
+                        KeyCode::Char('g') => self.scroll_offset = usize::MAX / 2,
+                        _ => {}
                     }
-                    KeyCode::Char('u') if control => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
-                    }
-                    KeyCode::PageDown => {
-                        self.scroll_offset = self.scroll_offset.saturating_sub(half_page);
-                    }
-                    KeyCode::PageUp => {
-                        self.scroll_offset = self.scroll_offset.saturating_add(half_page);
-                    }
-                    KeyCode::Char('G') => self.scroll_offset = 0,
-                    KeyCode::Char('g') => self.scroll_offset = usize::MAX / 2,
-                    _ => {}
+                }
+            }
+            Event::Paste(text) => {
+                if let Some((_, message_box)) = &mut self.message_box {
+                    message_box.handle_paste(&text);
+                    *should_render = true;
                 }
             }
             Event::Mouse(mouse) => match mouse.kind {
@@ -1144,77 +1368,144 @@ impl PeekViewer {
         if self.scroll_offset != previous_scroll {
             *should_render = true;
         }
-        self.queue.update_viewport(
-            columns,
-            rows,
-            self.scroll_offset > 0,
-            reclaim_size,
-        );
+        self.queue
+            .update_viewport(columns, rows, self.scroll_offset > 0, reclaim_size);
         false
     }
 
     fn render(&mut self) -> io::Result<()> {
-        let Some(content) = self.current_content.as_ref() else {
-            return Ok(());
+        let (columns, rows) = terminal_dimensions();
+        if let Some(frame) = self.build_frame(columns, rows)? {
+            self.write_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    fn build_frame(&mut self, columns: usize, rows: usize) -> io::Result<Option<Vec<u8>>> {
+        if columns == 0 || rows == 0 {
+            return Ok(None);
+        }
+        if self.current_content.is_none() && self.notice.is_none() && self.message_box.is_none() {
+            return Ok(None);
+        }
+
+        let width_u16 = columns.min(usize::from(u16::MAX)) as u16;
+        let rows_u16 = rows.min(usize::from(u16::MAX)) as u16;
+        let drawer_height = self.message_box.as_ref().map(|(_, message_box)| {
+            let max_drawer = (rows_u16 / 2).max(DRAWER_HEIGHT).min(rows_u16);
+            usize::from(message_box.drawer_height(width_u16).min(max_drawer))
+        });
+
+        // Clamp scroll offset before deciding whether the scroll bar is needed.
+        if let Some(ViewContent::Lines { lines, .. }) = self.current_content.as_ref() {
+            let clamp_rows = match drawer_height {
+                Some(height) => rows.saturating_sub(height),
+                None if self.notice.is_some() => rows.saturating_sub(1),
+                None => rows,
+            };
+            let max_scroll = lines.len().saturating_sub(clamp_rows);
+            if self.scroll_offset > max_scroll {
+                self.scroll_offset = max_scroll;
+            }
+        }
+
+        let bottom_bar = if drawer_height.is_some() {
+            None
+        } else if let Some(notice) = &self.notice {
+            let role = match notice.kind {
+                NoticeKind::Status => Role::Working,
+                NoticeKind::Error => Role::Failed,
+            };
+            Some((active().ansi_fg(role), format!("  {}", notice.text)))
+        } else if matches!(self.current_content, Some(ViewContent::Lines { .. }))
+            && self.scroll_offset > 0
+        {
+            Some((
+                "\x1b[2m".to_owned(),
+                format!(
+                    "  ↑ {} lines  ·  G live  ·  {}  ·  q quit",
+                    self.scroll_offset,
+                    self.messenger.key_hint()
+                ),
+            ))
+        } else {
+            None
         };
-        let frame = match content {
-            ViewContent::Status {
+
+        let reserved_bottom = drawer_height.unwrap_or(usize::from(bottom_bar.is_some()));
+        let content_rows = rows.saturating_sub(reserved_bottom);
+
+        let mut frame = Vec::with_capacity(columns * rows + 512);
+        frame.extend_from_slice(b"\x1b[H");
+        match self.current_content.as_ref() {
+            Some(ViewContent::Lines { lines, .. }) => {
+                let end = lines.len().saturating_sub(self.scroll_offset);
+                let start = end.saturating_sub(content_rows);
+                for row_index in 0..content_rows {
+                    if let Some(line) = lines.get(start + row_index) {
+                        frame.extend_from_slice(strip::clip_ansi(line, columns).as_bytes());
+                    }
+                    frame.extend_from_slice(b"\x1b[0m\x1b[K");
+                    if row_index + 1 < content_rows {
+                        frame.extend_from_slice(b"\r\n");
+                    }
+                }
+            }
+            Some(ViewContent::Status {
                 title,
                 detail,
                 hint,
-            } => format!(
-                "\x1b[0m\x1b[2J\x1b[H\r\n  \x1b[1m{title}\x1b[0m\r\n  \x1b[2m{detail}\x1b[0m\r\n\r\n  \x1b[2m{hint}\x1b[0m\r\n"
-            ),
-            ViewContent::Lines { lines, .. } => {
-                let (columns, rows) = terminal_dimensions();
-                if columns == 0 || rows == 0 {
-                    return Ok(());
-                }
-                let max_scroll = lines.len().saturating_sub(rows);
-                if self.scroll_offset > max_scroll {
-                    self.scroll_offset = max_scroll;
-                }
-
-                let mut frame = String::with_capacity(columns * rows + 256);
-                frame.push_str("\x1b[H");
-                if self.scroll_offset == 0 {
-                    let start = lines.len().saturating_sub(rows);
-                    for row_index in 0..rows {
-                        if let Some(line) = lines.get(start + row_index) {
-                            frame.push_str(&strip::clip_ansi(line, columns));
-                        }
-                        frame.push_str("\x1b[0m\x1b[K");
-                        if row_index + 1 < rows {
-                            frame.push_str("\r\n");
-                        }
+                ..
+            }) => {
+                let status_lines = [
+                    String::new(),
+                    format!("  \x1b[1m{title}\x1b[0m"),
+                    format!("  \x1b[2m{detail}\x1b[0m"),
+                    String::new(),
+                    format!("  \x1b[2m{hint}\x1b[0m"),
+                ];
+                for row_index in 0..content_rows {
+                    if let Some(line) = status_lines.get(row_index) {
+                        frame.extend_from_slice(strip::clip_ansi(line, columns).as_bytes());
                     }
-                } else {
-                    let content_rows = rows.saturating_sub(1);
-                    let end = lines.len().saturating_sub(self.scroll_offset);
-                    let start = end.saturating_sub(content_rows);
-                    for row_index in 0..content_rows {
-                        if let Some(line) = lines.get(start + row_index) {
-                            frame.push_str(&strip::clip_ansi(line, columns));
-                        }
-                        frame.push_str("\x1b[0m\x1b[K\r\n");
+                    frame.extend_from_slice(b"\x1b[0m\x1b[K");
+                    if row_index + 1 < content_rows {
+                        frame.extend_from_slice(b"\r\n");
                     }
-                    let bar = format!("  ↑ {} lines  ·  G live  ·  q quit", self.scroll_offset);
-                    frame.push_str("\x1b[2m");
-                    frame.push_str(&strip::clip_ansi(&bar, columns));
-                    frame.push_str("\x1b[0m\x1b[K");
                 }
-                frame
             }
-        };
-        self.write_frame(frame)
+            None => {
+                for row_index in 0..content_rows {
+                    frame.extend_from_slice(b"\x1b[0m\x1b[K");
+                    if row_index + 1 < content_rows {
+                        frame.extend_from_slice(b"\r\n");
+                    }
+                }
+            }
+        }
+
+        if let Some((prefix_ansi, bar_text)) = bottom_bar {
+            if content_rows > 0 {
+                frame.extend_from_slice(b"\r\n");
+            }
+            frame.extend_from_slice(prefix_ansi.as_bytes());
+            frame.extend_from_slice(strip::clip_ansi(&bar_text, columns).as_bytes());
+            frame.extend_from_slice(b"\x1b[0m\x1b[K");
+        } else if let (Some(height), Some((_, message_box))) =
+            (drawer_height, self.message_box.as_mut())
+        {
+            message_box.paint_drawer(&mut frame, content_rows as u16, width_u16, height as u16)?;
+        }
+
+        Ok(Some(frame))
     }
 
-    fn write_frame(&mut self, frame: String) -> io::Result<()> {
-        if self.last_frame.as_deref() == Some(frame.as_str()) {
+    fn write_frame(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        if self.last_frame.as_deref() == Some(frame.as_slice()) {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
-        stdout.write_all(frame.as_bytes())?;
+        stdout.write_all(&frame)?;
         stdout.flush()?;
         self.last_frame = Some(frame);
         Ok(())
@@ -1350,5 +1641,345 @@ mod tests {
             .take_ready(true, later)
             .expect("same-lane transition should apply immediately");
         assert_eq!(update.entry.as_ref().map(|entry| entry.live), Some(false));
+    }
+
+    fn test_viewer<F>(messenger: Messenger, deliver: F) -> PeekViewer<F>
+    where
+        F: FnMut(&MessageTarget, &str) -> Result<String, String>,
+    {
+        let (_sender, content_receiver) = mpsc::channel();
+        PeekViewer {
+            queue: Arc::new(SelectionQueue::new(100, 30)),
+            content_receiver,
+            current_content: None,
+            displayed_session: None,
+            scroll_offset: 0,
+            last_frame: None,
+            messenger,
+            message_box: None,
+            notice: None,
+            deliver,
+        }
+    }
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, modifiers))
+    }
+
+    fn press_char<D>(viewer: &mut PeekViewer<D>, character: char) -> bool
+    where
+        D: FnMut(&MessageTarget, &str) -> Result<String, String>,
+    {
+        let mut should_render = false;
+        let modifiers = if character.is_ascii_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        viewer.handle_event(
+            key_event(KeyCode::Char(character), modifiers),
+            &mut should_render,
+        )
+    }
+
+    fn frame_text<D>(viewer: &mut PeekViewer<D>, columns: usize, rows: usize) -> String
+    where
+        D: FnMut(&MessageTarget, &str) -> Result<String, String>,
+    {
+        let bytes = viewer
+            .build_frame(columns, rows)
+            .expect("build_frame")
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn live_lines(session: &str, sid: &str, name: &str, line_count: usize) -> ViewContent {
+        ViewContent::Lines {
+            session: session.to_owned(),
+            target: MessageTarget {
+                sid: sid.to_owned(),
+                name: name.to_owned(),
+            },
+            lines: (0..line_count)
+                .map(|index| format!("line {index}"))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn m_opens_drawer_types_submits_and_shows_confirmation() {
+        let mut sent = Vec::new();
+        let mut viewer = test_viewer(Messenger::text_only(), |target, text| {
+            sent.push((target.sid.clone(), target.name.clone(), text.to_owned()));
+            Ok(tx_client::message::sent_confirmation(&target.name))
+        });
+        viewer.current_content = Some(live_lines("worker", "sid-1", "worker", 10));
+
+        assert!(!press_char(&mut viewer, 'm'));
+        assert!(viewer.message_box.is_some());
+        let open_frame = frame_text(&mut viewer, 80, 24);
+        assert!(open_frame.contains("message worker"), "{open_frame}");
+        assert!(
+            open_frame.contains("enter send · esc cancel"),
+            "{open_frame}"
+        );
+
+        // Typing 'q' inside the drawer inserts 'q' rather than quitting peek.
+        for character in "hello q".chars() {
+            assert!(!press_char(&mut viewer, character));
+        }
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert!(viewer.message_box.is_none());
+        let confirmation_frame = frame_text(&mut viewer, 80, 24);
+        assert!(
+            confirmation_frame.contains("→ worker: sent"),
+            "{confirmation_frame}"
+        );
+
+        // Next key clears the notice; q quits once the drawer is closed.
+        assert!(press_char(&mut viewer, 'q'));
+        drop(viewer);
+        assert_eq!(
+            sent,
+            vec![(
+                "sid-1".to_owned(),
+                "worker".to_owned(),
+                "hello q".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn cancel_with_escape_ctrl_c_or_empty_enter_stays_in_peek() {
+        let mut delivered = 0usize;
+        let mut viewer = test_viewer(Messenger::text_only(), |_, _| {
+            delivered += 1;
+            Ok(String::new())
+        });
+        viewer.current_content = Some(live_lines("worker", "sid-1", "worker", 5));
+
+        for cancel_event in [
+            key_event(KeyCode::Esc, KeyModifiers::NONE),
+            key_event(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert!(!press_char(&mut viewer, 'm'));
+            assert!(!press_char(&mut viewer, 'x'));
+            let mut should_render = false;
+            assert!(!viewer.handle_event(cancel_event, &mut should_render));
+            assert!(viewer.message_box.is_none());
+        }
+
+        // Empty Enter cancels without delivering.
+        assert!(!press_char(&mut viewer, 'm'));
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(delivered, 0);
+    }
+
+    #[test]
+    fn m_and_shift_m_refuse_ended_and_missing_sessions_before_voice() {
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("voice.log");
+        let voice = tx_client::message::VoiceConfig::Command(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            format!("echo triggered >> '{}'", log_path.display()),
+        ]);
+        let mut viewer = test_viewer(Messenger::with_voice(voice), |_, _| Ok(String::new()));
+        viewer.current_content = Some(ViewContent::Status {
+            target: PeekTarget::NotRunning("old-worker".to_owned()),
+            title: "old-worker".to_owned(),
+            detail: "ended".to_owned(),
+            hint: "q quit".to_owned(),
+        });
+
+        assert!(!press_char(&mut viewer, 'm'));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(
+            viewer.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("old-worker: not running")
+        );
+
+        assert!(!press_char(&mut viewer, 'M'));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(
+            viewer.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("old-worker: not running")
+        );
+        assert!(
+            !log_path.exists(),
+            "voice command must not run for an ended session"
+        );
+
+        viewer.current_content = None;
+        assert!(!press_char(&mut viewer, 'm'));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(
+            viewer.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("no session focused")
+        );
+    }
+
+    #[test]
+    fn shift_m_voice_flow_records_pastes_submits_and_handles_disabled() {
+        let mut sent = Vec::new();
+        let mut viewer = test_viewer(Messenger::text_only(), |target, text| {
+            sent.push((target.name.clone(), text.to_owned()));
+            Ok(tx_client::message::sent_confirmation(&target.name))
+        });
+        viewer.current_content = Some(live_lines("worker", "sid-1", "worker", 10));
+
+        // Disabled voice opens no drawer and reports why.
+        assert!(!press_char(&mut viewer, 'M'));
+        assert!(viewer.message_box.is_none());
+        assert!(viewer.notice.is_some());
+
+        // Configured voice opens recording drawer, M finishes, paste + Enter submits cleanly.
+        viewer.messenger = Messenger::with_voice(tx_client::message::VoiceConfig::Command(vec![
+            "true".to_owned(),
+        ]));
+        assert!(!press_char(&mut viewer, 'M'));
+        assert!(viewer.message_box.is_some());
+        let recording_frame = frame_text(&mut viewer, 80, 24);
+        assert!(
+            recording_frame.contains("M finish & send"),
+            "{recording_frame}"
+        );
+
+        assert!(!press_char(&mut viewer, 'M'));
+        let transcribing_frame = frame_text(&mut viewer, 80, 24);
+        assert!(
+            transcribing_frame.contains("transcribing…"),
+            "{transcribing_frame}"
+        );
+
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            Event::Paste("ship the fix\nnow".to_owned()),
+            &mut should_render
+        ));
+        assert!(viewer.message_box.is_some());
+        assert!(
+            viewer
+                .message_box
+                .as_ref()
+                .and_then(|(_, message_box)| message_box.pending_timeout())
+                .is_some()
+        );
+
+        // Trailing Enter from Handy auto_submit is absorbed by the drawer and submits immediately.
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(
+            sent,
+            vec![("worker".to_owned(), "ship the fix now".to_owned())]
+        );
+    }
+
+    #[test]
+    fn remote_session_delivers_to_remote_target_not_proxy_session() {
+        let mut sent = Vec::new();
+        let mut viewer = test_viewer(Messenger::text_only(), |target, text| {
+            sent.push((target.sid.clone(), target.name.clone(), text.to_owned()));
+            Ok(tx_client::message::sent_confirmation(&target.name))
+        });
+        viewer.current_content = Some(live_lines(
+            "remote-studio-worker",
+            "remote-sid",
+            "studio:worker",
+            10,
+        ));
+
+        assert!(!press_char(&mut viewer, 'm'));
+        for character in "ping".chars() {
+            assert!(!press_char(&mut viewer, character));
+        }
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert_eq!(
+            sent,
+            vec![(
+                "remote-sid".to_owned(),
+                "studio:worker".to_owned(),
+                "ping".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn focus_change_while_drawer_open_keeps_original_recipient() {
+        let mut sent = Vec::new();
+        let mut viewer = test_viewer(Messenger::text_only(), |target, text| {
+            sent.push((target.name.clone(), text.to_owned()));
+            Ok(tx_client::message::sent_confirmation(&target.name))
+        });
+        viewer.current_content = Some(live_lines("worker-a", "sid-a", "worker-a", 10));
+
+        assert!(!press_char(&mut viewer, 'm'));
+        viewer.current_content = Some(live_lines("worker-b", "sid-b", "worker-b", 10));
+        for character in "stay".chars() {
+            assert!(!press_char(&mut viewer, character));
+        }
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert_eq!(sent, vec![("worker-a".to_owned(), "stay".to_owned())]);
+    }
+
+    #[test]
+    fn enter_and_i_stay_view_only_when_drawer_is_closed() {
+        let mut delivered = 0usize;
+        let mut viewer = test_viewer(Messenger::text_only(), |_, _| {
+            delivered += 1;
+            Ok(String::new())
+        });
+        viewer.current_content = Some(live_lines("worker", "sid-1", "worker", 10));
+
+        let mut should_render = false;
+        assert!(!viewer.handle_event(
+            key_event(KeyCode::Enter, KeyModifiers::NONE),
+            &mut should_render
+        ));
+        assert!(!press_char(&mut viewer, 'i'));
+        assert!(viewer.message_box.is_none());
+        assert_eq!(viewer.scroll_offset, 0);
+        drop(viewer);
+        assert_eq!(delivered, 0);
+    }
+
+    #[test]
+    fn scrolled_bar_advertises_message_hint_based_on_voice_availability() {
+        let mut viewer = test_viewer(Messenger::text_only(), |_, _| Ok(String::new()));
+        viewer.current_content = Some(live_lines("worker", "sid-1", "worker", 40));
+        viewer.scroll_offset = 5;
+
+        let text_only_frame = frame_text(&mut viewer, 100, 20);
+        assert!(text_only_frame.contains("m message"), "{text_only_frame}");
+        assert!(
+            !text_only_frame.contains("m/M message"),
+            "{text_only_frame}"
+        );
+
+        viewer.messenger = Messenger::with_voice(tx_client::message::VoiceConfig::Command(vec![
+            "true".to_owned(),
+        ]));
+        let voice_frame = frame_text(&mut viewer, 100, 20);
+        assert!(voice_frame.contains("m/M message"), "{voice_frame}");
     }
 }

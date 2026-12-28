@@ -1,9 +1,10 @@
 //! Shared bottom-drawer message box for sending an operator instruction to any running agent
-//! (`tx ui message`, picker, timeline, graph).
+//! (`tx ui message`, picker, timeline, peek, graph).
 //!
 //! Ratatui surfaces (`timeline`, `graph`) embed [`MessageBox::render_drawer`] directly over the
-//! bottom of their frame via [`MessageBox::split`]. Standalone callers (`tx ui message`, `picker`)
-//! call [`compose`], which validates the target, paints the same bottom drawer over the current
+//! bottom of their frame via [`MessageBox::split`]. Raw-terminal surfaces (`peek`) paint the same
+//! drawer via [`MessageBox::paint_drawer`]. Standalone callers (`tx ui message`, `picker`) call
+//! [`compose`], which validates the target, paints the same bottom drawer over the current
 //! terminal without clearing existing content, and delivers as `<from-user>`.
 
 use std::io::{self, Write};
@@ -566,6 +567,21 @@ impl MessageBox {
             theme.style(Role::Muted),
         );
     }
+
+    /// Render and paint the drawer directly to an ANSI stream `out` starting at 0-indexed
+    /// `top_row`. Used by non-ratatui terminal surfaces (`tx ui message`, picker, timeline peek).
+    pub fn paint_drawer(
+        &mut self,
+        out: &mut impl Write,
+        top_row: u16,
+        width: u16,
+        height: u16,
+    ) -> io::Result<()> {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        self.render_drawer(&mut buffer, area);
+        paint_drawer_rows(out, &buffer, top_row)
+    }
 }
 
 fn fill_surface(buffer: &mut Buffer, area: Rect, style: Style) {
@@ -607,6 +623,25 @@ pub fn send_as_operator(
 ) -> Result<DeliveryReceipt, CoreError> {
     let options = SendOptions::from(Sender::User { via }).start_wait(Duration::ZERO);
     core.send_message(target, text, options)
+}
+
+/// Deliver `text` as the operator to a local session (resolved by `sid`, falling back to `target`
+/// when `sid` is empty) or a remote `<host>:<agent>` target, returning the confirmation banner.
+pub fn deliver_as_operator(
+    core: &TxCore,
+    sid: &str,
+    target: &str,
+    text: &str,
+) -> Result<String, String> {
+    if crate::remote::split_target(target).is_some() {
+        crate::remote::send_message(core, target, text)?;
+    } else {
+        let lookup = if sid.is_empty() { target } else { sid };
+        core.resolve(lookup)
+            .and_then(|id| send_as_operator(core, &id, text, resolve_via(core)))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(sent_confirmation(target))
 }
 
 struct RawOverlayGuard;
@@ -656,10 +691,7 @@ fn run_drawer_overlay(mut message_box: MessageBox) -> io::Result<Option<String>>
             .min(rows);
         max_drawn_height = height;
         let top_row = rows.saturating_sub(height);
-        let area = Rect::new(0, 0, columns, height);
-        let mut buffer = Buffer::empty(area);
-        message_box.render_drawer(&mut buffer, area);
-        paint_drawer_rows(&mut stdout, &buffer, top_row)?;
+        message_box.paint_drawer(&mut stdout, top_row, columns, height)?;
 
         if let Some(wait) = message_box.pending_timeout()
             && !poll_event(wait)?

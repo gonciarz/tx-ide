@@ -171,3 +171,108 @@ fn usage_mistakes_exit_2() {
         cli.fails(args, 2);
     }
 }
+
+#[test]
+fn peek_m_and_shift_m_send_messages_to_the_focused_agent() {
+    tx_tests::require_tmux!();
+    tx_tests::require_python3!();
+    let cli = Cli::with_plugins_and_fake_engine(&["ui", "timeline"]);
+    let toggles = cli.dir.path().join("toggles");
+    cli.write_yaml(&format!(
+        "plugins:\n  ui: {{ settings: {{ voice: [sh, -c, 'echo toggle >> {}'] }} }}\n",
+        toggles.display()
+    ));
+    let sid = cli.create_fake("worker");
+    let focus_entry = serde_json::json!({
+        "name": "worker",
+        "sid": sid,
+        "live": true,
+        "state": "idle",
+        "meta": ""
+    })
+    .to_string();
+    assert!(
+        cli.tmux(&["set-option", "-g", "@tx-timeline-focus", &focus_entry])
+            .status
+            .success()
+    );
+
+    let peek_command = format!(
+        "{} {} timeline peek",
+        tx_tests::tx_bin().display(),
+        cli.arguments()
+    );
+    assert!(
+        cli.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "Peek",
+            "-x",
+            "120",
+            "-y",
+            "30",
+            &peek_command,
+        ])
+        .status
+        .success()
+    );
+
+    let shows = |target: &str, text: &str| {
+        let shown = cli.wait_for(10, || {
+            cli.tmux_out(&["capture-pane", "-p", "-t", target])
+                .contains(text)
+        });
+        assert!(
+            shown,
+            "{target} never showed {text:?}: {}",
+            cli.tmux_out(&["capture-pane", "-p", "-t", target])
+        );
+    };
+    let toggled = |times: usize| {
+        cli.wait_for(5, || {
+            std::fs::read_to_string(&toggles).is_ok_and(|runs| runs.lines().count() == times)
+        })
+    };
+
+    // Seed visible text in the fake agent's pane (`sleep 600` prints nothing on its own) and wait
+    // until peek captures and renders it.
+    cli.tmux(&["send-keys", "-t", "=worker:", "-l", "worker-ready"]);
+    shows("=Peek:", "worker-ready");
+
+    // m opens the typed message drawer and delivers to worker.
+    cli.tmux(&["send-keys", "-t", "=Peek:", "m"]);
+    shows("=Peek:", "message worker");
+    shows("=Peek:", "enter send · esc cancel");
+    cli.tmux(&["send-keys", "-t", "=Peek:", "-l", "hello from peek"]);
+    cli.tmux(&["send-keys", "-t", "=Peek:", "Enter"]);
+    shows("=Peek:", "→ worker: sent");
+    shows("=worker:", "hello from peek</from-user>");
+
+    // M opens voice dictation, second M stops and bracketed paste auto-submits.
+    cli.tmux(&["send-keys", "-t", "=Peek:", "M"]);
+    shows("=Peek:", "M finish & send");
+    assert!(toggled(1), "M did not start dictation");
+
+    cli.tmux(&["send-keys", "-t", "=Peek:", "M"]);
+    shows("=Peek:", "transcribing…");
+    assert!(toggled(2), "second M did not stop dictation");
+
+    cli.tmux(&["set-buffer", "voice from peek"]);
+    cli.tmux(&["paste-buffer", "-p", "-t", "=Peek:"]);
+    shows("=Peek:", "→ worker: sent");
+    shows("=worker:", "voice from peek</from-user>");
+
+    // Enter and i stay view-only (no live mode).
+    cli.tmux(&["send-keys", "-t", "=Peek:", "Enter", "i", "should-not-send"]);
+    cli.tmux(&["send-keys", "-t", "=Peek:", "q"]);
+    let exited = cli.wait_for(5, || {
+        !cli.tmux(&["has-session", "-t", "=Peek"]).status.success()
+    });
+    assert!(exited, "q did not quit peek");
+    assert!(
+        !cli.tmux_out(&["capture-pane", "-p", "-t", "=worker:"])
+            .contains("should-not-send"),
+        "Enter/i must not enter live mode"
+    );
+}

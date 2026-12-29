@@ -1162,10 +1162,8 @@ fn what_was_said_outlives_the_pane_and_the_recorder() {
 /// Off macOS, `setup` for a server on another machine wants an ffmpeg of the system's that reads
 /// PulseAudio, and says how to get one; Homebrew is no part of it.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS records through avfoundation")]
 fn setup_off_macos_asks_for_an_ffmpeg_that_reads_pulseaudio() {
-    if cfg!(target_os = "macos") {
-        return;
-    }
     let cli = Cli::new();
     configured(&cli, "http://localhost.invalid:1");
     let machine = cli.dir.path().join("machine");

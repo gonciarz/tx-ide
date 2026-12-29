@@ -60,6 +60,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test workspace
         run: cargo test --workspace --locked --no-fail-fast
+      # Only tx-core has property and fuzz suites; they are off by default, so nothing else runs them.
+      - name: Fuzz suites
+        run: cargo test --package tx-core --features fuzz --locked --no-fail-fast --test 'fuzz_*'
 
   docs-site:
     name: docs-site

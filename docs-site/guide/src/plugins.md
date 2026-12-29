@@ -492,12 +492,11 @@ the oldest: the pane that shows it, else a popup. `attention` (or `attention ls`
 program) lists the marks, dropping one whose agent no longer needs you; `attention clear` takes
 them all back. Settings: `finished` (`own`, the default; `all`; `none`), `message` (the
 status-line message, default on), `desktop` (`waiting`, the default: a desktop notification for
-a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `command`. In a
-Linux desktop session, Wayland or X11 (a server started from one, not reached over ssh), with
-`notify-send` (libnotify) on PATH, the desktop notification is the desktop's own, one whatever the
-terminals. Elsewhere it
-is the terminal's own, the escape sequence OSC 9 written to the terminal client, so it needs no
-helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm.
+a waiting agent; `all`; `none`), `sound` (the terminal bell, default off) and `command`. The
+desktop notification is the terminal's own, the escape sequence OSC 9 written to the terminal
+client, so it needs no helper and works over ssh; it is sent to iTerm2, Ghostty and WezTerm. When
+none of these is attached, a server started in a Linux desktop session, Wayland or X11, with
+`notify-send` (libnotify) on PATH shows it on that desktop, also while you are attached over ssh.
 For any other terminal, or a phone, set `command`: it is run by `sh` instead, with one JSON line
 on standard input, `{"id":…,"name":…,"need":"waiting"|"finished","text":…}`. Tier `ui` (it
 requires `ui`); its program is `tx-attention`.
@@ -515,8 +514,8 @@ stays warm). `--snapshot` prints one frame as text. Tier `ui`. It ships as a bun
 
 **`usage`**: `usage` shows each engine's usage limits: per window (5h, weekly, per model or
 model group) how much is used and when it resets. claude reads Claude Code's OAuth token from the
-keychain on macOS, elsewhere from `~/.claude/.credentials.json` (under `CLAUDE_CONFIG_DIR` when
-set), and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
+keychain on macOS, and elsewhere, or when the keychain has no login, from
+`~/.claude/.credentials.json` (under `CLAUDE_CONFIG_DIR` when set), and asks `api.anthropic.com/api/oauth/usage` (at most every 5 minutes: the endpoint
 refuses more); codex asks `codex app-server` (`account/rateLimits/read`); antigravity runs `agy
 usage --json` (its Gemini group only); cursor is shown as not used. An engine not installed or not signed in is "not
 used". Readings are cached under the plugin's data directory, so the screen draws at once and

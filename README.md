@@ -92,8 +92,8 @@ Everything around the core is a plugin. Enable only what you want, toggle plugin
   agents tagged `issue-<n>` on each card; `s` starts a `developer` agent on an issue, `/` filters
   in GitHub search syntax.
 - **Attention** (`prefix+Space`): agents waiting on you (`▲`) or finishing a turn (`○`) appear on
-  the status line and trigger desktop notifications (`notify-send` on a Linux desktop, OSC 9 on
-  iTerm2, Ghostty and WezTerm, or a custom command); `prefix+Space` jumps to the next one.
+  the status line and trigger desktop notifications (OSC 9 on iTerm2, Ghostty and WezTerm, else
+  `notify-send` on a Linux desktop, or a custom command); `prefix+Space` jumps to the next one.
 
 <p align="center">
   <img src="docs/media/timeline-and-board.gif" alt="The timeline swimlanes (prefix+T) and GitHub issue board (prefix+b) starting an agent on an issue" width="880">

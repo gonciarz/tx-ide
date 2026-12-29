@@ -6,7 +6,7 @@ requires: [ui]
 settings:
   finished: own                  # which finished agents are marked: own (the ones you started), all, none
   message: true                  # a line on the terminal's status line
-  desktop: waiting               # which marks raise a desktop notification: waiting, all, none (notify-send on a Linux desktop, Wayland or X11, else the terminal's OSC 9)
+  desktop: waiting               # which marks raise a desktop notification: waiting, all, none (the terminal's OSC 9, else notify-send on a Linux desktop, Wayland or X11)
   sound: false                   # the terminal bell
   command: null                  # your own notifier, run instead of the desktop notification
   keys:

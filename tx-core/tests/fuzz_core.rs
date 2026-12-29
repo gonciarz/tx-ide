@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
-use common::{Harness, agent, cwd_of, typed, wait_for};
+use common::{Harness, agent, cwd_of, report_ready, typed, wait_for};
 use proptest::prelude::*;
 use tx_core::{AgentId, CoreError, ListFilter, LlmEngineState, RefreshResult, SendOptions, TxCore};
 
@@ -28,6 +28,7 @@ fn kind(error: &CoreError) -> &'static str {
         CoreError::InvalidEnvKey(_) => "InvalidEnvKey",
         CoreError::NotADirectory(_) => "NotADirectory",
         CoreError::NotRunning(_) => "NotRunning",
+        CoreError::StillStarting(_) => "StillStarting",
         CoreError::EngineDisabled(_) => "EngineDisabled",
         CoreError::EngineTaken(_) => "EngineTaken",
         CoreError::SocketPathTooLong(_) => "SocketPathTooLong",
@@ -136,6 +137,8 @@ struct Rec {
     parent: Option<AgentId>,
     /// The tmux session was killed behind core's back; the record still says running.
     killed: bool,
+    /// Its engine has reported that it takes input; until then a send is refused.
+    ready: bool,
 }
 
 impl Rec {
@@ -371,6 +374,7 @@ fn run_ops(h: &Harness, core: &TxCore, ops: &[Op]) -> Result<(), TestCaseError> 
                             tags: opts.tags,
                             parent: opts.parent,
                             killed: false,
+                            ready: false,
                         },
                     );
                     model.log_len += 1;
@@ -533,14 +537,26 @@ fn run_ops(h: &Harness, core: &TxCore, ops: &[Op]) -> Result<(), TestCaseError> 
                         Some(_) => "NotRunning",
                     }
                 };
-                let result = core.send_message(
-                    &to,
-                    &format!("m{step}"),
-                    match from {
-                        Some(from) => SendOptions::from_agent(from),
-                        None => SendOptions::default(),
-                    },
-                );
+                let options = match from {
+                    Some(from) => SendOptions::from_agent(from),
+                    None => SendOptions::default(),
+                }
+                .start_wait(Duration::ZERO);
+                if expected == "Ok" && !model.recs[&to].ready {
+                    let early = core.send_message(&to, "early", options.clone());
+                    prop_assert_eq!(
+                        verdict(&early),
+                        "StillStarting",
+                        "step {}: early send to {}",
+                        step,
+                        to
+                    );
+                    report_ready(core, &to);
+                    model.recs.get_mut(&to).unwrap().ready = true;
+                    model.log_len += 1;
+                    touched.insert(to.clone());
+                }
+                let result = core.send_message(&to, &format!("m{step}"), options);
                 prop_assert_eq!(verdict(&result), expected, "step {}: send to {}", step, to);
                 if result.is_ok() {
                     model.log_len += 1;
@@ -926,9 +942,12 @@ fn stop_of_a_live_session_frees_its_name() {
     let h = Harness::new();
     let core = h.open_with_engine();
     let id = core.create_agent(agent("f", &h.repository("a"))).unwrap();
+    let profile = h.state_dir().join("profiles").join(format!("{id}.md"));
+    assert!(profile.is_file());
     let stopped = core.stop_agent(&id).unwrap();
     assert_eq!(stopped.state, LlmEngineState::Ended);
     assert!(h.live_names().is_empty(), "no orphan in tmux");
+    assert!(!profile.exists(), "the rendered profile goes with the stop");
     let again = core.create_agent(agent("f", &h.repository("b"))).unwrap();
     assert_ne!(again, id);
     assert_eq!(core.get_agent(&again).unwrap().name, "f");
@@ -969,13 +988,6 @@ fn stop_of_a_live_session_frees_its_name() {
     );
     assert_eq!(core.rename_agent(&id, "g").unwrap().name, "g");
     assert_eq!(kind(&core.rename_agent(&id, "f").unwrap_err()), "NameTaken");
-    assert!(
-        h.state_dir()
-            .join("profiles")
-            .join(format!("{id}.md"))
-            .is_file(),
-        "nothing is deleted"
-    );
     assert_eq!(h.live_names(), ["f"]);
     assert_eq!(log_types(&h), ["created", "stopped", "created", "renamed"]);
 }
@@ -1006,6 +1018,7 @@ fn location_survives_a_rename_behind_the_back_and_server_death_is_not_running() 
         kind(&core.create_agent(agent("sneaky", &repository)).unwrap_err()),
         "NameTaken"
     );
+    report_ready(&core, &a);
     core.send_message(&a, "hi", SendOptions::default()).unwrap();
     assert!(wait_for(Duration::from_secs(5), || typed(&cwd).contains("hi")));
 

@@ -326,10 +326,7 @@ fn special_session_names() {
         ("*", NameOutcome::RoundTrips),
         ("żółć", NameOutcome::RoundTrips),
         (long.as_str(), NameOutcome::RoundTrips),
-        // sharp edges for the CLI layer (core rejects these via validate_name):
-        ("", NameOutcome::Rejected),
-        ("a:b", NameOutcome::Rewritten("a_b")),
-        ("a.b", NameOutcome::Rewritten("a_b")),
+        // sharp edge for the CLI layer (core rejects it via validate_name):
         // `=$1:` is still parsed as session-id 1, so a session named "$1" can be created but
         // neither tagged nor killed by exact name (only via its real `$N`).
         ("$1", NameOutcome::Unaddressable),
@@ -339,6 +336,23 @@ fn special_session_names() {
         let got = probe_name(&server, name);
         report.push(format!("{name:?}: {got:?}"));
         assert_eq!(&got, expected, "name {name:?}");
+    }
+    // Names core rejects too, which older tmux refuses or rewrites and tmux 3.8 stores as given.
+    let by_version = [
+        ("", [NameOutcome::Rejected, NameOutcome::RoundTrips]),
+        (
+            "a:b",
+            [NameOutcome::Rewritten("a_b"), NameOutcome::Unaddressable],
+        ),
+        (
+            "a.b",
+            [NameOutcome::Rewritten("a_b"), NameOutcome::RoundTrips],
+        ),
+    ];
+    for (name, expected) in &by_version {
+        let got = probe_name(&server, name);
+        report.push(format!("{name:?}: {got:?}"));
+        assert!(expected.contains(&got), "name {name:?}: {got:?}");
     }
     eprintln!("{}", report.join("\n"));
 }

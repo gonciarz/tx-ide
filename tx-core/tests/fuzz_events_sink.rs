@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
-use common::{Harness, agent, exiting, wait_for};
+use common::{Harness, agent, exiting, report_ready, wait_for};
 use proptest::prelude::*;
 use serde_json::Value;
 use tx_core::{
@@ -410,6 +410,7 @@ fn every_lock_is_free_when_sinks_run() {
         .exists()));
     core.rename_agent(&a, "a2").unwrap();
     core.set_agent_tags(&a, vec!["t".into()]).unwrap();
+    report_ready(&core, &a);
     core.send_message(&a, "hi", SendOptions::from_agent(b.clone()))
         .unwrap();
     h.tmux_ok(&["kill-session", "-t", "=b"]);
@@ -424,7 +425,7 @@ fn every_lock_is_free_when_sinks_run() {
     );
     let lines = h.log_lines().len();
     assert_eq!(relocker.acquired.load(Ordering::SeqCst), lines);
-    assert_eq!(lines, 9);
+    assert_eq!(lines, 10);
 }
 
 /// Stops the session from inside `on_event(Created)` through a second core on the same state
